@@ -3,6 +3,8 @@
 //! The operations these workflows call are registered by the test itself, so
 //! the suite does not depend on a sample mod or a worker process.
 
+#![allow(clippy::result_large_err)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

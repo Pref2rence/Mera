@@ -249,13 +249,39 @@ fn verify_signatures(
     Ok(())
 }
 
+/// Recursively sort JSON object keys lexicographically so signature verification
+/// stays deterministic even when Cargo feature unification enables `serde_json/preserve_order`.
+fn canonicalize_json(value: serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(canonicalize_json).collect())
+        }
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(String, serde_json::Value)> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json(v)))
+                .collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            let mut sorted = serde_json::Map::with_capacity(entries.len());
+            for (k, v) in entries {
+                sorted.insert(k, v);
+            }
+            serde_json::Value::Object(sorted)
+        }
+        other => other,
+    }
+}
+
 /// Serialize a signed payload to canonical bytes for signature verification.
-/// Uses a consistent serialization (lexicographic key order via JSON).
-fn serialize_signed<T: Serialize>(signed: &T) -> Result<Vec<u8>, CatalogError> {
-    let value = serde_json::to_value(signed).map_err(|e| CatalogError::Json {
-        path: None,
-        message: format!("serialization failed: {e}"),
-    })?;
+/// Uses lexicographic key order regardless of `serde_json`'s `preserve_order` feature.
+pub fn serialize_signed<T: Serialize>(signed: &T) -> Result<Vec<u8>, CatalogError> {
+    let value =
+        canonicalize_json(
+            serde_json::to_value(signed).map_err(|e| CatalogError::Json {
+                path: None,
+                message: format!("serialization failed: {e}"),
+            })?,
+        );
     serde_json::to_vec(&value).map_err(|e| CatalogError::Json {
         path: None,
         message: format!("canonical serialization failed: {e}"),
@@ -742,5 +768,58 @@ mod target_tests {
         assert!(super::check_expiry("root", "2099-01-01T00:00:00Z").is_ok());
         assert!(super::check_expiry("root", "2099-01-01T00:00:00+00:00").is_ok());
         assert!(super::check_expiry("root", "2020-01-01T00:00:00+00:00").is_err());
+    }
+
+    #[test]
+    fn serialize_signed_sorts_keys_lexicographically() {
+        let signed = super::RootSigned {
+            kind: "root".to_string(),
+            version: 1,
+            expires: "2099-01-01T00:00:00Z".to_string(),
+            keys: HashMap::from([
+                (
+                    "z-key".to_string(),
+                    super::TufKey {
+                        key_type: "ed25519".to_string(),
+                        scheme: "ed25519".to_string(),
+                        keyval: super::TufKeyVal {
+                            public: "bb".to_string(),
+                        },
+                    },
+                ),
+                (
+                    "a-key".to_string(),
+                    super::TufKey {
+                        key_type: "ed25519".to_string(),
+                        scheme: "ed25519".to_string(),
+                        keyval: super::TufKeyVal {
+                            public: "aa".to_string(),
+                        },
+                    },
+                ),
+            ]),
+            roles: HashMap::from([
+                (
+                    "targets".to_string(),
+                    super::RoleConfig {
+                        keyids: vec!["a-key".to_string()],
+                        threshold: 1,
+                    },
+                ),
+                (
+                    "root".to_string(),
+                    super::RoleConfig {
+                        keyids: vec!["z-key".to_string()],
+                        threshold: 1,
+                    },
+                ),
+            ]),
+        };
+        let bytes = super::serialize_signed(&signed).expect("canonical serialize");
+        let text = String::from_utf8(bytes).expect("utf8");
+        assert_eq!(
+            text,
+            r#"{"_type":"root","expires":"2099-01-01T00:00:00Z","keys":{"a-key":{"keytype":"ed25519","keyval":{"public":"aa"},"scheme":"ed25519"},"z-key":{"keytype":"ed25519","keyval":{"public":"bb"},"scheme":"ed25519"}},"roles":{"root":{"keyids":["z-key"],"threshold":1},"targets":{"keyids":["a-key"],"threshold":1}},"version":1}"#
+        );
     }
 }

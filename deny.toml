@@ -15,7 +15,9 @@ all-features = true
 # to replace.
 unmaintained = "workspace"
 # An accepted advisory goes here with the reason beside it.
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 (from ed25519-dalek 2.2.0) AVX-512 backend bug only triggers on nightly Rust; Mera builds on stable Rust 1.100 and ed25519-dalek 2 requires curve25519-dalek ^4" },
+]
 
 [licenses]
 # Every license must be compatible with GPL-3.0-or-later, because the
@@ -23,6 +25,7 @@ ignore = []
 # graph: each entry is needed by at least one dependency that offers no
 # license already listed here.
 allow = [
+    "0BSD",
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
     "BSD-2-Clause",

@@ -5,6 +5,8 @@
 //! the public API and delegates domain semantics to the lower-level crates.
 
 #![deny(unsafe_code)]
+// `mera_core::diagnostic::Diagnostic` is intentionally returned by value across host services.
+#![allow(clippy::result_large_err)]
 
 pub mod activity;
 pub mod agent_sandbox;
@@ -14,6 +16,7 @@ pub mod board_ops;
 mod board_service;
 pub mod collection_ops;
 pub mod collection_service;
+pub mod desktop;
 mod document_store;
 pub mod dto;
 pub mod dynamic_workflow_ops;
@@ -51,6 +54,10 @@ pub use collection_ops::{
     CollectionUndoOp, register_collection_ops,
 };
 pub use collection_service::{CollectionService, CollectionSummary};
+pub use desktop::{
+    DesktopHost, DesktopRoots, default_data_path, default_desktop_app_data_dir,
+    resolve_app_data_dir, resolve_default_app_data_dir, resolve_desktop_roots, resolve_mods_dir,
+};
 pub use dynamic_workflow_ops::{
     DynamicWorkflowCancelOp, DynamicWorkflowCreateOp, DynamicWorkflowFromRecipeOp,
     DynamicWorkflowGetOp, DynamicWorkflowGetRunOp, DynamicWorkflowListOp,

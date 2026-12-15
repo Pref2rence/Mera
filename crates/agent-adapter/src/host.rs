@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use mera_app_host::WorkspaceHost;
+use mera_app_host::{DesktopHost, WorkspaceHost};
 use mera_core::model::ProjectId;
 
 /// What the MCP server needs from its host.
@@ -22,4 +22,14 @@ pub trait HostContext: Send + Sync {
 
     /// The project a connection that follows the active project resolves to.
     fn active_project(&self) -> ProjectId;
+}
+
+impl HostContext for DesktopHost {
+    fn workspace(&self) -> Arc<WorkspaceHost> {
+        self.workspace_arc()
+    }
+
+    fn active_project(&self) -> ProjectId {
+        self.active_project_id()
+    }
 }

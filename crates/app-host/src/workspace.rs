@@ -30,12 +30,31 @@ use crate::{
 /// project directory tree already exists after the config-level
 /// migration, so `create_project`'s ProjectAlreadyExists guard would
 /// reject a re-run on a partially-migrated workspace.
+fn has_existing_projects(projects_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(projects_dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|entry| entry.path().join("project.json").is_file())
+}
+
 pub(crate) async fn migrate_project_layout(config: &AppConfig) -> Result<(), AppHostError> {
     use crate::board_service::ensure_board_file;
     use mera_core::event::Timestamp;
     use mera_core::project::{Project, ProjectMetadata};
 
     let paths = config.paths();
+    let default_project_id = ProjectId::new("default");
+    let default_dir = paths.project_dir(default_project_id.as_str());
+    let project_file = default_dir.join("project.json");
+
+    if has_existing_projects(paths.projects_dir()) {
+        if project_file.is_file() {
+            ensure_board_file(paths, &default_project_id).await?;
+        }
+        return Ok(());
+    }
 
     // 1. Move legacy top-level workflow documents into the default
     //    project's layout (idempotent; originals kept as .backup).
@@ -44,10 +63,6 @@ pub(crate) async fn migrate_project_layout(config: &AppConfig) -> Result<(), App
         .map_err(AppHostError::BootstrapConfig)?;
 
     // 2. Materialise a discoverable default project document set.
-    let default_project_id = ProjectId::new("default");
-    let project_file = paths
-        .project_dir(default_project_id.as_str())
-        .join("project.json");
     if !project_file.is_file() {
         let metadata = ProjectMetadata::new(
             "Default",

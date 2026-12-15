@@ -7,6 +7,7 @@ on:
       - 'crates/**'
       - 'mods/**'
       - 'src-tauri/**'
+      - 'src-gpui/**'
       - 'ui/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -20,6 +21,7 @@ on:
       - 'crates/**'
       - 'mods/**'
       - 'src-tauri/**'
+      - 'src-gpui/**'
       - 'ui/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
@@ -73,10 +75,16 @@ jobs:
             librsvg2-dev \
             libssl-dev \
             libwebkit2gtk-4.1-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            pkg-config \
             wget
 
-      - name: Setup Rust 1.96
-        uses: dtolnay/rust-toolchain@1.96
+      - name: Setup Rust 1.100
+        uses: dtolnay/rust-toolchain@1.100
         with:
           components: rustfmt, clippy
 
@@ -218,10 +226,16 @@ jobs:
             librsvg2-dev \
             libssl-dev \
             libwebkit2gtk-4.1-dev \
+            libfontconfig1-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libwayland-dev \
+            pkg-config \
             wget
 
-      - name: Setup Rust 1.96
-        uses: dtolnay/rust-toolchain@1.96
+      - name: Setup Rust 1.100
+        uses: dtolnay/rust-toolchain@1.100
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2.9.1
@@ -261,8 +275,8 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Rust 1.96
-        uses: dtolnay/rust-toolchain@1.96
+      - name: Setup Rust 1.100
+        uses: dtolnay/rust-toolchain@1.100
 
       - name: Cache Rust build
         uses: Swatinem/rust-cache@v2.9.1

@@ -8,7 +8,7 @@
 **Materials, notes, recipes and dynamic workflows on one canvas, in a single Rust + React workspace.**
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.96%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
+[![Rust](https://img.shields.io/badge/Rust-1.100%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
 [![Bun](https://img.shields.io/badge/Bun-black?style=flat-square&logo=bun)](https://bun.sh)
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-purple?style=flat-square&logo=tauri)](https://tauri.app)
 
@@ -67,7 +67,7 @@ The engine runs as a **desktop app** with the canvas editor (`src-tauri`).
 
 ## Requirements
 
-- Rust MSRV **1.96**
+- Rust MSRV **1.100**
 - Bun
 - Platform prerequisites for **Tauri 2** (see the Tauri docs for your OS)
 
@@ -78,19 +78,23 @@ The engine runs as a **desktop app** with the canvas editor (`src-tauri`).
 cd ui && bun install && cd ..
 cd src-tauri && cargo tauri dev
 
+# Parallel GPUI desktop shell
+cargo run -p mera-gpui
+
 # Frontend build only
 cd ui && bun run build
 ```
 
 ## Workspace layout
 
-All 9 active Cargo workspace members are listed here; `Cargo.toml` `[workspace]`
+All 10 active Cargo workspace members are listed here; `Cargo.toml` `[workspace]`
 is the authority. Legacy AIGC, Burn, worker, and static-workflow crates are
 consolidated in `crates/aigc/` as a read-only source archive excluded from the
 workspace.
 
 ```text
 src-tauri/                mera - Tauri 2 desktop shell, thin IPC layer
+src-gpui/                 mera-gpui - parallel GPUI + gpui-kit desktop shell (in-process app-host)
 crates/core/              mera-core - project, board, collections, workflow/command models, history, events
 crates/config/            mera-config - workspace config, path layout, storage budget config
 crates/mod-sdk/           mod-sdk - mod manifest, interface, JSON-RPC protocol, SDK, registry, process host, conformance kit
@@ -113,7 +117,7 @@ lives in the sibling repository `../agent-stack-oss` (`Causa`: `causa`,
 `causa-kernel`, `causa-protocol`, `causa-runtime`, `causa-provider`,
 `causa-extension`). Agents reach the operation pipeline through
 `mera-agent-adapter` above `mera-app-host`: it serves the operation table as an
-MCP server, does not depend on Causa, and only `src-tauri` depends on it.
+MCP server, does not depend on Causa, and only desktop entry crates (`src-tauri`, `src-gpui`) depend on it.
 
 ## Conventions
 

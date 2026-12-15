@@ -2,6 +2,8 @@
 //! locked version, rejected-preview diagnostics, batch bounds, the size floor,
 //! preview/execution equivalence, no-op semantics and exact-integer coercion.
 
+#![allow(clippy::result_large_err)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

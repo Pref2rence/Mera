@@ -9,11 +9,13 @@
 
 mod adapter;
 mod auth;
+mod dev_mcp;
 mod host;
 mod projection;
 mod registry;
 mod server;
 
 pub use adapter::{AdapterError, AgentAdapter};
+pub use dev_mcp::{AgentAdapterState, start_dev_from_env};
 pub use host::HostContext;
 pub use registry::{ConnectionBinding, ConnectionRegistry, ConnectionScope, MIN_TOKEN_BYTES};

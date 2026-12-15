@@ -1016,8 +1016,7 @@ fn sign_tuf_payload<T: serde::Serialize>(
     signed: &T,
 ) -> String {
     use ed25519_dalek::Signer;
-    let value = serde_json::to_value(signed).unwrap();
-    let bytes = serde_json::to_vec(&value).unwrap();
+    let bytes = mera_package_installer::tuf::serialize_signed(signed).unwrap();
     hex::encode(signing_key.sign(&bytes).to_bytes())
 }
 

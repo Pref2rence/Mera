@@ -1,0 +1,22 @@
+[package]
+name = "mera-gpui"
+version.workspace = true
+description.workspace = true
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+gpui-kit = { workspace = true }
+gpui-fps = { workspace = true }
+jiff = { workspace = true }
+mera-agent-adapter = { path = "../crates/agent-adapter" }
+mera-app-host = { path = "../crates/app-host" }
+mera-core = { path = "../crates/core" }
+tokio = { workspace = true, features = ["rt-multi-thread", "sync", "macros", "time"] }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

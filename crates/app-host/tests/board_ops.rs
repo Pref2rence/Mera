@@ -2,6 +2,8 @@
 //! per mutator call, preview/execution equivalence, diagnostics, the automatic
 //! note layout and the inline-text cap.
 
+#![allow(clippy::result_large_err)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

@@ -10,13 +10,14 @@ members = [
     "crates/app-host",
     "crates/agent-adapter",
     "mods/text",
+    "src-gpui",
 ]
 exclude = ["crates/aigc"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.100"
 authors = ["Preference"]
 description = "Mera"
 license = "GPL-3.0-or-later"
@@ -64,3 +65,5 @@ seccompiler = "0.5"
 toml = { version = "1.1", default-features = false, features = ["parse", "display", "serde"] }
 trash = "5"
 zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+gpui-kit = "1.0.0"
+gpui-fps = "1.0.0"

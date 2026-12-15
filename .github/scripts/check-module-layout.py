@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import sys
 
-ROOTS = ("crates", "src-tauri", "mods")
+ROOTS = ("crates", "src-tauri", "src-gpui", "mods")
 SKIP = {"target", "node_modules", ".git"}
 SEALED = {Path("crates/aigc")}
 PATH_ATTR = re.compile(r"^\s*#!?\[path\s*=", re.MULTILINE)

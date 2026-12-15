@@ -124,6 +124,12 @@ fn check_marker_locations(
 ///
 /// `value` is the payload paired with `schema` when finding fields; validation
 /// passes `None` to walk the schema structurally.
+fn sorted_entries(map: &serde_json::Map<String, Value>) -> Vec<(&str, &Value)> {
+    let mut entries: Vec<(&str, &Value)> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+    entries.sort_unstable_by_key(|(k, _)| *k);
+    entries
+}
+
 fn walk_marker_positions(
     schema: &Value,
     value: Option<&Value>,
@@ -145,7 +151,7 @@ fn walk_marker_positions(
     };
 
     if !on_walk {
-        for (key, child) in map {
+        for (key, child) in sorted_entries(map) {
             let next = format!("{pointer}/{}", escape_pointer_segment(key));
             walk_marker_positions(child, None, &next, false, false, visit);
         }
@@ -154,7 +160,7 @@ fn walk_marker_positions(
 
     if let Some(properties) = map.get("properties") {
         if let Value::Object(properties) = properties {
-            for (name, property) in properties {
+            for (name, property) in sorted_entries(properties) {
                 let next = format!("{pointer}/{}", escape_pointer_segment(name));
                 let property_value = value
                     .and_then(Value::as_object)
@@ -180,7 +186,7 @@ fn walk_marker_positions(
             }
         }
     }
-    for (key, child) in map {
+    for (key, child) in sorted_entries(map) {
         if key == "properties" || key == "items" {
             continue;
         }

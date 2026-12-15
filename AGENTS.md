@@ -12,15 +12,17 @@ GPL-3.0-or-later; a desktop application, not a published library.
 
 ## Layout
 
-9 active Cargo workspace members: 7 crates under `crates/`, `mods/text`, plus
-`src-tauri/` (`crates/aigc/` holds 10 sealed AIGC/worker/runtime crates as a
-read-only archive excluded from the workspace). `Cargo.toml` `[workspace]` is
-the authority; one line per crate is in [`README.md`](README.md#workspace-layout).
+10 active Cargo workspace members: 7 crates under `crates/`, `mods/text`,
+`src-tauri/`, and parallel GPUI shell `src-gpui/` (`crates/aigc/` holds 10
+sealed AIGC/worker/runtime crates as a read-only archive excluded from the
+workspace). `Cargo.toml` `[workspace]` is the authority; one line per crate is
+in [`README.md`](README.md#workspace-layout).
 
 ```text
 src-tauri/      Tauri 2 shell and IPC; the only crate that uses Tauri
+src-gpui/       parallel GPUI + gpui-kit desktop shell (`mera-gpui`); drives app-host in-process
 crates/         7 active workspace crates (members: Cargo.toml; one line each: README)
-  agent-adapter/  operator adapter above app-host: the operation table as MCP tools; only src-tauri depends on it
+  agent-adapter/  operator adapter above app-host: the operation table as MCP tools; only desktop entries depend on it
   sandbox/        mera-sandbox: cross-platform OS sandbox drivers, resource limits, and process-group runner
   aigc/         sealed read-only archive of 10 AIGC/worker/runtime crates (excluded from workspace)
 mods/           first-party mods (mods/text); normal deps only mod-sdk and general libraries
@@ -70,6 +72,7 @@ node .agents/scripts/new-proposal.mjs <class> <slug>   # scaffold proposal + rev
 cd src-tauri && cargo tauri dev
 cd src-tauri && cargo tauri build
 cd src-tauri && cargo tauri build --no-bundle   # what "compile" proves on macOS, Linux, Windows
+cargo run -p mera-gpui                          # parallel GPUI desktop shell
 ```
 
 Git hooks: `lefthook install` once per clone (`lefthook.yml`); pre-commit runs
@@ -78,7 +81,7 @@ pre-push runs the check and the layering guard. The proposal verifier is
 machine-local, so it runs from the gitignored `lefthook-local.yml` rather than
 from a tracked job. Hooks report early; the list above, run by CI, is the gate.
 
-Toolchain: MSRV **1.96**, edition 2024. Do not raise `rust-version` or add a
+Toolchain: MSRV **1.100**, edition 2024. Do not raise `rust-version` or add a
 dependency without a reason stated in the commit. Tests run offline; legacy
 AIGC, Burn, worker, and static-workflow crates are sealed in `crates/aigc/`
 and excluded from the active workspace.
@@ -109,8 +112,9 @@ and excluded from the active workspace.
 - Humans and agents are operators of one pipeline in `app-host`, which records
   who acted as a `CommandActor`. Agents reach it through the operator adapter
   `mera-agent-adapter` (`crates/agent-adapter/`), which may depend on
-  `app-host`; only `src-tauri` may depend on it, and it must not depend on
-  Tauri or on any agent stack (`causa*`, another `mera-agent-*` crate).
+  `app-host`; only desktop entry crates (`src-tauri`, `src-gpui`) may depend on
+  it, and it must not depend on Tauri or on any agent stack (`causa*`, another
+  `mera-agent-*` crate).
   The layering guard enforces this, and that crate is its only exception.
 - When a crate, gate or workflow changes, update the copies together: Layout
   and Commands here, `README.md`, and the owning guard.

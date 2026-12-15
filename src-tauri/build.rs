@@ -9,7 +9,23 @@ fn main() {
     let ext = if target_os == "windows" { ".exe" } else { "" };
     let sidecar = format!("binaries/text-mod-{target_triple}{ext}");
 
-    if !Path::new(&sidecar).is_file() && std::env::var_os("TAURI_CONFIG").is_none() {
+    // Under Cargo >= 1.100, `OUT_DIR` sits one level deeper (`target/<profile>/build/<pkg>/<hash>/out`),
+    // so `tauri-build`'s 3-parent walk resolves to `target/<profile>/build/`, which collides with
+    // the workspace crate's `build/text-mod/` artifact directory when copying the sidecar binary.
+    let sidecar_target_collides_with_build_dir = std::env::var_os("OUT_DIR")
+        .map(std::path::PathBuf::from)
+        .and_then(|out_dir| {
+            out_dir
+                .parent()?
+                .parent()?
+                .parent()
+                .map(|dir| dir.join(format!("text-mod{ext}")).is_dir())
+        })
+        .unwrap_or(false);
+
+    if (!Path::new(&sidecar).is_file() || sidecar_target_collides_with_build_dir)
+        && std::env::var_os("TAURI_CONFIG").is_none()
+    {
         // SAFETY: build.rs executes single-threaded here before tauri_build::build() runs,
         // so mutating the process environment does not race with other threads.
         unsafe {

@@ -21,18 +21,14 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { workspace = true }
 
 [dependencies]
-mod-sdk = { path = "../crates/mod-sdk" }
 mera-agent-adapter = { path = "../crates/agent-adapter" }
 mera-app-host = { path = "../crates/app-host" }
-mera-config = { path = "../crates/config" }
 mera-core = { path = "../crates/core" }
-mera-sandbox = { path = "../crates/sandbox" }
 tauri = { workspace = true }
 tauri-plugin-opener = { workspace = true }
 tauri-plugin-dialog = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
-jiff = { workspace = true }
 tokio = { workspace = true, features = ["fs", "io-util", "macros", "process", "rt", "rt-multi-thread", "sync", "time"] }
 opener = "0.7"
 

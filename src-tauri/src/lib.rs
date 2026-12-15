@@ -2,16 +2,17 @@ mod desktop_host;
 mod event_bridge;
 mod mcp_dev;
 
-use desktop_host::{DesktopHostState, default_data_path, resolve_app_data_dir, resolve_mods_dir};
+use desktop_host::DesktopHostState;
 use mera_app_host::{
     AppHostError, AppHostErrorCode, AssetStore, FileHistoryScanStatus, FileSnapshotRecord,
-    InvokeResult, OperationInfo, RestoreOutcome,
+    InvokeResult, OperationInfo, RestoreOutcome, default_data_path,
     dto::{
         HealthResponse, ModBrowseResponseDto, ModDownloadTaskDto, ModEntryDto,
         ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto, ModSourcesListDto,
         ScriptApprovalsSnapshotDto, StorageCleanResultDto, StoragePreflightResultDto,
         StorageStatusDto, StorageWriteKind, ThirdPartySourceDto,
     },
+    resolve_app_data_dir, resolve_mods_dir,
 };
 use mera_core::event::Event;
 use mera_core::project::WorkspaceFolder;
@@ -1285,8 +1286,9 @@ pub fn run() {
 
 #[cfg(test)]
 mod tests {
-    use super::desktop_host::{DesktopHostState, default_data_path};
+    use super::desktop_host::DesktopHostState;
     use super::{TauriCommandError, app_host_command_error, block_on_with_timeout};
+    use mera_app_host::default_data_path;
     use mera_app_host::dto::HealthDto;
 
     fn temp_dir(prefix: &str) -> std::path::PathBuf {

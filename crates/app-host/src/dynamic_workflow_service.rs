@@ -283,8 +283,7 @@ impl DynamicWorkflowService {
         }
         workflow.validate().map_err(first_validation_error)?;
 
-        let description =
-            description.and_then(|d| if d.trim().is_empty() { None } else { Some(d) });
+        let description = description.filter(|d| !d.trim().is_empty());
 
         static ID_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let count = ID_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
