@@ -7,8 +7,42 @@ pub const RADIUS_XS: f32 = 6.0;
 pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 10.0;
 pub const RADIUS_LG: f32 = 12.0;
+pub const RADIUS_SHELL: f32 = 14.0;
 #[allow(dead_code)]
 pub const RADIUS_XL: f32 = 16.0;
+
+pub const SIDEBAR_WIDTH: f32 = 264.0;
+pub const INSPECTOR_WIDTH: f32 = 364.0;
+pub const TOPBAR_HEIGHT: f32 = 48.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ShellRoute {
+    Canvas,
+    Library,
+    Assets,
+    Collections,
+    Mods,
+    Scripts,
+    Projects,
+}
+
+impl ShellRoute {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Canvas => "Canvas",
+            Self::Library => "Library",
+            Self::Assets => "Assets",
+            Self::Collections => "Collections",
+            Self::Mods => "Mods",
+            Self::Scripts => "Scripts",
+            Self::Projects => "Workspaces",
+        }
+    }
+
+    pub fn is_global(self) -> bool {
+        matches!(self, Self::Assets | Self::Mods)
+    }
+}
 
 pub const FONT_SIZE_UI: f32 = 13.0;
 pub const FONT_SIZE_CAPTION: f32 = 12.0;

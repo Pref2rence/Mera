@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::{ActiveTheme as _, StyledExt as _, ThemeMode};
 use gpui_kit::{
-    App, Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div, px,
+    Context, IntoElement, ParentElement as _, Render, Styled as _, Task, Window, div, px,
 };
 use mera_app_host::dto::{ProjectDto, ProjectMetadataInputDto};
 use mera_core::board::{BoardItem, BoardItemKind};
@@ -849,21 +849,4 @@ pub fn note_preview(item: &BoardItem) -> &str {
         BoardItemKind::Note { content } => content.as_str(),
         kind => kind.label(),
     }
-}
-
-pub fn format_item_summary(item: &BoardItem, _cx: &App) -> String {
-    let first_line = match item.kind() {
-        BoardItemKind::Note { content } => content.lines().next().unwrap_or("(empty)"),
-        BoardItemKind::AssetRef { artifact_id } => artifact_id.as_str(),
-        BoardItemKind::Collection { collection_id } => collection_id.as_str(),
-        BoardItemKind::WorkflowRef { workflow_id } => workflow_id.as_str(),
-        BoardItemKind::RunRef { run_id } => run_id.as_str(),
-    };
-    format!(
-        "[{}] {} ({}, {})",
-        item.kind().label(),
-        first_line,
-        item.position().x,
-        item.position().y
-    )
 }

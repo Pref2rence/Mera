@@ -17,26 +17,12 @@ use mera_app_host::dto::ProjectDto;
 
 use crate::panels::WhenBg as _;
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_XS};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DockPanelTarget {
-    Canvas,
-    Items,
-    Assets,
-    Library,
-    Collections,
-    Projects,
-    Inspector,
-    Mods,
-    Scripts,
-    Settings,
-}
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_XS, ShellRoute};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCategory {
     Project,
-    Panel,
+    Route,
     Canvas,
     Operation,
 }
@@ -44,8 +30,8 @@ pub enum PaletteCategory {
 impl PaletteCategory {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Project => "Projects",
-            Self::Panel => "Panels",
+            Self::Project => "Workspaces",
+            Self::Route => "Views & Panels",
             Self::Canvas => "Canvas & View",
             Self::Operation => "Host Operations",
         }
@@ -54,7 +40,7 @@ impl PaletteCategory {
     pub fn icon(self) -> IconName {
         match self {
             Self::Project => IconName::Folder,
-            Self::Panel => IconName::LayoutGrid,
+            Self::Route => IconName::LayoutGrid,
             Self::Canvas => IconName::Sparkles,
             Self::Operation => IconName::Terminal,
         }
@@ -65,8 +51,12 @@ impl PaletteCategory {
 pub enum PaletteAction {
     SwitchProject(String),
     CreateProjectPrompt,
-    FocusPanel(DockPanelTarget),
+    Navigate(ShellRoute),
+    OpenSettings,
+    ToggleSidebar,
+    ToggleInspector,
     AddQuickNote,
+    SpawnStressNotes,
     FitView,
     ZoomIn,
     ZoomOut,
@@ -215,67 +205,94 @@ pub fn build_palette_entries(
         action: PaletteAction::CreateProjectPrompt,
     });
 
-    let panels = [
+    let routes = [
         (
-            DockPanelTarget::Canvas,
-            "Focus Board Canvas",
-            "Center infinite canvas",
+            ShellRoute::Canvas,
+            "Go to Canvas",
+            "Infinite project canvas",
+            None,
         ),
         (
-            DockPanelTarget::Items,
-            "Focus Items & Controls",
-            "Left dock board items",
-        ),
-        (
-            DockPanelTarget::Assets,
-            "Focus Assets Panel",
-            "Project assets & import",
-        ),
-        (
-            DockPanelTarget::Library,
-            "Focus Library Panel",
+            ShellRoute::Library,
+            "Go to Library",
             "Global reusable asset library",
+            None,
         ),
         (
-            DockPanelTarget::Collections,
-            "Focus Collections Panel",
+            ShellRoute::Assets,
+            "Go to Assets",
+            "Project assets & import",
+            None,
+        ),
+        (
+            ShellRoute::Collections,
+            "Go to Collections",
             "Manage & place collections",
+            None,
         ),
         (
-            DockPanelTarget::Projects,
-            "Focus Projects Panel",
-            "Create, rename, and switch projects",
-        ),
-        (
-            DockPanelTarget::Inspector,
-            "Focus Inspector Panel",
-            "Selection properties & EventBus",
-        ),
-        (
-            DockPanelTarget::Mods,
-            "Focus Mods Panel",
+            ShellRoute::Mods,
+            "Go to Mods",
             "Manage installed mods, local packages, sources & runtime",
+            None,
         ),
         (
-            DockPanelTarget::Scripts,
-            "Focus Scripts Panel",
+            ShellRoute::Scripts,
+            "Go to Scripts",
             "Review Python script approvals and sandbox status",
+            None,
         ),
         (
-            DockPanelTarget::Settings,
-            "Focus Settings & Storage",
-            "Paths, theme, MCP & storage budget",
+            ShellRoute::Projects,
+            "Manage Workspaces",
+            "Create, rename, and delete projects",
+            None,
         ),
     ];
-    for (target, title, subtitle) in panels {
+    for (route, title, subtitle, shortcut) in routes {
         entries.push(PaletteEntry {
-            id: format!("panel:{target:?}"),
-            category: PaletteCategory::Panel,
+            id: format!("route:{route:?}"),
+            category: PaletteCategory::Route,
             title: title.to_owned(),
             subtitle: subtitle.to_owned(),
-            keywords: format!("panel dock navigate {title} {subtitle}"),
-            shortcut: None,
-            action: PaletteAction::FocusPanel(target),
+            keywords: format!("view route navigate panel {title} {subtitle}"),
+            shortcut,
+            action: PaletteAction::Navigate(route),
+        });
+    }
+
+    let shell_cmds = [
+        (
+            "shell:settings",
+            "Open Settings",
+            "Workspace paths, appearance, MCP & storage",
+            Some("Cmd/Ctrl+,"),
+            PaletteAction::OpenSettings,
+        ),
+        (
+            "shell:toggle-sidebar",
+            "Toggle Sidebar",
+            "Show or hide the left navigation rail",
+            None,
+            PaletteAction::ToggleSidebar,
+        ),
+        (
+            "shell:toggle-inspector",
+            "Toggle Inspector Panel",
+            "Show or hide the floating Inspector & Activity drawer",
+            None,
+            PaletteAction::ToggleInspector,
+        ),
+    ];
+    for (id, title, subtitle, shortcut, action) in shell_cmds {
+        entries.push(PaletteEntry {
+            id: id.to_owned(),
+            category: PaletteCategory::Route,
+            title: title.to_owned(),
+            subtitle: subtitle.to_owned(),
+            keywords: format!("shell toggle drawer modal {title} {subtitle}"),
+            shortcut: shortcut.map(ToOwned::to_owned),
+            action,
         });
     }
 
@@ -342,6 +359,13 @@ pub fn build_palette_entries(
             "Show or hide the frame-rate overlay",
             None,
             PaletteAction::ToggleFpsMonitor,
+        ),
+        (
+            "canvas:stress-100",
+            "Spawn 100 Benchmark Notes",
+            "Populate 100 notes on the board for stress testing",
+            None,
+            PaletteAction::SpawnStressNotes,
         ),
     ];
     for (id, title, subtitle, shortcut, action) in canvas_cmds {
@@ -1022,18 +1046,36 @@ mod tests {
         assert_eq!(fps_matches[0].entry.action, PaletteAction::ToggleFpsMonitor);
         assert_eq!(fps_matches[0].entry.title, "Toggle FPS Monitor");
 
-        // Mods & Scripts panel focus commands are registered and discoverable.
-        let mods_matches = filter_and_rank_entries(&entries, "mods panel");
+        // Mods, Scripts, Settings, Sidebar, and Inspector commands are registered and discoverable.
+        let mods_matches = filter_and_rank_entries(&entries, "mods");
         assert!(!mods_matches.is_empty());
         assert_eq!(
             mods_matches[0].entry.action,
-            PaletteAction::FocusPanel(DockPanelTarget::Mods)
+            PaletteAction::Navigate(ShellRoute::Mods)
         );
-        let scripts_matches = filter_and_rank_entries(&entries, "scripts panel");
+        let scripts_matches = filter_and_rank_entries(&entries, "scripts");
         assert!(!scripts_matches.is_empty());
         assert_eq!(
             scripts_matches[0].entry.action,
-            PaletteAction::FocusPanel(DockPanelTarget::Scripts)
+            PaletteAction::Navigate(ShellRoute::Scripts)
+        );
+        let settings_matches = filter_and_rank_entries(&entries, "open settings");
+        assert!(!settings_matches.is_empty());
+        assert_eq!(
+            settings_matches[0].entry.action,
+            PaletteAction::OpenSettings
+        );
+        let sidebar_matches = filter_and_rank_entries(&entries, "toggle sidebar");
+        assert!(!sidebar_matches.is_empty());
+        assert_eq!(
+            sidebar_matches[0].entry.action,
+            PaletteAction::ToggleSidebar
+        );
+        let inspector_matches = filter_and_rank_entries(&entries, "toggle inspector panel");
+        assert!(!inspector_matches.is_empty());
+        assert_eq!(
+            inspector_matches[0].entry.action,
+            PaletteAction::ToggleInspector
         );
 
         bridge.shutdown();

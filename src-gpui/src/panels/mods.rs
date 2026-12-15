@@ -4,16 +4,15 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _,
+    Subscription, Window, div, px,
 };
 use mera_app_host::dto::{
     ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto, ModSourceDto,
@@ -596,27 +595,9 @@ impl ModsPanel {
     }
 }
 
-impl EventEmitter<PanelEvent> for ModsPanel {}
-
 impl Focusable for ModsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for ModsPanel {
-    fn panel_name(&self) -> &'static str {
-        "ModsPanel"
-    }
-
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for ModsPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Mods"
     }
 }
 
@@ -650,7 +631,7 @@ impl Render for ModsPanel {
         div()
             .id("mods-panel-scroll")
             .size_full()
-            .bg(palette.app)
+            .bg(palette.ground)
             .overflow_y_scrollbar()
             .flex()
             .flex_col()

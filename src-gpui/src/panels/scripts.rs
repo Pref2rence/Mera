@@ -3,14 +3,12 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div,
-    px,
+    App, Context, Entity, FocusHandle, Focusable, InteractiveElement as _, IntoElement,
+    ParentElement as _, Render, SharedString, Styled as _, Subscription, Window, div, px,
 };
 use mera_app_host::dto::{ModRuntimeEnvironmentDto, ScriptApprovalsSnapshotDto};
 use mera_app_host::mod_manager::UvSource;
@@ -193,27 +191,9 @@ impl ScriptsPanel {
     }
 }
 
-impl EventEmitter<PanelEvent> for ScriptsPanel {}
-
 impl Focusable for ScriptsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for ScriptsPanel {
-    fn panel_name(&self) -> &'static str {
-        "ScriptsPanel"
-    }
-
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for ScriptsPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Scripts"
     }
 }
 
@@ -263,7 +243,7 @@ impl Render for ScriptsPanel {
         div()
             .id("scripts-panel-scroll")
             .size_full()
-            .bg(palette.app)
+            .bg(palette.ground)
             .overflow_y_scrollbar()
             .flex()
             .flex_col()

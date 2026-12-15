@@ -8,41 +8,38 @@ mod theme;
 mod thumbnails;
 
 use std::path::PathBuf;
-use std::rc::Rc;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{
-    DockArea, DockLayout, DockPlacement, DockSkin, PanelId, panel_handle,
-};
-use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, MouseButton, ParentElement as _, Render, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TaskExt as _, Window, WindowBounds,
-    WindowOptions, actions, div, px, size,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, ParentElement as _, Render,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TaskExt as _, TitlebarOptions,
+    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, px, size,
 };
 
 use crate::bridge::HostBridge;
-use crate::canvas::BoardCanvasPanel;
-use crate::palette::{CommandPaletteOverlay, DockPanelTarget, PaletteAction, PaletteEvent};
+use crate::canvas::{BoardCanvasPanel, CanvasShellEvent};
+use crate::palette::{CommandPaletteOverlay, PaletteAction, PaletteEvent};
 use crate::panels::{
-    AssetsPanel, CollectionsPanel, InspectorPanel, LibraryPanel, ModsPanel, ProjectsPanel,
-    ScriptsPanel, SettingsPanel, SidebarPanel, WhenBg as _,
+    AssetsPanel, CollectionsPanel, InspectorEvent, InspectorPanel, LibraryPanel, ModsPanel,
+    ProjectsPanel, ScriptsPanel, SettingsPanel, SidebarEvent, WhenBg as _, WorkbenchSidebar,
 };
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS, toggle_theme};
+use crate::theme::{
+    INSPECTOR_WIDTH, MeraPalette, RADIUS_SHELL, RADIUS_SM, RADIUS_XS, ShellRoute, TOPBAR_HEIGHT,
+    toggle_theme,
+};
 
-actions!(mera_workbench, [ToggleCommandPalette]);
+actions!(mera_workbench, [ToggleCommandPalette, ToggleSettingsModal]);
 
 struct MeraWorkbench {
     focus_handle: FocusHandle,
-    dock_area: Entity<DockArea>,
-    _dock_skin: Rc<DockSkin>,
+    settings_focus: FocusHandle,
     store: Entity<BoardStore>,
     canvas: Entity<BoardCanvasPanel>,
-    sidebar: Entity<SidebarPanel>,
+    sidebar: Entity<WorkbenchSidebar>,
     assets: Entity<AssetsPanel>,
     library: Entity<LibraryPanel>,
     collections: Entity<CollectionsPanel>,
@@ -52,7 +49,12 @@ struct MeraWorkbench {
     scripts: Entity<ScriptsPanel>,
     settings: Entity<SettingsPanel>,
     palette_overlay: Entity<CommandPaletteOverlay>,
-    project_menu_open: bool,
+    active_route: ShellRoute,
+    history: Vec<ShellRoute>,
+    history_ix: usize,
+    sidebar_collapsed: bool,
+    inspector_open: bool,
+    settings_open: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -64,7 +66,7 @@ impl MeraWorkbench {
     ) -> Self {
         let store = cx.new(|cx| BoardStore::new(bridge, cx));
         let canvas = cx.new(|cx| BoardCanvasPanel::new(store.clone(), cx));
-        let sidebar = cx.new(|cx| SidebarPanel::new(store.clone(), canvas.downgrade(), window, cx));
+        let sidebar = cx.new(|cx| WorkbenchSidebar::new(store.clone(), window, cx));
         let assets = cx.new(|cx| AssetsPanel::new(store.clone(), canvas.downgrade(), window, cx));
         let library = cx.new(|cx| LibraryPanel::new(store.clone(), canvas.downgrade(), window, cx));
         let collections =
@@ -76,55 +78,57 @@ impl MeraWorkbench {
         let settings = cx.new(|cx| SettingsPanel::new(store.clone(), cx));
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
-        let (dock_area, dock_skin) = DockSkin::dock_area("main-dock", Some(1), window, cx);
-        dock_area.update(cx, |area, cx| {
-            area.set_center(
-                DockLayout::tabs().panel_view(panel_handle(canvas.clone()), cx),
-                window,
-                cx,
-            );
-            area.set_dock(
-                DockPlacement::Left,
-                DockLayout::tabs()
-                    .panel_view(panel_handle(sidebar.clone()), cx)
-                    .panel_view(panel_handle(assets.clone()), cx)
-                    .panel_view(panel_handle(library.clone()), cx)
-                    .panel_view(panel_handle(collections.clone()), cx)
-                    .panel_view(panel_handle(projects.clone()), cx),
-                window,
-                cx,
-            );
-            area.set_dock_size(DockPlacement::Left, px(376.), window, cx);
-            area.set_dock(
-                DockPlacement::Right,
-                DockLayout::tabs()
-                    .panel_view(panel_handle(inspector.clone()), cx)
-                    .panel_view(panel_handle(mods.clone()), cx)
-                    .panel_view(panel_handle(scripts.clone()), cx)
-                    .panel_view(panel_handle(settings.clone()), cx),
-                window,
-                cx,
-            );
-            area.set_dock_size(DockPlacement::Right, px(320.), window, cx);
-        });
-
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+
+        let sidebar_sub = cx.subscribe_in(
+            &sidebar,
+            window,
+            |this, _, event: &SidebarEvent, window, cx| match event {
+                SidebarEvent::Collapse => this.set_sidebar_collapsed(true, cx),
+                SidebarEvent::GoBack => this.go_back(window, cx),
+                SidebarEvent::GoForward => this.go_forward(window, cx),
+                SidebarEvent::Navigate(route) => this.navigate_to(*route, window, cx),
+                SidebarEvent::OpenCommandPalette => this.toggle_palette(window, cx),
+                SidebarEvent::ToggleTheme => {
+                    let next = toggle_theme(Some(window), cx);
+                    this.store
+                        .update(cx, |store, cx| store.persist_theme_mode(next, cx));
+                }
+                SidebarEvent::OpenSettings => this.open_settings(window, cx),
+            },
+        );
+
+        let canvas_sub = cx.subscribe_in(
+            &canvas,
+            window,
+            |this, _, event: &CanvasShellEvent, window, cx| match event {
+                CanvasShellEvent::Navigate(route) => this.navigate_to(*route, window, cx),
+            },
+        );
+
+        let inspector_sub =
+            cx.subscribe(
+                &inspector,
+                |this, _, event: &InspectorEvent, cx| match event {
+                    InspectorEvent::Close => this.set_inspector_open(false, cx),
+                },
+            );
+
         let palette_sub = cx.subscribe_in(
             &palette_overlay,
             window,
             |this, _, event: &PaletteEvent, window, cx| match event {
                 PaletteEvent::Execute(action) => this.execute_palette_action(action, window, cx),
-                PaletteEvent::Closed => {
-                    let focus = this.canvas.read(cx).focus_handle(cx);
-                    window.focus(&focus, cx);
-                }
+                PaletteEvent::Closed => this.focus_active_route(window, cx),
             },
         );
 
+        let initial_focus = canvas.read(cx).focus_handle(cx);
+        window.focus(&initial_focus, cx);
+
         Self {
             focus_handle: cx.focus_handle(),
-            dock_area,
-            _dock_skin: dock_skin,
+            settings_focus: cx.focus_handle(),
             store,
             canvas,
             sidebar,
@@ -137,13 +141,129 @@ impl MeraWorkbench {
             scripts,
             settings,
             palette_overlay,
-            project_menu_open: false,
-            _subs: vec![store_sub, palette_sub],
+            active_route: ShellRoute::Canvas,
+            history: vec![ShellRoute::Canvas],
+            history_ix: 0,
+            sidebar_collapsed: false,
+            inspector_open: true,
+            settings_open: false,
+            _subs: vec![
+                store_sub,
+                sidebar_sub,
+                canvas_sub,
+                inspector_sub,
+                palette_sub,
+            ],
+        }
+    }
+
+    fn can_go_back(&self) -> bool {
+        self.history_ix > 0
+    }
+
+    fn can_go_forward(&self) -> bool {
+        self.history_ix + 1 < self.history.len()
+    }
+
+    fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let route = self.active_route;
+        let back = self.can_go_back();
+        let forward = self.can_go_forward();
+        self.sidebar.update(cx, |sidebar, cx| {
+            sidebar.sync_navigation(route, back, forward, cx);
+        });
+    }
+
+    fn focus_active_route(&self, window: &mut Window, cx: &mut App) {
+        let handle = match self.active_route {
+            ShellRoute::Canvas => self.canvas.read(cx).focus_handle(cx),
+            ShellRoute::Library => self.library.read(cx).focus_handle(cx),
+            ShellRoute::Assets => self.assets.read(cx).focus_handle(cx),
+            ShellRoute::Collections => self.collections.read(cx).focus_handle(cx),
+            ShellRoute::Mods => self.mods.read(cx).focus_handle(cx),
+            ShellRoute::Scripts => self.scripts.read(cx).focus_handle(cx),
+            ShellRoute::Projects => self.projects.read(cx).focus_handle(cx),
+        };
+        window.focus(&handle, cx);
+    }
+
+    fn navigate_to(&mut self, route: ShellRoute, window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_route != route {
+            self.history.truncate(self.history_ix + 1);
+            self.history.push(route);
+            self.history_ix = self.history.len() - 1;
+            self.active_route = route;
+            self.sync_sidebar(cx);
+        }
+        self.focus_active_route(window, cx);
+        cx.notify();
+    }
+
+    fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_ix > 0 {
+            self.history_ix -= 1;
+            self.active_route = self.history[self.history_ix];
+            self.sync_sidebar(cx);
+            self.focus_active_route(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn go_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history_ix + 1 < self.history.len() {
+            self.history_ix += 1;
+            self.active_route = self.history[self.history_ix];
+            self.sync_sidebar(cx);
+            self.focus_active_route(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn set_sidebar_collapsed(&mut self, collapsed: bool, cx: &mut Context<Self>) {
+        if self.sidebar_collapsed != collapsed {
+            self.sidebar_collapsed = collapsed;
+            cx.notify();
+        }
+    }
+
+    fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.inspector_open = open;
+            self.canvas.update(cx, |canvas, cx| {
+                canvas.set_inspector_open(open, cx);
+            });
+            cx.notify();
+        }
+    }
+
+    fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.palette_overlay
+            .update(cx, |overlay, cx| overlay.close(cx));
+        self.settings_open = true;
+        self.settings
+            .update(cx, |panel, cx| panel.refresh_storage(cx));
+        window.focus(&self.settings_focus, cx);
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.settings_open = false;
+            self.focus_active_route(window, cx);
+            cx.notify();
+        }
+    }
+
+    fn toggle_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(window, cx);
+        } else {
+            self.open_settings(window, cx);
         }
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.project_menu_open = false;
+        self.settings_open = false;
         let currently_open = self.palette_overlay.read(cx).is_open();
         self.palette_overlay.update(cx, |overlay, cx| {
             if currently_open {
@@ -153,74 +273,6 @@ impl MeraWorkbench {
             }
         });
         cx.notify();
-    }
-
-    fn focus_dock_panel(
-        &mut self,
-        target: DockPanelTarget,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let (placement, panel_id, focus) = match target {
-            DockPanelTarget::Canvas => (
-                DockPlacement::Center,
-                PanelId::from(self.canvas.entity_id()),
-                self.canvas.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Items => (
-                DockPlacement::Left,
-                PanelId::from(self.sidebar.entity_id()),
-                self.sidebar.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Assets => (
-                DockPlacement::Left,
-                PanelId::from(self.assets.entity_id()),
-                self.assets.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Library => (
-                DockPlacement::Left,
-                PanelId::from(self.library.entity_id()),
-                self.library.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Collections => (
-                DockPlacement::Left,
-                PanelId::from(self.collections.entity_id()),
-                self.collections.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Projects => (
-                DockPlacement::Left,
-                PanelId::from(self.projects.entity_id()),
-                self.projects.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Inspector => (
-                DockPlacement::Right,
-                PanelId::from(self.inspector.entity_id()),
-                self.inspector.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Mods => (
-                DockPlacement::Right,
-                PanelId::from(self.mods.entity_id()),
-                self.mods.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Scripts => (
-                DockPlacement::Right,
-                PanelId::from(self.scripts.entity_id()),
-                self.scripts.read(cx).focus_handle(cx),
-            ),
-            DockPanelTarget::Settings => (
-                DockPlacement::Right,
-                PanelId::from(self.settings.entity_id()),
-                self.settings.read(cx).focus_handle(cx),
-            ),
-        };
-
-        self.dock_area.update(cx, |area, cx| {
-            if placement != DockPlacement::Center && !area.is_dock_open(placement) {
-                area.toggle_dock(placement, window, cx);
-            }
-            area.select_panel(panel_id, window, cx);
-        });
-        window.focus(&focus, cx);
     }
 
     fn execute_palette_action(
@@ -236,17 +288,34 @@ impl MeraWorkbench {
                     .update(cx, |store, cx| store.switch_project(id, cx));
             }
             PaletteAction::CreateProjectPrompt => {
-                self.focus_dock_panel(DockPanelTarget::Projects, window, cx);
+                self.navigate_to(ShellRoute::Projects, window, cx);
             }
-            PaletteAction::FocusPanel(target) => {
-                self.focus_dock_panel(*target, window, cx);
+            PaletteAction::Navigate(route) => {
+                self.navigate_to(*route, window, cx);
+            }
+            PaletteAction::OpenSettings => {
+                self.open_settings(window, cx);
+            }
+            PaletteAction::ToggleSidebar => {
+                self.set_sidebar_collapsed(!self.sidebar_collapsed, cx);
+            }
+            PaletteAction::ToggleInspector => {
+                if self.active_route != ShellRoute::Canvas {
+                    self.navigate_to(ShellRoute::Canvas, window, cx);
+                    self.set_inspector_open(true, cx);
+                } else {
+                    self.set_inspector_open(!self.inspector_open, cx);
+                }
             }
             PaletteAction::AddQuickNote => {
-                let (cx_w, cy_w) = self.canvas.read(cx).viewport_center_world();
-                let count = self.store.read(cx).items().len() + 1;
-                self.store.update(cx, |store, cx| {
-                    store.add_note(cx_w - 140, cy_w - 70, format!("Note #{count}"), cx);
-                });
+                self.navigate_to(ShellRoute::Canvas, window, cx);
+                self.canvas
+                    .update(cx, |canvas, cx| canvas.add_note_at_center(cx));
+            }
+            PaletteAction::SpawnStressNotes => {
+                self.navigate_to(ShellRoute::Canvas, window, cx);
+                self.store
+                    .update(cx, |store, cx| store.spawn_stress_notes(100, cx));
             }
             PaletteAction::FitView => {
                 self.canvas.update(cx, |canvas, cx| canvas.fit_to_view(cx));
@@ -285,227 +354,287 @@ impl MeraWorkbench {
         }
     }
 
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let is_dark = cx.theme().mode.is_dark();
-        let palette = MeraPalette::for_theme(cx.theme());
+    fn render_topbar_icon_btn(
+        id: &'static str,
+        icon: IconName,
+        enabled: bool,
+        active: bool,
+        palette: &MeraPalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id(id)
+            .w(px(28.))
+            .h(px(28.))
+            .rounded(px(RADIUS_SM))
+            .when_bg(active, palette.hover)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(if !enabled {
+                palette.fg4.opacity(0.6)
+            } else if active {
+                palette.fg
+            } else {
+                palette.fg2
+            })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            })
+            .child(Icon::new(icon).size(px(15.)))
+    }
 
-        let (active_id, active_name, project_count, mcp_addr) = {
+    fn render_topbar(&self, palette: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let (active_name, mcp_addr) = {
             let store_ref = self.store.read(cx);
-            let active_id = store_ref.active_project_id().as_str().to_owned();
-            let active_name = store_ref
+            let name = store_ref
                 .active_project()
                 .map(|p| p.name.clone())
-                .unwrap_or_else(|| active_id.clone());
-            let count = store_ref.projects().len();
-            let mcp_addr = store_ref.bridge().mcp_local_addr();
-            (active_id, active_name, count, mcp_addr)
+                .unwrap_or_else(|| store_ref.active_project_id().as_str().to_owned());
+            let mcp = store_ref.bridge().mcp_local_addr();
+            (name, mcp)
         };
 
+        let is_canvas = self.active_route == ShellRoute::Canvas;
+        let is_global = self.active_route.is_global();
+
         div()
-            .h(px(40.))
+            .id("workbench-topbar")
+            .h(px(TOPBAR_HEIGHT))
             .w_full()
-            .px_3()
-            .bg(palette.app)
+            .flex_shrink_0()
+            .bg(palette.surface)
             .border_b_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair_soft)
+            .px_3()
+            .when(self.sidebar_collapsed && cfg!(target_os = "macos"), |el| {
+                el.pl(px(72.))
+            })
             .flex()
             .items_center()
             .justify_between()
-            .gap_3()
+            .gap_2()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
+                    .when(self.sidebar_collapsed, |el| {
+                        el.child(
+                            div()
+                                .mr_2()
+                                .flex()
+                                .items_center()
+                                .gap_0p5()
+                                .child(Self::render_topbar_icon_btn(
+                                    "topbar-expand-sidebar",
+                                    IconName::PanelLeft,
+                                    true,
+                                    false,
+                                    palette,
+                                    |this, _, cx| this.set_sidebar_collapsed(false, cx),
+                                    cx,
+                                ))
+                                .child(Self::render_topbar_icon_btn(
+                                    "topbar-back",
+                                    IconName::ArrowLeft,
+                                    self.can_go_back(),
+                                    false,
+                                    palette,
+                                    |this, window, cx| this.go_back(window, cx),
+                                    cx,
+                                ))
+                                .child(Self::render_topbar_icon_btn(
+                                    "topbar-forward",
+                                    IconName::ArrowRight,
+                                    self.can_go_forward(),
+                                    false,
+                                    palette,
+                                    |this, window, cx| this.go_forward(window, cx),
+                                    cx,
+                                )),
+                        )
+                    })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag)
+                            .flex()
+                            .items_center()
+                            .gap_2()
                             .text_xs()
-                            .font_semibold()
                             .text_color(palette.fg2)
-                            .child("Mera"),
-                    )
-                    .child(
-                        Button::new("header-project-switcher")
-                            .small()
-                            .secondary()
-                            .icon(Icon::new(IconName::FolderOpen))
-                            .label(format!("{active_name} ({project_count})"))
-                            .tooltip(format!("Active project: {active_id} — click to switch"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.project_menu_open = !this.project_menu_open;
-                                cx.notify();
-                            })),
+                            .when(!is_global, |el| {
+                                el.child(
+                                    Icon::new(IconName::Folder)
+                                        .size(px(14.))
+                                        .text_color(palette.fg3),
+                                )
+                                .child(div().truncate().child(active_name))
+                                .child(div().text_color(palette.fg4).child("/"))
+                            })
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_medium()
+                                    .text_color(palette.fg)
+                                    .child(self.active_route.label()),
+                            ),
                     ),
-            )
-            .child(
-                Button::new("header-command-palette")
-                    .small()
-                    .ghost()
-                    .icon(Icon::new(IconName::Command))
-                    .label("Command Palette…  Cmd/Ctrl+K")
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.toggle_palette(window, cx);
-                    })),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1p5()
-                    .child(
-                        div()
+                    .flex_shrink_0()
+                    .child(match mcp_addr {
+                        Some(addr) => div()
                             .px_2()
                             .py(px(3.))
                             .rounded(px(RADIUS_XS))
-                            .bg(palette.tile)
+                            .bg(palette.accent_tint)
+                            .border_1()
+                            .border_color(palette.accent_line)
                             .text_xs()
-                            .text_color(if mcp_addr.is_some() {
-                                palette.ok
-                            } else {
-                                palette.fg3
-                            })
-                            .child(match mcp_addr {
-                                Some(addr) => format!("MCP :{}", addr.port()),
-                                None => "MCP off".to_owned(),
-                            }),
-                    )
-                    .child(
-                        Button::new("header-theme-btn")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(if is_dark {
-                                IconName::Sun
-                            } else {
-                                IconName::Moon
-                            }))
-                            .tooltip("Toggle Light / Dark theme")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let next = toggle_theme(Some(window), cx);
-                                this.store
-                                    .update(cx, |store, cx| store.persist_theme_mode(next, cx));
-                            })),
-                    )
-                    .child(
-                        Button::new("header-settings-btn")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::Settings))
-                            .tooltip("Open Settings & Storage")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.focus_dock_panel(DockPanelTarget::Settings, window, cx);
-                            })),
-                    ),
+                            .font_medium()
+                            .text_color(palette.accent)
+                            .child(format!("MCP :{}", addr.port())),
+                        None => div()
+                            .px_1p5()
+                            .py(px(3.))
+                            .text_xs()
+                            .text_color(palette.fg4)
+                            .child("MCP off"),
+                    })
+                    .when(is_canvas, |el| {
+                        el.child(Self::render_topbar_icon_btn(
+                            "topbar-inspector-toggle",
+                            IconName::PanelRight,
+                            true,
+                            self.inspector_open,
+                            palette,
+                            |this, _, cx| this.set_inspector_open(!this.inspector_open, cx),
+                            cx,
+                        ))
+                    }),
             )
     }
 
-    fn render_project_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if !self.project_menu_open {
+    fn render_active_route(&self) -> impl IntoElement {
+        match self.active_route {
+            ShellRoute::Canvas => self.canvas.clone().into_any_element(),
+            ShellRoute::Library => self.library.clone().into_any_element(),
+            ShellRoute::Assets => self.assets.clone().into_any_element(),
+            ShellRoute::Collections => self.collections.clone().into_any_element(),
+            ShellRoute::Mods => self.mods.clone().into_any_element(),
+            ShellRoute::Scripts => self.scripts.clone().into_any_element(),
+            ShellRoute::Projects => self.projects.clone().into_any_element(),
+        }
+    }
+
+    fn render_settings_modal(
+        &self,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        if !self.settings_open {
             return div().into_any_element();
         }
-        let palette = MeraPalette::for_theme(cx.theme());
-        let store_ref = self.store.read(cx);
-        let active_id = store_ref.active_project_id().as_str().to_owned();
-        let projects = store_ref.projects().to_vec();
 
         div()
-            .id("project-switcher-backdrop")
+            .id("settings-modal-backdrop")
             .absolute()
             .inset_0()
+            .bg(palette.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
-                    this.project_menu_open = false;
-                    cx.notify();
+                cx.listener(|this, _, window, cx| {
+                    this.close_settings(window, cx);
+                    cx.stop_propagation();
                 }),
             )
             .child(
                 div()
-                    .id("project-switcher-popover")
-                    .absolute()
-                    .top(px(42.))
-                    .left(px(56.))
-                    .w(px(280.))
-                    .p_2()
-                    .rounded(px(RADIUS_LG))
-                    .bg(palette.surface)
+                    .id("settings-modal-dialog")
+                    .track_focus(&self.settings_focus)
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "escape" {
+                            this.close_settings(window, cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .w(px(760.))
+                    .max_w_full()
+                    .h(px(620.))
+                    .max_h_full()
+                    .rounded(px(RADIUS_SHELL))
+                    .bg(palette.ground)
                     .border_1()
                     .border_color(palette.hair_strong)
                     .shadow_lg()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap_1()
                     .text_color(palette.fg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px_2()
-                            .py_1()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.fg2)
-                            .child("Switch Project"),
-                    )
-                    .children(projects.into_iter().map(|proj| {
-                        let is_active = proj.id == active_id;
-                        let pid = proj.id.clone();
-                        div()
-                            .id(SharedString::from(format!("hdr-proj-{}", proj.id)))
-                            .px_2()
-                            .py_1p5()
-                            .rounded(px(RADIUS_SM))
-                            .when_bg(is_active, palette.accent_tint)
-                            .hover(|s| s.bg(palette.hover))
+                            .h(px(TOPBAR_HEIGHT))
+                            .flex_shrink_0()
+                            .px_4()
+                            .bg(palette.surface)
+                            .border_b_1()
+                            .border_color(palette.hair_soft)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap_2()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.project_menu_open = false;
-                                if !is_active {
-                                    let id = pid.clone();
-                                    this.store
-                                        .update(cx, |store, cx| store.switch_project(id, cx));
-                                }
-                                cx.notify();
-                            }))
                             .child(
                                 div()
-                                    .flex_1()
-                                    .min_w_0()
                                     .flex()
-                                    .flex_col()
+                                    .items_center()
+                                    .gap_2()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.fg)
                                     .child(
-                                        div().truncate().text_xs().font_medium().child(proj.name),
+                                        Icon::new(IconName::Settings)
+                                            .size(px(15.))
+                                            .text_color(palette.fg2),
                                     )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_xs()
-                                            .text_color(palette.fg3)
-                                            .child(proj.id),
-                                    ),
+                                    .child("Settings"),
                             )
-                            .when(is_active, |el| {
-                                el.child(
-                                    div()
-                                        .text_color(palette.accent)
-                                        .child(Icon::new(IconName::Check).size(px(13.))),
-                                )
-                            })
-                    }))
-                    .child(div().h(px(1.)).my_1().bg(palette.hair_strong))
-                    .child(
-                        Button::new("hdr-manage-projects")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::FolderPlus))
-                            .label("Manage / New Project…")
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.project_menu_open = false;
-                                this.focus_dock_panel(DockPanelTarget::Projects, window, cx);
-                                cx.notify();
-                            })),
-                    ),
+                            .child(
+                                div()
+                                    .id("settings-modal-close")
+                                    .w(px(28.))
+                                    .h(px(28.))
+                                    .rounded(px(RADIUS_SM))
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(palette.fg2)
+                                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_settings(window, cx);
+                                    }))
+                                    .child(Icon::new(IconName::X).size(px(15.))),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(self.settings.clone())),
             )
             .into_any_element()
     }
@@ -513,19 +642,93 @@ impl MeraWorkbench {
 
 impl Render for MeraWorkbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let palette = MeraPalette::for_theme(cx.theme());
+        let show_inspector = self.active_route == ShellRoute::Canvas && self.inspector_open;
+
         div()
             .id("mera-workbench-root")
             .track_focus(&self.focus_handle)
             .on_action(cx.listener(|this, _: &ToggleCommandPalette, window, cx| {
                 this.toggle_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleSettingsModal, window, cx| {
+                this.toggle_settings(window, cx);
+            }))
             .relative()
             .size_full()
+            .overflow_hidden()
+            .bg(palette.app)
+            .text_color(palette.fg)
             .flex()
-            .flex_col()
-            .child(self.render_header(cx))
-            .child(div().flex_1().min_h_0().child(self.dock_area.clone()))
-            .child(self.render_project_menu(cx))
+            .when(!self.sidebar_collapsed, |el| el.child(self.sidebar.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .pt(px(8.))
+                    .pr(px(8.))
+                    .pb(px(8.))
+                    .pl(if self.sidebar_collapsed {
+                        px(8.)
+                    } else {
+                        px(0.)
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .rounded(px(RADIUS_SHELL))
+                            .bg(palette.ground)
+                            .border_1()
+                            .border_color(palette.hair)
+                            .shadow_md()
+                            .overflow_hidden()
+                            .flex()
+                            .flex_col()
+                            .child(self.render_topbar(&palette, cx))
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .overflow_hidden()
+                                    .child(self.render_active_route())
+                                    .when(show_inspector, |el| {
+                                        el.child(
+                                            div()
+                                                .id("floating-inspector-drawer")
+                                                .absolute()
+                                                .top(px(16.))
+                                                .right(px(16.))
+                                                .bottom(px(16.))
+                                                .w(px(INSPECTOR_WIDTH))
+                                                .rounded(px(RADIUS_SHELL))
+                                                .bg(palette.surface)
+                                                .border_1()
+                                                .border_color(palette.hair)
+                                                .shadow_lg()
+                                                .overflow_hidden()
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .child(self.inspector.clone()),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+            .child(self.render_settings_modal(&palette, cx))
             .child(self.palette_overlay.clone())
     }
 }
@@ -541,6 +744,11 @@ const COMMAND_PALETTE_KEYSTROKE: &str = "cmd-k";
 #[cfg(not(target_os = "macos"))]
 const COMMAND_PALETTE_KEYSTROKE: &str = "ctrl-k";
 
+#[cfg(target_os = "macos")]
+const SETTINGS_KEYSTROKE: &str = "cmd-,";
+#[cfg(not(target_os = "macos"))]
+const SETTINGS_KEYSTROKE: &str = "ctrl-,";
+
 fn main() {
     let bridge = HostBridge::bootstrap_desktop(resolve_gpui_dir_override())
         .expect("failed to bootstrap HostBridge");
@@ -551,17 +759,21 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            cx.bind_keys([KeyBinding::new(
-                COMMAND_PALETTE_KEYSTROKE,
-                ToggleCommandPalette,
-                None,
-            )]);
+            cx.bind_keys([
+                KeyBinding::new(COMMAND_PALETTE_KEYSTROKE, ToggleCommandPalette, None),
+                KeyBinding::new(SETTINGS_KEYSTROKE, ToggleSettingsModal, None),
+            ]);
             theme::install_mera_themes(cx, saved_theme_mode);
 
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
             gpui_kit::open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    titlebar: Some(TitlebarOptions {
+                        title: None,
+                        appears_transparent: true,
+                        traffic_light_position: Some(point(px(14.), px(16.))),
+                    }),
                     ..Default::default()
                 },
                 cx,

@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{
@@ -12,10 +11,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window,
-    div, px, size,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px, size,
 };
 use mera_core::model::AssetId;
 
@@ -249,27 +247,9 @@ impl AssetsPanel {
     }
 }
 
-impl EventEmitter<PanelEvent> for AssetsPanel {}
-
 impl Focusable for AssetsPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for AssetsPanel {
-    fn panel_name(&self) -> &'static str {
-        "AssetsPanel"
-    }
-
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for AssetsPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Assets"
     }
 }
 
@@ -295,7 +275,7 @@ impl Render for AssetsPanel {
 
         div()
             .size_full()
-            .bg(palette.app)
+            .bg(palette.ground)
             .flex()
             .flex_col()
             .gap_2p5()

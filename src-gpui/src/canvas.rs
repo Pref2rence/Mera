@@ -6,24 +6,25 @@ use std::sync::Arc;
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle,
     Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
-    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString, Styled as _,
-    StyledImage as _, Subscription, Window, canvas, div, fill, img, point, px, size,
+    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString,
+    StatefulInteractiveElement as _, Styled as _, StyledImage as _, Subscription, Window, canvas,
+    div, fill, img, point, px, size,
 };
 use mera_core::board::{BoardItem, BoardItemKind};
 use mera_core::model::BoardItemId;
 
 use crate::bridge::AssetResolution;
+use crate::panels::WhenBg as _;
 use crate::state::{BoardStore, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{
-    CANVAS_GRID_SPACING, FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_LG, RADIUS_MD,
-    RADIUS_SM, RADIUS_XS,
+    CANVAS_GRID_SPACING, FONT_SIZE_CAPTION, FONT_SIZE_UI, INSPECTOR_WIDTH, MeraPalette, RADIUS_LG,
+    RADIUS_MD, RADIUS_SM, RADIUS_XS, ShellRoute,
 };
 use crate::thumbnails::{
     AssetLookupState, AssetRegistry, BoundedImageCache, CollectionLookupState,
@@ -213,12 +214,14 @@ struct CardLayout {
 
 #[derive(Clone, Copy)]
 struct HudSnapshot {
-    visible_count: usize,
-    total_count: usize,
-    version: u64,
     selection_count: usize,
     can_undo: bool,
     can_redo: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasShellEvent {
+    Navigate(ShellRoute),
 }
 
 #[derive(Clone)]
@@ -269,9 +272,11 @@ pub struct BoardCanvasPanel {
     last_collection_epoch: u64,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     pending_initial_fit: bool,
+    inspector_open: bool,
     show_fps: bool,
     drag: Option<DragState>,
     pending_moves: Option<PendingMoveOverlay>,
+    pending_select_from_ids: Option<BTreeSet<BoardItemId>>,
     editing: Option<InlineNoteEditor>,
     _subs: Vec<Subscription>,
 }
@@ -280,46 +285,70 @@ impl BoardCanvasPanel {
     pub fn new(store: Entity<BoardStore>, cx: &mut Context<Self>) -> Self {
         let bridge = Arc::clone(store.read(cx).bridge());
         let assets = cx.new(|cx| AssetRegistry::new(bridge, cx));
-        let store_sub = cx.observe(&store, |this, store, cx| {
-            let (project_epoch, collection_epoch, board_version, error_seq, has_items) = {
-                let s = store.read(cx);
-                (
-                    s.project_epoch(),
-                    s.collection_epoch(),
-                    s.version(),
-                    s.dispatch_error_seq(),
-                    !s.items().is_empty(),
-                )
-            };
-            if project_epoch != this.last_project_epoch {
-                this.last_project_epoch = project_epoch;
-                this.last_collection_epoch = collection_epoch;
-                this.drag = None;
-                this.pending_moves = None;
-                this.editing = None;
-                this.assets
-                    .update(cx, |registry, cx| registry.invalidate_all(cx));
-                if has_items {
-                    this.fit_to_view(cx);
-                } else {
-                    this.reset_view(cx);
+        let store_sub =
+            cx.observe(&store, |this, store, cx| {
+                let (
+                    project_epoch,
+                    collection_epoch,
+                    board_version,
+                    error_seq,
+                    has_items,
+                    new_item_id,
+                ) = {
+                    let s = store.read(cx);
+                    let new_id = this.pending_select_from_ids.as_ref().and_then(|prev_ids| {
+                        s.items()
+                            .iter()
+                            .rev()
+                            .find(|item| !prev_ids.contains(item.id()))
+                            .map(|item| item.id().clone())
+                    });
+                    (
+                        s.project_epoch(),
+                        s.collection_epoch(),
+                        s.version(),
+                        s.dispatch_error_seq(),
+                        !s.items().is_empty(),
+                        new_id,
+                    )
+                };
+                if let Some(new_id) = new_item_id {
+                    this.pending_select_from_ids = None;
+                    let store_entity = store.clone();
+                    cx.defer(move |cx| {
+                        store_entity.update(cx, |s, cx| s.select(Some(new_id), cx));
+                    });
                 }
-            } else {
-                if this
-                    .pending_moves
-                    .as_ref()
-                    .is_some_and(|pending| pending.should_clear(board_version, error_seq))
-                {
-                    this.pending_moves = None;
-                }
-                if collection_epoch != this.last_collection_epoch {
+                if project_epoch != this.last_project_epoch {
+                    this.last_project_epoch = project_epoch;
                     this.last_collection_epoch = collection_epoch;
+                    this.drag = None;
+                    this.pending_moves = None;
+                    this.pending_select_from_ids = None;
+                    this.editing = None;
                     this.assets
-                        .update(cx, |registry, cx| registry.invalidate_collections(cx));
+                        .update(cx, |registry, cx| registry.invalidate_all(cx));
+                    if has_items {
+                        this.fit_to_view(cx);
+                    } else {
+                        this.reset_view(cx);
+                    }
+                } else {
+                    if this
+                        .pending_moves
+                        .as_ref()
+                        .is_some_and(|pending| pending.should_clear(board_version, error_seq))
+                    {
+                        this.pending_moves = None;
+                    }
+                    if collection_epoch != this.last_collection_epoch {
+                        this.last_collection_epoch = collection_epoch;
+                        this.assets
+                            .update(cx, |registry, cx| registry.invalidate_collections(cx));
+                    }
                 }
-            }
-            cx.notify();
-        });
+                cx.notify();
+            });
         let assets_sub = cx.observe(&assets, |_, _, cx| cx.notify());
         Self {
             focus_handle: cx.focus_handle(),
@@ -332,12 +361,35 @@ impl BoardCanvasPanel {
             last_collection_epoch: 0,
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
             pending_initial_fit: true,
+            inspector_open: true,
             show_fps: initial_show_fps(),
             drag: None,
             pending_moves: None,
+            pending_select_from_ids: None,
             editing: None,
             _subs: vec![store_sub, assets_sub],
         }
+    }
+
+    pub fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.inspector_open != open {
+            self.inspector_open = open;
+            cx.notify();
+        }
+    }
+
+    pub fn add_note_at_center(&mut self, cx: &mut Context<Self>) {
+        let (cx_w, cy_w) = self.viewport_center_world();
+        let (prev_ids, count) = {
+            let s = self.store.read(cx);
+            let ids: BTreeSet<BoardItemId> =
+                s.items().iter().map(|item| item.id().clone()).collect();
+            (ids, s.items().len() + 1)
+        };
+        self.pending_select_from_ids = Some(prev_ids);
+        self.store.update(cx, |store, cx| {
+            store.add_note(cx_w - 140, cy_w - 70, format!("Note #{count}"), cx);
+        });
     }
 
     pub fn viewport_center_world(&self) -> (i64, i64) {
@@ -773,11 +825,15 @@ impl BoardCanvasPanel {
 
         let font_px = (FONT_SIZE_UI * zoom).clamp(7.5, 24.0);
         let caption_px = (FONT_SIZE_CAPTION * zoom).clamp(7.0, 18.0);
-        let pad_px = (10.0 * zoom).clamp(3.0, 16.0);
-        let radius_px = (RADIUS_SM * zoom).clamp(3.0, 14.0);
         let is_compact = zoom < COMPACT_LOD_ZOOM;
         let is_locked = item.is_locked();
         let is_note = matches!(item.kind(), BoardItemKind::Note { .. });
+        let pad_px = if is_note {
+            (15.0 * zoom).clamp(4.0, 20.0)
+        } else {
+            (12.0 * zoom).clamp(3.0, 16.0)
+        };
+        let radius_px = (RADIUS_LG * zoom).clamp(4.0, 18.0);
 
         let card_bg = if is_note {
             palette.note
@@ -786,8 +842,6 @@ impl BoardCanvasPanel {
         };
         let card_border = if is_selected {
             palette.accent
-        } else if is_note {
-            palette.hair_strong
         } else {
             palette.hair
         };
@@ -1039,34 +1093,73 @@ impl BoardCanvasPanel {
         )
     }
 
+    fn render_hud_icon_btn(
+        id: &'static str,
+        icon: IconName,
+        active: bool,
+        enabled: bool,
+        palette: &MeraPalette,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        div()
+            .id(id)
+            .w(px(32.))
+            .h(px(30.))
+            .rounded(px(RADIUS_SM))
+            .border_1()
+            .border_color(if active {
+                palette.accent_line
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .when_bg(active, palette.accent_tint)
+            .text_color(if !enabled {
+                palette.fg4.opacity(0.6)
+            } else if active {
+                palette.accent
+            } else {
+                palette.fg2
+            })
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .when(!active, |s| {
+                        s.hover(|h| h.bg(palette.hover).text_color(palette.fg))
+                    })
+                    .on_click(cx.listener(move |this, _, window, cx| on_click(this, window, cx)))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(Icon::new(icon).size(px(15.)))
+            .into_any_element()
+    }
+
     fn render_hud(
         &self,
         palette: &MeraPalette,
         hud: HudSnapshot,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let plate_bg = palette.surface.opacity(0.95);
-        let plate_border = palette.hair_strong;
+        let plate_bg = palette.surface.opacity(0.96);
+        let plate_border = palette.hair;
         let active_tool = if self.space_held {
             CanvasTool::Pan
         } else {
             self.tool
         };
         let HudSnapshot {
-            visible_count,
-            total_count,
-            version,
             selection_count,
             can_undo,
             can_redo,
         } = hud;
 
-        let left_dock = div()
-            .absolute()
-            .bottom(px(16.))
-            .left(px(16.))
-            .px(px(6.))
-            .py(px(4.))
+        let divider = || div().w(px(1.)).h(px(16.)).mx_0p5().bg(palette.hair);
+
+        let left_pill = div()
+            .id("canvas-hud-tools")
+            .px_1p5()
+            .py_1()
             .bg(plate_bg)
             .border_1()
             .border_color(plate_border)
@@ -1074,110 +1167,132 @@ impl BoardCanvasPanel {
             .shadow_md()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                Button::new("hud-tool-select")
-                    .xsmall()
-                    .icon(Icon::new(IconName::MousePointer2))
-                    .tooltip("Select & Marquee (V)")
-                    .when_else(
-                        active_tool == CanvasTool::Select,
-                        |b| b.primary(),
-                        |b| b.ghost(),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.tool = CanvasTool::Select;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                Button::new("hud-tool-pan")
-                    .xsmall()
-                    .icon(Icon::new(IconName::Hand))
-                    .tooltip("Pan (H or hold Space)")
-                    .when_else(
-                        active_tool == CanvasTool::Pan,
-                        |b| b.primary(),
-                        |b| b.ghost(),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.tool = CanvasTool::Pan;
-                        window.focus(&this.focus_handle, cx);
-                        cx.notify();
-                    })),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(16.))
-                    .mx(px(2.))
-                    .bg(palette.hair_strong),
-            )
-            .child(
-                Button::new("hud-undo")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::Undo2))
-                    .tooltip("Undo (Cmd/Ctrl+Z)")
-                    .disabled(!can_undo)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.store.update(cx, |store, cx| store.undo(cx));
-                        window.focus(&this.focus_handle, cx);
-                    })),
-            )
-            .child(
-                Button::new("hud-redo")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::Redo2))
-                    .tooltip("Redo (Cmd/Ctrl+Shift+Z)")
-                    .disabled(!can_redo)
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.store.update(cx, |store, cx| store.redo(cx));
-                        window.focus(&this.focus_handle, cx);
-                    })),
-            )
+            .child(Self::render_hud_icon_btn(
+                "hud-tool-select",
+                IconName::MousePointer2,
+                active_tool == CanvasTool::Select,
+                true,
+                palette,
+                |this, window, cx| {
+                    this.tool = CanvasTool::Select;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(Self::render_hud_icon_btn(
+                "hud-tool-pan",
+                IconName::Hand,
+                active_tool == CanvasTool::Pan,
+                true,
+                palette,
+                |this, window, cx| {
+                    this.tool = CanvasTool::Pan;
+                    window.focus(&this.focus_handle, cx);
+                    cx.notify();
+                },
+                cx,
+            ))
+            .child(divider())
+            .child(Self::render_hud_icon_btn(
+                "hud-add-note",
+                IconName::StickyNotePlus,
+                false,
+                true,
+                palette,
+                |this, window, cx| {
+                    this.add_note_at_center(cx);
+                    window.focus(&this.focus_handle, cx);
+                },
+                cx,
+            ))
+            .child(Self::render_hud_icon_btn(
+                "hud-open-collections",
+                IconName::Layers,
+                false,
+                true,
+                palette,
+                |_, _, cx| {
+                    cx.emit(CanvasShellEvent::Navigate(ShellRoute::Collections));
+                },
+                cx,
+            ))
+            .child(Self::render_hud_icon_btn(
+                "hud-open-assets",
+                IconName::Images,
+                false,
+                true,
+                palette,
+                |_, _, cx| {
+                    cx.emit(CanvasShellEvent::Navigate(ShellRoute::Assets));
+                },
+                cx,
+            ))
+            .child(divider())
+            .child(Self::render_hud_icon_btn(
+                "hud-undo",
+                IconName::Undo2,
+                false,
+                can_undo,
+                palette,
+                |this, window, cx| {
+                    this.store.update(cx, |store, cx| store.undo(cx));
+                    window.focus(&this.focus_handle, cx);
+                },
+                cx,
+            ))
+            .child(Self::render_hud_icon_btn(
+                "hud-redo",
+                IconName::Redo2,
+                false,
+                can_redo,
+                palette,
+                |this, window, cx| {
+                    this.store.update(cx, |store, cx| store.redo(cx));
+                    window.focus(&this.focus_handle, cx);
+                },
+                cx,
+            ))
             .when(selection_count > 0, |bar| {
-                bar.child(
-                    div()
-                        .w(px(1.))
-                        .h(px(16.))
-                        .mx(px(2.))
-                        .bg(palette.hair_strong),
-                )
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.accent_tint)
-                        .text_xs()
-                        .font_medium()
-                        .text_color(palette.accent)
-                        .child(format!("{selection_count} selected")),
-                )
-                .child(
-                    Button::new("hud-delete-selected")
-                        .xsmall()
-                        .danger()
-                        .icon(Icon::new(IconName::Trash))
-                        .tooltip("Delete selected (Delete / Backspace)")
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.store.update(cx, |store, cx| store.remove_selected(cx));
-                            window.focus(&this.focus_handle, cx);
-                        })),
-                )
+                bar.child(divider())
+                    .child(
+                        div()
+                            .px_2()
+                            .py(px(3.))
+                            .rounded(px(RADIUS_XS))
+                            .bg(palette.accent_tint)
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.accent)
+                            .child(format!("{selection_count} selected")),
+                    )
+                    .child(
+                        div()
+                            .id("hud-delete-selected")
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.fg2)
+                            .hover(|s| s.bg(palette.err.opacity(0.12)).text_color(palette.err))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.store.update(cx, |store, cx| store.remove_selected(cx));
+                                window.focus(&this.focus_handle, cx);
+                            }))
+                            .child(Icon::new(IconName::Trash).size(px(14.))),
+                    )
             });
 
-        let zoom_bar = div()
-            .absolute()
-            .bottom(px(16.))
-            .right(px(16.))
-            .px(px(8.))
-            .py(px(4.))
+        let right_pill = div()
+            .id("canvas-hud-zoom")
+            .px_1p5()
+            .py_1()
             .bg(plate_bg)
             .border_1()
             .border_color(plate_border)
@@ -1185,73 +1300,99 @@ impl BoardCanvasPanel {
             .shadow_md()
             .flex()
             .items_center()
-            .gap_1()
+            .gap_0p5()
             .text_xs()
             .text_color(palette.fg2)
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .pr(px(4.))
-                    .child(format!("{visible_count}/{total_count} · v{version}")),
-            )
-            .child(
-                div()
-                    .w(px(1.))
-                    .h(px(16.))
-                    .mx(px(2.))
-                    .bg(palette.hair_strong),
-            )
-            .child(
-                Button::new("hud-zoom-out")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::Minus))
-                    .tooltip("Zoom out (Cmd/Ctrl+-)")
+                    .id("hud-zoom-out")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_by_step(0.8, cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
+                    }))
+                    .child(Icon::new(IconName::Minus).size(px(14.))),
             )
             .child(
-                Button::new("hud-zoom-reset")
-                    .xsmall()
-                    .ghost()
-                    .label(format!("{:.0}%", self.viewport.zoom * 100.0))
-                    .tooltip("Reset zoom to 100%")
+                div()
+                    .id("hud-zoom-reset")
+                    .h(px(28.))
+                    .min_w(px(46.))
+                    .px_1p5()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_xs()
+                    .font_medium()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.reset_view(cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
+                    }))
+                    .child(format!("{:.0}%", self.viewport.zoom * 100.0)),
             )
             .child(
-                Button::new("hud-zoom-in")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::Plus))
-                    .tooltip("Zoom in (Cmd/Ctrl+=)")
+                div()
+                    .id("hud-zoom-in")
+                    .w(px(28.))
+                    .h(px(28.))
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.zoom_by_step(1.25, cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
+                    }))
+                    .child(Icon::new(IconName::Plus).size(px(14.))),
             )
             .child(
-                Button::new("hud-zoom-fit")
-                    .xsmall()
-                    .ghost()
-                    .icon(Icon::new(IconName::Scan))
-                    .tooltip("Fit all items (Cmd/Ctrl+0)")
+                div()
+                    .id("hud-zoom-fit")
+                    .h(px(28.))
+                    .px_2()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap_1()
+                    .text_xs()
+                    .font_medium()
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.fit_to_view(cx);
                         window.focus(&this.focus_handle, cx);
-                    })),
+                    }))
+                    .child(Icon::new(IconName::Scan).size(px(13.)))
+                    .child("Fit"),
             );
 
         div()
             .absolute()
-            .inset_0()
-            .child(left_dock)
-            .child(zoom_bar)
+            .bottom(px(16.))
+            .left_0()
+            .right_0()
+            .when(self.inspector_open, |el| el.pr(px(INSPECTOR_WIDTH + 16.0)))
+            .flex()
+            .justify_center()
+            .items_center()
+            .gap_3()
+            .child(left_pill)
+            .child(right_pill)
             .into_any_element()
     }
 }
@@ -1273,6 +1414,42 @@ fn render_note_body(content: &str, layout: CardLayout, palette: &MeraPalette) ->
         pad_px,
     } = layout;
     let icon_px = (caption_px * 1.05).clamp(8.0, 14.0);
+    let body_px = (font_px * 0.94).clamp(7.0, 22.0);
+    let trimmed = content.trim();
+
+    if trimmed.is_empty() {
+        return div()
+            .flex_1()
+            .w_full()
+            .h_full()
+            .p(px(pad_px))
+            .flex()
+            .flex_col()
+            .gap(px((pad_px * 0.35).max(2.0)))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_size(px(font_px))
+                            .text_color(palette.fg3)
+                            .child("Double-click to edit"),
+                    )
+                    .when(is_locked, |el| el.child(lock_badge(palette, icon_px))),
+            )
+            .into_any_element();
+    }
+
+    let (first_line, rest) = match content.split_once('\n') {
+        Some((head, tail)) => (head.trim_end(), tail.trim_start_matches('\n')),
+        None => (content, ""),
+    };
+
     div()
         .flex_1()
         .w_full()
@@ -1280,34 +1457,34 @@ fn render_note_body(content: &str, layout: CardLayout, palette: &MeraPalette) ->
         .p(px(pad_px))
         .flex()
         .flex_col()
-        .gap(px((pad_px * 0.5).max(2.0)))
+        .gap(px((pad_px * 0.4).max(2.0)))
         .overflow_hidden()
         .child(
             div()
                 .flex()
-                .items_center()
+                .items_start()
                 .justify_between()
-                .text_size(px(caption_px))
-                .font_medium()
-                .text_color(palette.fg2)
-                .child("Note")
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(font_px))
+                        .font_medium()
+                        .text_color(palette.fg)
+                        .child(first_line.to_owned()),
+                )
                 .when(is_locked, |el| el.child(lock_badge(palette, icon_px))),
         )
-        .when(!is_compact, |el| {
-            let is_empty = content.trim().is_empty();
-            let display_text = if is_empty {
-                "Double-click to edit".to_owned()
-            } else {
-                content.to_owned()
-            };
+        .when(!is_compact && !rest.trim().is_empty(), |el| {
             el.child(
                 div()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .text_size(px(font_px))
-                    .text_color(if is_empty { palette.fg3 } else { palette.fg })
-                    .child(display_text),
+                    .text_size(px(body_px))
+                    .text_color(palette.fg2)
+                    .child(rest.to_owned()),
             )
         })
         .into_any_element()
@@ -1328,10 +1505,12 @@ fn render_asset_body(
         ..
     } = layout;
     let icon_px = (caption_px * 1.15).clamp(8.0, 16.0);
-    let inner_radius = (RADIUS_XS * (pad_px / 10.0)).clamp(2.0, 8.0);
-    let (media_icon, media_el) = match state {
+    let inner_radius = (RADIUS_SM * (pad_px / 12.0)).clamp(2.0, 10.0);
+    let badge_px = (caption_px * 0.85).clamp(6.0, 11.0);
+    let (media_icon, media_badge, media_el) = match state {
         AssetLookupState::Pending => (
             IconName::FileImage,
+            None,
             render_media_fallback(
                 IconName::FileImage,
                 "Loading…",
@@ -1354,7 +1533,7 @@ fn render_asset_body(
                 is_compact,
                 caption_px,
             );
-            (IconName::FileImage, image)
+            (IconName::FileImage, Some("Image".to_owned()), image)
         }
         AssetLookupState::Ready(AssetResolution::Text {
             snippet,
@@ -1371,26 +1550,25 @@ fn render_asset_body(
                     .text_size(px((caption_px * 0.9).clamp(6.5, 13.0)))
                     .text_color(palette.fg2)
                     .child(if snippet.trim().is_empty() {
-                        media_type
+                        media_type.clone()
                     } else {
                         snippet
                     })
                     .into_any_element()
             };
-            (IconName::FileText, el)
+            (IconName::FileText, Some("Text".to_owned()), el)
         }
-        AssetLookupState::Ready(AssetResolution::Other { media_type, .. }) => (
-            IconName::FileBox,
-            render_media_fallback(
+        AssetLookupState::Ready(AssetResolution::Other { media_type, .. }) => {
+            let kind = friendly_media_label(&media_type).to_owned();
+            (
                 IconName::FileBox,
-                friendly_media_label(&media_type),
-                is_compact,
-                caption_px,
-                palette,
-            ),
-        ),
+                Some(kind.clone()),
+                render_media_fallback(IconName::FileBox, &kind, is_compact, caption_px, palette),
+            )
+        }
         AssetLookupState::Ready(AssetResolution::Missing) => (
             IconName::ImageOff,
+            Some("Missing".to_owned()),
             render_media_fallback(
                 IconName::ImageOff,
                 "Missing asset",
@@ -1408,7 +1586,7 @@ fn render_asset_body(
         .p(px(pad_px))
         .flex()
         .flex_col()
-        .gap(px((pad_px * 0.6).max(2.0)))
+        .gap(px((pad_px * 0.65).max(2.0)))
         .overflow_hidden()
         .child(
             div()
@@ -1441,18 +1619,37 @@ fn render_asset_body(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .min_w_0()
-                    .text_size(px(caption_px))
-                    .font_medium()
-                    .text_color(palette.fg)
                     .child(
                         div()
                             .flex_shrink_0()
                             .text_color(palette.fg3)
                             .child(Icon::new(media_icon).size(px(icon_px))),
                     )
-                    .child(div().flex_1().truncate().child(artifact_id.to_owned())),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(caption_px))
+                            .font_medium()
+                            .text_color(palette.fg)
+                            .child(artifact_id.to_owned()),
+                    )
+                    .when_some(media_badge, |row, label| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px((pad_px * 0.45).max(3.0)))
+                                .py(px(1.5))
+                                .rounded(px((RADIUS_XS * (pad_px / 12.0)).max(2.0)))
+                                .bg(palette.tile)
+                                .text_size(px(badge_px))
+                                .text_color(palette.fg2)
+                                .child(label),
+                        )
+                    }),
             )
         })
         .into_any_element()
@@ -1679,10 +1876,16 @@ fn render_collection_body(
         .child(preview_grid)
         .when(!is_compact, |el| {
             el.child(
-                div()
-                    .text_size(px(caption_px))
-                    .text_color(palette.fg2)
-                    .child(count_label),
+                div().flex().items_center().child(
+                    div()
+                        .px(px((pad_px * 0.5).max(3.0)))
+                        .py(px(1.5))
+                        .rounded(px((RADIUS_XS * (pad_px / 12.0)).max(2.0)))
+                        .bg(palette.tile)
+                        .text_size(px((caption_px * 0.9).clamp(6.5, 13.0)))
+                        .text_color(palette.fg2)
+                        .child(count_label),
+                ),
             )
         })
         .into_any_element()
@@ -1827,31 +2030,11 @@ fn friendly_media_label(media_type: &str) -> &str {
     }
 }
 
-impl EventEmitter<PanelEvent> for BoardCanvasPanel {}
+impl EventEmitter<CanvasShellEvent> for BoardCanvasPanel {}
 
 impl Focusable for BoardCanvasPanel {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
-    }
-}
-
-impl BasePanel for BoardCanvasPanel {
-    fn panel_name(&self) -> &'static str {
-        "BoardCanvasPanel"
-    }
-
-    fn closable(&self, _: &App) -> bool {
-        false
-    }
-}
-
-impl Panel for BoardCanvasPanel {
-    fn title(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        "Board Canvas"
-    }
-
-    fn inner_padding(&self, _: &App) -> bool {
-        false
     }
 }
 
@@ -1861,11 +2044,9 @@ impl Render for BoardCanvasPanel {
         let dot_color = palette.grid;
         let image_cache = self.assets.read(cx).image_cache().clone();
 
-        let (version, total_count, selection_count, can_undo, can_redo, selected_ids, items_snap) = {
+        let (selection_count, can_undo, can_redo, selected_ids, items_snap) = {
             let store_snapshot = self.store.read(cx);
             (
-                store_snapshot.version(),
-                store_snapshot.items().len(),
                 store_snapshot.selection_count(),
                 store_snapshot.can_undo(),
                 store_snapshot.can_redo(),
@@ -1956,9 +2137,6 @@ impl Render for BoardCanvasPanel {
         let hud = self.render_hud(
             &palette,
             HudSnapshot {
-                visible_count,
-                total_count,
-                version,
                 selection_count,
                 can_undo,
                 can_redo,

@@ -10,13 +10,13 @@ mod sidebar;
 
 pub use assets::AssetsPanel;
 pub use collections::CollectionsPanel;
-pub use inspector::InspectorPanel;
+pub use inspector::{InspectorEvent, InspectorPanel};
 pub use library::LibraryPanel;
 pub use mods::ModsPanel;
 pub use projects::ProjectsPanel;
 pub use scripts::ScriptsPanel;
 pub use settings::SettingsPanel;
-pub use sidebar::SidebarPanel;
+pub use sidebar::{SidebarEvent, WorkbenchSidebar};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::{App, Div, Hsla, Stateful, Styled as _, WeakEntity};
