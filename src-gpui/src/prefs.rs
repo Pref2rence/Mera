@@ -1,0 +1,107 @@
+use std::path::{Path, PathBuf};
+
+use gpui_kit::component::ThemeMode;
+use serde::{Deserialize, Serialize};
+
+const PREFS_FILENAME: &str = "gpui-preferences.json";
+
+/// Persisted user preferences for the GPUI desktop shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GpuiUserPreferences {
+    pub theme_mode: PersistedThemeMode,
+}
+
+impl Default for GpuiUserPreferences {
+    fn default() -> Self {
+        Self {
+            theme_mode: PersistedThemeMode::Light,
+        }
+    }
+}
+
+/// Serializable light/dark theme preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersistedThemeMode {
+    Light,
+    Dark,
+}
+
+impl From<ThemeMode> for PersistedThemeMode {
+    fn from(mode: ThemeMode) -> Self {
+        if mode.is_dark() {
+            Self::Dark
+        } else {
+            Self::Light
+        }
+    }
+}
+
+impl From<PersistedThemeMode> for ThemeMode {
+    fn from(mode: PersistedThemeMode) -> Self {
+        match mode {
+            PersistedThemeMode::Light => Self::Light,
+            PersistedThemeMode::Dark => Self::Dark,
+        }
+    }
+}
+
+pub fn preferences_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(PREFS_FILENAME)
+}
+
+pub fn load_preferences(app_data_dir: &Path) -> GpuiUserPreferences {
+    let path = preferences_path(app_data_dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return GpuiUserPreferences::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save_preferences(app_data_dir: &Path, prefs: &GpuiUserPreferences) -> std::io::Result<()> {
+    std::fs::create_dir_all(app_data_dir)?;
+    let path = preferences_path(app_data_dir);
+    let tmp_path = app_data_dir.join(format!("{PREFS_FILENAME}.tmp"));
+    let json = serde_json::to_vec_pretty(prefs).map_err(std::io::Error::other)?;
+    std::fs::write(&tmp_path, json)?;
+    std::fs::rename(&tmp_path, &path)?;
+    Ok(())
+}
+
+pub fn load_theme_preference(app_data_dir: &Path) -> ThemeMode {
+    load_preferences(app_data_dir).theme_mode.into()
+}
+
+pub fn save_theme_preference(app_data_dir: &Path, mode: ThemeMode) -> std::io::Result<()> {
+    let mut prefs = load_preferences(app_data_dir);
+    prefs.theme_mode = mode.into();
+    save_preferences(app_data_dir, &prefs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn theme_preference_roundtrip_and_fallback() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("app-data");
+
+        // Missing file defaults to Light.
+        assert_eq!(load_theme_preference(&dir), ThemeMode::Light);
+
+        // Save Dark and reload.
+        save_theme_preference(&dir, ThemeMode::Dark).expect("save dark");
+        assert!(preferences_path(&dir).is_file());
+        assert_eq!(load_theme_preference(&dir), ThemeMode::Dark);
+
+        // Save Light and reload.
+        save_theme_preference(&dir, ThemeMode::Light).expect("save light");
+        assert_eq!(load_theme_preference(&dir), ThemeMode::Light);
+
+        // Corrupt JSON gracefully falls back to Light.
+        std::fs::write(preferences_path(&dir), b"{not valid json").expect("write corrupt");
+        assert_eq!(load_theme_preference(&dir), ThemeMode::Light);
+    }
+}

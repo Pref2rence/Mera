@@ -20,7 +20,7 @@ use mera_core::board::{BoardItem, BoardItemKind};
 use mera_core::model::BoardItemId;
 
 use crate::bridge::AssetResolution;
-use crate::state::BoardStore;
+use crate::state::{BoardStore, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{
     CANVAS_GRID_SPACING, FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_LG, RADIUS_MD,
     RADIUS_SM, RADIUS_XS,
@@ -227,6 +227,7 @@ pub struct BoardCanvasPanel {
     viewport: Viewport,
     tool: CanvasTool,
     space_held: bool,
+    last_project_epoch: u64,
     last_collection_epoch: u64,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<DragState>,
@@ -239,9 +240,28 @@ impl BoardCanvasPanel {
         let bridge = Arc::clone(store.read(cx).bridge());
         let assets = cx.new(|cx| AssetRegistry::new(bridge, cx));
         let store_sub = cx.observe(&store, |this, store, cx| {
-            let epoch = store.read(cx).collection_epoch();
-            if epoch != this.last_collection_epoch {
-                this.last_collection_epoch = epoch;
+            let (project_epoch, collection_epoch, has_items) = {
+                let s = store.read(cx);
+                (
+                    s.project_epoch(),
+                    s.collection_epoch(),
+                    !s.items().is_empty(),
+                )
+            };
+            if project_epoch != this.last_project_epoch {
+                this.last_project_epoch = project_epoch;
+                this.last_collection_epoch = collection_epoch;
+                this.drag = None;
+                this.editing = None;
+                this.assets
+                    .update(cx, |registry, cx| registry.invalidate_all(cx));
+                if has_items {
+                    this.fit_to_view(cx);
+                } else {
+                    this.reset_view(cx);
+                }
+            } else if collection_epoch != this.last_collection_epoch {
+                this.last_collection_epoch = collection_epoch;
                 this.assets
                     .update(cx, |registry, cx| registry.invalidate_collections(cx));
             }
@@ -255,11 +275,53 @@ impl BoardCanvasPanel {
             viewport: Viewport::default(),
             tool: CanvasTool::Select,
             space_held: false,
+            last_project_epoch: 0,
             last_collection_epoch: 0,
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
             drag: None,
             editing: None,
             _subs: vec![store_sub, assets_sub],
+        }
+    }
+
+    pub fn viewport_center_world(&self) -> (i64, i64) {
+        let b = self.bounds_cell.get();
+        let center_x = f32::from(b.size.width) * 0.5;
+        let center_y = f32::from(b.size.height) * 0.5;
+        if center_x <= 1.0 || center_y <= 1.0 {
+            return (240, 180);
+        }
+        let (wx, wy) = self.viewport.screen_to_world(center_x, center_y);
+        (wx.round() as i64, wy.round() as i64)
+    }
+
+    fn handle_canvas_drop(
+        &mut self,
+        dragged: &DraggedWorkbenchItem,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (lx, ly) = self.window_to_local(window.mouse_position());
+        let (wx, wy) = self.viewport.screen_to_world(lx, ly);
+        let x = wx.round() as i64;
+        let y = wy.round() as i64;
+        match &dragged.kind {
+            DraggedItemKind::ProjectAsset(asset_id) => {
+                let id = asset_id.clone();
+                self.store
+                    .update(cx, |store, cx| store.place_asset(id, x, y, cx));
+            }
+            DraggedItemKind::LibraryItem(item_id) => {
+                let id = item_id.clone();
+                self.store.update(cx, |store, cx| {
+                    store.place_library_items(vec![id], x, y, None, cx)
+                });
+            }
+            DraggedItemKind::Collection(col_id) => {
+                let id = col_id.clone();
+                self.store
+                    .update(cx, |store, cx| store.place_collection(id, x, y, cx));
+            }
         }
     }
 
@@ -1842,6 +1904,11 @@ impl Render for BoardCanvasPanel {
             .on_mouse_up_out(
                 MouseButton::Middle,
                 cx.listener(|this, _, _, cx| this.on_mouse_up(cx)),
+            )
+            .on_drop(
+                cx.listener(|this, dragged: &DraggedWorkbenchItem, window, cx| {
+                    this.handle_canvas_drop(dragged, window, cx);
+                }),
             )
             .child(grid_canvas)
             .children(cards)

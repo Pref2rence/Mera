@@ -357,6 +357,12 @@ impl AssetRegistry {
         self.collections.clear();
         cx.notify();
     }
+
+    pub fn invalidate_all(&mut self, cx: &mut Context<Self>) {
+        self.assets.clear();
+        self.collections.clear();
+        cx.notify();
+    }
 }
 
 #[cfg(test)]

@@ -334,14 +334,20 @@ pub fn install_mera_themes(cx: &mut App, mode: ThemeMode) {
     Theme::change(mode, None, cx);
 }
 
-/// Toggle between Mera's light and dark themes.
-pub fn toggle_theme(window: Option<&mut Window>, cx: &mut App) {
+/// Toggle between Mera's light and dark themes, returning the newly active mode.
+pub fn toggle_theme(window: Option<&mut Window>, cx: &mut App) -> ThemeMode {
     let next = if cx.theme().mode.is_dark() {
         ThemeMode::Light
     } else {
         ThemeMode::Dark
     };
-    Theme::change(next, window, cx);
+    set_theme_mode(next, window, cx);
+    next
+}
+
+/// Apply the specified theme mode to `gpui-kit`.
+pub fn set_theme_mode(mode: ThemeMode, window: Option<&mut Window>, cx: &mut App) {
+    Theme::change(mode, window, cx);
 }
 
 trait AppThemeExt {

@@ -1,12 +1,16 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
-use mera_app_host::dto::{ProjectDto, ProjectMetadataInputDto};
+use mera_app_host::dto::{
+    ProjectDto, ProjectMetadataInputDto, StorageCleanResultDto, StoragePreflightResultDto,
+    StorageStatusDto, StorageWriteKind,
+};
 use mera_app_host::{
-    AppHostError, AssetStore, DesktopHost, default_data_path, default_desktop_app_data_dir,
+    AddResult, AppHostError, AssetStore, CollectionSummary, DesktopHost, InvokeResult, LibraryItem,
+    LibraryListFilter, OperationInfo, default_data_path, default_desktop_app_data_dir,
     resolve_desktop_roots,
 };
 use mera_core::asset::AssetRecord;
@@ -19,7 +23,9 @@ use mera_core::diagnostic::{
     DiagnosticTargetDomain,
 };
 use mera_core::event::{EventReceiver, Timestamp};
-use mera_core::model::{AssetId, BoardItemId, CollectionId, DiagnosticId, ProjectId};
+use mera_core::model::{
+    ArtifactId, AssetId, BoardItemId, CollectionId, DiagnosticId, ProjectId, SlotId,
+};
 use mera_core::project::ProjectMetadata;
 use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Runtime;
@@ -31,6 +37,7 @@ const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 pub struct HostBridge {
     runtime: Arc<Runtime>,
     host: DesktopHost,
+    app_data_dir: PathBuf,
     mcp_adapter: AgentAdapterState,
     next_item_seq: AtomicU64,
 }
@@ -54,6 +61,7 @@ impl HostBridge {
         let bridge = Arc::new(Self {
             runtime,
             host,
+            app_data_dir,
             mcp_adapter: AgentAdapterState::empty(),
             next_item_seq: AtomicU64::new(1),
         });
@@ -102,6 +110,7 @@ impl HostBridge {
         let bridge = Arc::new(Self {
             runtime,
             host,
+            app_data_dir: roots.app_data_dir,
             mcp_adapter,
             next_item_seq: AtomicU64::new(1),
         });
@@ -212,21 +221,35 @@ impl HostBridge {
         &self.host
     }
 
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
+    pub fn workspace_base_path(&self) -> PathBuf {
+        self.host.workspace_base_path()
+    }
+
+    pub fn mods_root(&self) -> PathBuf {
+        self.host
+            .workspace_arc()
+            .mod_manager()
+            .paths()
+            .mods_root()
+            .to_path_buf()
+    }
+
     pub fn active_project_id(&self) -> ProjectId {
         self.host.active_project_id()
     }
 
-    #[allow(dead_code)]
     pub fn mcp_local_addr(&self) -> Option<SocketAddr> {
         self.mcp_adapter.local_addr()
     }
 
-    #[allow(dead_code)]
     pub fn list_projects(&self) -> Result<Vec<ProjectDto>, AppHostError> {
         self.runtime.block_on(self.host.list_projects())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn create_project(
         &self,
         project_id: String,
@@ -236,10 +259,344 @@ impl HostBridge {
             .block_on(self.host.create_project(project_id, metadata))
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn update_project(
+        &self,
+        project_id: &str,
+        metadata: ProjectMetadataInputDto,
+    ) -> Result<ProjectDto, AppHostError> {
+        self.runtime
+            .block_on(self.host.update_project(project_id, metadata))
+    }
+
+    pub fn delete_project(&self, project_id: &str) -> Result<(), AppHostError> {
+        self.runtime.block_on(async {
+            let projects = self.host.list_projects().await?;
+            if projects.len() <= 1 && projects.iter().any(|p| p.id == project_id) {
+                return Err(bridge_error(
+                    "LAST_PROJECT",
+                    "Cannot delete the last remaining project.",
+                ));
+            }
+            self.host.delete_project(project_id).await
+        })
+    }
+
     pub fn set_active_project(&self, project_id: &str) -> Result<ProjectDto, AppHostError> {
         self.runtime
             .block_on(self.host.set_active_project(project_id))
+    }
+
+    pub fn list_project_assets(&self) -> Result<Vec<ProjectAssetItem>, AppHostError> {
+        let project_id = self.host.active_project_id();
+        let result = self.runtime.block_on(self.host.op_invoke(
+            project_id.as_str(),
+            "asset.list".to_owned(),
+            serde_json::json!({}),
+        ))?;
+        let assets = result
+            .output
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        Ok(assets
+            .into_iter()
+            .filter_map(|val| {
+                Some(ProjectAssetItem {
+                    id: val.get("id")?.as_str()?.to_owned(),
+                    name: val.get("name")?.as_str()?.to_owned(),
+                    media_type: val
+                        .get("media_type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("application/octet-stream")
+                        .to_owned(),
+                    size: val.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
+                    origin: val
+                        .get("origin")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_owned(),
+                    library_item: val
+                        .get("library_item")
+                        .and_then(|v| v.as_str())
+                        .map(ToOwned::to_owned),
+                })
+            })
+            .collect())
+    }
+
+    pub fn import_project_assets(&self, paths: Vec<PathBuf>) -> Result<Vec<String>, AppHostError> {
+        if paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let project_id = self.host.active_project_id();
+        let path_strings: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let result = self.runtime.block_on(self.host.op_invoke(
+            project_id.as_str(),
+            "asset.import".to_owned(),
+            serde_json::json!({ "paths": path_strings }),
+        ))?;
+        let ids = result
+            .output
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        Ok(ids)
+    }
+
+    pub fn place_asset_on_board(
+        &self,
+        asset_id: AssetId,
+        x: i64,
+        y: i64,
+    ) -> Result<(), AppHostError> {
+        let size = BoardItemSize::new(260, 220);
+        let cmd = BoardCommand::AddItem {
+            item_id: self.next_item_id("asset"),
+            kind: BoardItemKind::AssetRef {
+                artifact_id: ArtifactId::new(asset_id.as_str()),
+            },
+            position: BoardItemPosition::new(
+                x - (size.width as i64) / 2,
+                y - (size.height as i64) / 2,
+            ),
+            size,
+        };
+        self.apply_commands_blocking(vec![cmd])
+    }
+
+    pub fn list_library_items(
+        &self,
+        name_contains: Option<String>,
+        media_type: Option<String>,
+    ) -> Result<Vec<LibraryItem>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        let filter = LibraryListFilter {
+            name_contains: name_contains.filter(|s| !s.trim().is_empty()),
+            tag: None,
+            media_type: media_type.filter(|s| !s.trim().is_empty()),
+            include_removed: false,
+        };
+        self.runtime
+            .block_on(workspace.library_service().list(&filter))
+            .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))
+    }
+
+    pub fn add_library_files(&self, paths: Vec<PathBuf>) -> Result<AddResult, AppHostError> {
+        if paths.is_empty() {
+            return Ok(AddResult {
+                items: Vec::new(),
+                version: 0,
+            });
+        }
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(
+                workspace
+                    .library_service()
+                    .add(paths, &Self::human_context()),
+            )
+            .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))
+    }
+
+    pub fn place_library_items_on_board(
+        &self,
+        library_items: Vec<String>,
+        x: i64,
+        y: i64,
+        name: Option<String>,
+    ) -> Result<serde_json::Value, AppHostError> {
+        if library_items.is_empty() {
+            return Err(bridge_error(
+                "EMPTY_LIBRARY_SELECTION",
+                "Select at least one library item to place.",
+            ));
+        }
+        let project_id = self.host.active_project_id();
+        let mut input = serde_json::json!({
+            "library_items": library_items,
+            "position": { "x": x, "y": y },
+        });
+        if let Some(name) = name.filter(|s| !s.trim().is_empty()) {
+            input["name"] = serde_json::Value::String(name);
+        }
+        let result = self.runtime.block_on(self.host.op_invoke(
+            project_id.as_str(),
+            "library.place".to_owned(),
+            input,
+        ))?;
+        Ok(result.output)
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_library_item(&self, asset_id: AssetId) -> Result<(), AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(
+                workspace
+                    .library_service()
+                    .remove(vec![asset_id], &Self::human_context()),
+            )
+            .map(|_| ())
+            .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))
+    }
+
+    pub fn list_collections(&self) -> Result<Vec<CollectionSummary>, AppHostError> {
+        let project_id = self.host.active_project_id();
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.collection_service().list(&project_id))
+    }
+
+    pub fn get_collection(&self, collection_id: &str) -> Result<CollectionDetail, AppHostError> {
+        let col_id = CollectionId::try_new(collection_id)
+            .map_err(|msg| bridge_error("INVALID_COLLECTION_ID", msg))?;
+        let project_id = self.host.active_project_id();
+        let workspace = self.host.workspace_arc();
+        let doc = self.runtime.block_on(
+            workspace
+                .collection_service()
+                .snapshot(&project_id, &col_id),
+        )?;
+        Ok(CollectionDetail {
+            id: doc.id().as_str().to_owned(),
+            name: doc.name().to_owned(),
+            version: doc.version().get(),
+            slots: doc
+                .slots()
+                .iter()
+                .map(|slot| CollectionSlotItem {
+                    slot_id: slot.id.as_str().to_owned(),
+                    asset_id: slot.asset.as_str().to_owned(),
+                    stale_count: slot.stale_steps.len(),
+                })
+                .collect(),
+        })
+    }
+
+    pub fn create_collection(
+        &self,
+        name: String,
+        asset_ids: Vec<String>,
+    ) -> Result<serde_json::Value, AppHostError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(bridge_error(
+                "EMPTY_COLLECTION_NAME",
+                "Collection name cannot be empty.",
+            ));
+        }
+        let project_id = self.host.active_project_id();
+        let result = self.runtime.block_on(self.host.op_invoke(
+            project_id.as_str(),
+            "collection.create".to_owned(),
+            serde_json::json!({
+                "name": trimmed,
+                "assets": asset_ids,
+            }),
+        ))?;
+        Ok(result.output)
+    }
+
+    pub fn place_collection_on_board(
+        &self,
+        collection_id: CollectionId,
+        x: i64,
+        y: i64,
+    ) -> Result<(), AppHostError> {
+        let size = BoardItemSize::new(300, 200);
+        let cmd = BoardCommand::AddItem {
+            item_id: self.next_item_id("col"),
+            kind: BoardItemKind::Collection { collection_id },
+            position: BoardItemPosition::new(
+                x - (size.width as i64) / 2,
+                y - (size.height as i64) / 2,
+            ),
+            size,
+        };
+        self.apply_commands_blocking(vec![cmd])
+    }
+
+    #[allow(dead_code)]
+    pub fn set_collection_slot_asset(
+        &self,
+        collection_id: &str,
+        slot_id: &str,
+        asset_id: &str,
+    ) -> Result<(), AppHostError> {
+        let col_id = CollectionId::try_new(collection_id)
+            .map_err(|msg| bridge_error("INVALID_COLLECTION_ID", msg))?;
+        let slot_id =
+            SlotId::try_new(slot_id).map_err(|msg| bridge_error("INVALID_SLOT_ID", msg))?;
+        let asset_id =
+            AssetId::try_new(asset_id).map_err(|msg| bridge_error("INVALID_ASSET_ID", msg))?;
+        let project_id = self.host.active_project_id();
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.collection_service().set_slot_asset(
+                &project_id,
+                &col_id,
+                &Self::human_context(),
+                slot_id,
+                asset_id,
+            ))?;
+        Ok(())
+    }
+
+    pub fn list_operations(&self) -> Result<Vec<OperationInfo>, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime
+            .block_on(self.host.op_list(project_id.as_str()))
+    }
+
+    pub fn invoke_operation(
+        &self,
+        name: String,
+        input: serde_json::Value,
+    ) -> Result<InvokeResult, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime
+            .block_on(self.host.op_invoke(project_id.as_str(), name, input))
+    }
+
+    pub fn storage_status(&self) -> Result<StorageStatusDto, AppHostError> {
+        self.runtime.block_on(self.host.storage_status())
+    }
+
+    pub fn storage_clean_cache(&self) -> Result<StorageCleanResultDto, AppHostError> {
+        self.runtime.block_on(self.host.storage_clean_cache())
+    }
+
+    pub fn storage_clean_project_history(&self) -> Result<StorageCleanResultDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime
+            .block_on(self.host.storage_clean_project_history(project_id.as_str()))
+    }
+
+    pub fn storage_set_budget(
+        &self,
+        limit_bytes: Option<u64>,
+    ) -> Result<StorageStatusDto, AppHostError> {
+        self.runtime
+            .block_on(self.host.storage_set_budget(limit_bytes))
+    }
+
+    pub fn storage_preflight_write(
+        &self,
+        kind: StorageWriteKind,
+        estimated_bytes: u64,
+        paths: Vec<PathBuf>,
+    ) -> Result<StoragePreflightResultDto, AppHostError> {
+        self.runtime.block_on(
+            self.host
+                .storage_preflight_write(kind, estimated_bytes, paths),
+        )
     }
 
     pub fn subscribe_events(&self) -> EventReceiver {
@@ -481,6 +838,72 @@ impl HostBridge {
             CommandProvenance::Direct,
         )
     }
+}
+
+fn bridge_error(code: &str, message: impl Into<String>) -> AppHostError {
+    AppHostError::Diagnostic(Box::new(Diagnostic::new(
+        DiagnosticId::new(format!("gpui_bridge:{code}")),
+        DiagnosticCode::new(format!("GPUI_BRIDGE/{code}")),
+        DiagnosticSeverity::Error,
+        DiagnosticSourceName::new("gpui_bridge"),
+        message,
+        DiagnosticTarget::new(DiagnosticTargetDomain::new("gpui_bridge")),
+    )))
+}
+
+/// Generate a safe ASCII project id derived from `name` that does not collide with `existing`.
+pub fn slugify_project_id(name: &str, existing: &[ProjectDto]) -> String {
+    let mut slug = String::new();
+    let mut prev_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if !slug.is_empty() && !prev_dash {
+            slug.push('-');
+            prev_dash = true;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if slug.is_empty() || slug == "." || slug == ".." {
+        slug = format!("project-{}", jiff::Timestamp::now().as_millisecond());
+    }
+    let mut candidate = slug.clone();
+    let mut suffix = 2usize;
+    while existing.iter().any(|p| p.id == candidate) {
+        candidate = format!("{slug}-{suffix}");
+        suffix += 1;
+    }
+    candidate
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectAssetItem {
+    pub id: String,
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
+    #[allow(dead_code)]
+    pub origin: String,
+    #[allow(dead_code)]
+    pub library_item: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionSlotItem {
+    pub slot_id: String,
+    pub asset_id: String,
+    pub stale_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionDetail {
+    pub id: String,
+    pub name: String,
+    pub version: u64,
+    pub slots: Vec<CollectionSlotItem>,
 }
 
 fn bootstrap_root_error(message: String) -> AppHostError {
@@ -741,6 +1164,230 @@ mod tests {
             snapshot.items.is_empty(),
             "existing non-default project must not be seeded with welcome notes"
         );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_project_create_rename_switch_and_delete_roundtrip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        // Cannot delete the last remaining project.
+        assert!(bridge.delete_project("default").is_err());
+
+        let projects = bridge.list_projects().expect("list initial");
+        let slug = slugify_project_id("Studio Alpha!", &projects);
+        assert_eq!(slug, "studio-alpha");
+
+        let created = bridge
+            .create_project(
+                slug.clone(),
+                ProjectMetadataInputDto {
+                    name: "Studio Alpha".to_owned(),
+                    description: "Initial description".to_owned(),
+                    created_at: None,
+                    updated_at: None,
+                },
+            )
+            .expect("create project");
+        assert_eq!(created.id, "studio-alpha");
+        assert_eq!(created.name, "Studio Alpha");
+
+        // Collision slug generates -2 suffix.
+        let all_projects = bridge.list_projects().expect("list after create");
+        assert_eq!(
+            slugify_project_id("Studio Alpha", &all_projects),
+            "studio-alpha-2"
+        );
+
+        // Rename / update metadata.
+        let updated = bridge
+            .update_project(
+                "studio-alpha",
+                ProjectMetadataInputDto {
+                    name: "Studio Alpha v2".to_owned(),
+                    description: "Renamed".to_owned(),
+                    created_at: None,
+                    updated_at: None,
+                },
+            )
+            .expect("update project");
+        assert_eq!(updated.name, "Studio Alpha v2");
+        assert_eq!(updated.description, "Renamed");
+
+        // Switch to studio-alpha, add a note, then delete it and verify fallback to default.
+        bridge
+            .set_active_project("studio-alpha")
+            .expect("switch to studio-alpha");
+        assert_eq!(bridge.active_project_id().as_str(), "studio-alpha");
+        assert!(bridge.snapshot_blocking().expect("snap").items.is_empty());
+
+        bridge
+            .add_note(100, 100, "Alpha note".to_owned())
+            .expect("add note");
+        assert_eq!(bridge.snapshot_blocking().expect("snap").items.len(), 1);
+
+        bridge
+            .delete_project("studio-alpha")
+            .expect("delete studio-alpha");
+        assert_eq!(bridge.active_project_id().as_str(), "default");
+        assert_eq!(
+            bridge
+                .snapshot_blocking()
+                .expect("default snap")
+                .items
+                .len(),
+            2
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_asset_import_and_library_add_list_place_onto_board() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let sample_txt = temp.path().join("brief.txt");
+        std::fs::write(&sample_txt, b"creative brief content").expect("write sample");
+
+        // Project asset import -> list -> place on board.
+        let imported_ids = bridge
+            .import_project_assets(vec![sample_txt.clone()])
+            .expect("import project asset");
+        assert_eq!(imported_ids.len(), 1);
+
+        let project_assets = bridge.list_project_assets().expect("list project assets");
+        assert_eq!(project_assets.len(), 1);
+        assert_eq!(project_assets[0].id, imported_ids[0]);
+        assert_eq!(project_assets[0].name, "brief.txt");
+
+        let asset_id = AssetId::try_new(&imported_ids[0]).expect("valid asset id");
+        bridge
+            .place_asset_on_board(asset_id, 320, 240)
+            .expect("place project asset");
+        let after_asset_place = bridge.snapshot_blocking().expect("board after asset place");
+        assert!(after_asset_place.items.iter().any(|item| matches!(
+            item.kind(),
+            BoardItemKind::AssetRef { artifact_id } if artifact_id.as_str() == imported_ids[0]
+        )));
+
+        // Global library add -> list -> place onto board via library.place.
+        let lib_file = temp.path().join("palette.json");
+        std::fs::write(&lib_file, b"{\"accent\":\"#4b6f5b\"}").expect("write lib json");
+        let add_res = bridge
+            .add_library_files(vec![lib_file])
+            .expect("add to library");
+        assert_eq!(add_res.items.len(), 1);
+        let lib_item_id = add_res.items[0].id.as_str().to_owned();
+
+        let listed = bridge
+            .list_library_items(Some("palette".to_owned()), None)
+            .expect("list library filtered");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id.as_str(), lib_item_id);
+
+        let place_output = bridge
+            .place_library_items_on_board(vec![lib_item_id], 500, 300, None)
+            .expect("place library item");
+        let placed_board_id = place_output
+            .get("board_item_id")
+            .and_then(|v| v.as_str())
+            .expect("board_item_id");
+        let after_lib_place = bridge
+            .snapshot_blocking()
+            .expect("board after library place");
+        assert!(
+            after_lib_place
+                .items
+                .iter()
+                .any(|item| item.id().as_str() == placed_board_id)
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_collection_create_inspect_and_place_onto_board() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let img_a = temp.path().join("a.txt");
+        let img_b = temp.path().join("b.txt");
+        std::fs::write(&img_a, b"asset a").expect("write a");
+        std::fs::write(&img_b, b"asset b").expect("write b");
+
+        let imported = bridge
+            .import_project_assets(vec![img_a, img_b])
+            .expect("import assets");
+        assert_eq!(imported.len(), 2);
+
+        let created = bridge
+            .create_collection("Moodboard".to_owned(), imported.clone())
+            .expect("create collection");
+        let col_id_str = created
+            .get("collection_id")
+            .and_then(|v| v.as_str())
+            .expect("collection_id")
+            .to_owned();
+
+        let list = bridge.list_collections().expect("list collections");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id.as_str(), col_id_str);
+        assert_eq!(list[0].name, "Moodboard");
+        assert_eq!(list[0].slot_count, 2);
+
+        let detail = bridge
+            .get_collection(&col_id_str)
+            .expect("get collection detail");
+        assert_eq!(detail.slots.len(), 2);
+        assert_eq!(detail.slots[0].asset_id, imported[0]);
+        assert_eq!(detail.slots[1].asset_id, imported[1]);
+
+        let before_count = bridge.snapshot_blocking().expect("before").items.len();
+        let col_id = CollectionId::try_new(&col_id_str).expect("valid col id");
+        bridge
+            .place_collection_on_board(col_id, 600, 400)
+            .expect("place collection");
+        let after = bridge.snapshot_blocking().expect("after");
+        assert_eq!(after.items.len(), before_count + 1);
+        assert_eq!(
+            after
+                .items
+                .iter()
+                .filter(|item| matches!(
+                    item.kind(),
+                    BoardItemKind::Collection { collection_id } if collection_id.as_str() == col_id_str
+                ))
+                .count(),
+            2
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_storage_status_and_operations_list() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let status = bridge.storage_status().expect("storage status");
+        assert!(status.disk_total_bytes.unwrap_or(0) > 0);
+        assert!(!status.projects.is_empty());
+
+        let preflight = bridge
+            .storage_preflight_write(StorageWriteKind::Library, 1024, Vec::new())
+            .expect("preflight");
+        assert_eq!(preflight.estimated_bytes, 1024);
+
+        let clean = bridge.storage_clean_cache().expect("clean cache");
+        assert_eq!(clean.deleted_files, 0);
+
+        let ops = bridge.list_operations().expect("list operations");
+        assert!(ops.iter().any(|op| op.spec.name == "asset.list"));
+        assert!(ops.iter().any(|op| op.spec.name == "library.place"));
+        assert!(ops.iter().any(|op| op.spec.name == "collection.create"));
 
         bridge.shutdown();
     }

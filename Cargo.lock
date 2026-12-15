@@ -5486,6 +5486,8 @@ dependencies = [
  "mera-agent-adapter",
  "mera-app-host",
  "mera-core",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "tracing",
