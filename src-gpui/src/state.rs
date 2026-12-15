@@ -76,6 +76,7 @@ pub struct BoardStore {
     storage_epoch: u64,
     mods_epoch: u64,
     scripts_epoch: u64,
+    dispatch_error_seq: u64,
     can_undo: bool,
     can_redo: bool,
     selected_ids: BTreeSet<BoardItemId>,
@@ -269,6 +270,7 @@ impl BoardStore {
             storage_epoch: 0,
             mods_epoch: 0,
             scripts_epoch: 0,
+            dispatch_error_seq: 0,
             can_undo: initial.can_undo,
             can_redo: initial.can_redo,
             selected_ids,
@@ -357,6 +359,10 @@ impl BoardStore {
 
     pub fn scripts_epoch(&self) -> u64 {
         self.scripts_epoch
+    }
+
+    pub fn dispatch_error_seq(&self) -> u64 {
+        self.dispatch_error_seq
     }
 
     pub fn can_undo(&self) -> bool {
@@ -827,6 +833,7 @@ impl BoardStore {
                 .await;
             if let Err(err) = result {
                 let _ = this.update(cx, |store, cx| {
+                    store.dispatch_error_seq = store.dispatch_error_seq.wrapping_add(1);
                     store.last_error = Some(err.to_string());
                     store.push_log(format!("error: {err}"));
                     cx.notify();

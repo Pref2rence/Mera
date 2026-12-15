@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -245,6 +245,18 @@ struct InlineNoteEditor {
     _sub: Subscription,
 }
 
+struct PendingMoveOverlay {
+    base_version: u64,
+    base_error_seq: u64,
+    positions: HashMap<BoardItemId, (i64, i64)>,
+}
+
+impl PendingMoveOverlay {
+    fn should_clear(&self, current_version: u64, current_error_seq: u64) -> bool {
+        current_version != self.base_version || current_error_seq != self.base_error_seq
+    }
+}
+
 /// Interactive 2D infinite canvas panel rendering visible board items.
 pub struct BoardCanvasPanel {
     focus_handle: FocusHandle,
@@ -259,6 +271,7 @@ pub struct BoardCanvasPanel {
     pending_initial_fit: bool,
     show_fps: bool,
     drag: Option<DragState>,
+    pending_moves: Option<PendingMoveOverlay>,
     editing: Option<InlineNoteEditor>,
     _subs: Vec<Subscription>,
 }
@@ -268,11 +281,13 @@ impl BoardCanvasPanel {
         let bridge = Arc::clone(store.read(cx).bridge());
         let assets = cx.new(|cx| AssetRegistry::new(bridge, cx));
         let store_sub = cx.observe(&store, |this, store, cx| {
-            let (project_epoch, collection_epoch, has_items) = {
+            let (project_epoch, collection_epoch, board_version, error_seq, has_items) = {
                 let s = store.read(cx);
                 (
                     s.project_epoch(),
                     s.collection_epoch(),
+                    s.version(),
+                    s.dispatch_error_seq(),
                     !s.items().is_empty(),
                 )
             };
@@ -280,6 +295,7 @@ impl BoardCanvasPanel {
                 this.last_project_epoch = project_epoch;
                 this.last_collection_epoch = collection_epoch;
                 this.drag = None;
+                this.pending_moves = None;
                 this.editing = None;
                 this.assets
                     .update(cx, |registry, cx| registry.invalidate_all(cx));
@@ -288,10 +304,19 @@ impl BoardCanvasPanel {
                 } else {
                     this.reset_view(cx);
                 }
-            } else if collection_epoch != this.last_collection_epoch {
-                this.last_collection_epoch = collection_epoch;
-                this.assets
-                    .update(cx, |registry, cx| registry.invalidate_collections(cx));
+            } else {
+                if this
+                    .pending_moves
+                    .as_ref()
+                    .is_some_and(|pending| pending.should_clear(board_version, error_seq))
+                {
+                    this.pending_moves = None;
+                }
+                if collection_epoch != this.last_collection_epoch {
+                    this.last_collection_epoch = collection_epoch;
+                    this.assets
+                        .update(cx, |registry, cx| registry.invalidate_collections(cx));
+                }
             }
             cx.notify();
         });
@@ -309,6 +334,7 @@ impl BoardCanvasPanel {
             pending_initial_fit: true,
             show_fps: initial_show_fps(),
             drag: None,
+            pending_moves: None,
             editing: None,
             _subs: vec![store_sub, assets_sub],
         }
@@ -456,6 +482,11 @@ impl BoardCanvasPanel {
             && let Some((_, start_pos)) = items.iter().find(|(id, _)| id == item.id())
         {
             return (start_pos.0 + delta.0, start_pos.1 + delta.1);
+        }
+        if let Some(pending) = &self.pending_moves
+            && let Some(&pos) = pending.positions.get(item.id())
+        {
+            return pos;
         }
         (item.position().x, item.position().y)
     }
@@ -606,6 +637,19 @@ impl BoardCanvasPanel {
                         .into_iter()
                         .map(|(id, (sx, sy))| (id, sx + delta.0, sy + delta.1))
                         .collect();
+                    let (base_version, base_error_seq) = {
+                        let s = self.store.read(cx);
+                        (s.version(), s.dispatch_error_seq())
+                    };
+                    let positions: HashMap<BoardItemId, (i64, i64)> = moves
+                        .iter()
+                        .map(|(id, x, y)| (id.clone(), (*x, *y)))
+                        .collect();
+                    self.pending_moves = Some(PendingMoveOverlay {
+                        base_version,
+                        base_error_seq,
+                        positions,
+                    });
                     self.store.update(cx, |store, cx| {
                         store.move_items(moves, cx);
                     });
@@ -898,10 +942,7 @@ impl BoardCanvasPanel {
                                 store_ref.is_selected(candidate.id()) && !candidate.is_locked()
                             })
                             .map(|candidate| {
-                                (
-                                    candidate.id().clone(),
-                                    (candidate.position().x, candidate.position().y),
-                                )
+                                (candidate.id().clone(), this.effective_position(candidate))
                             })
                             .collect()
                     };
@@ -2349,5 +2390,22 @@ mod tests {
         );
 
         bridge.shutdown();
+    }
+
+    #[test]
+    fn pending_move_overlay_holds_until_version_or_error_advances() {
+        let mut positions = HashMap::new();
+        let id = BoardItemId::new("note-1");
+        positions.insert(id.clone(), (320, 180));
+        let overlay = PendingMoveOverlay {
+            base_version: 4,
+            base_error_seq: 0,
+            positions,
+        };
+
+        assert!(!overlay.should_clear(4, 0));
+        assert_eq!(overlay.positions.get(&id), Some(&(320, 180)));
+        assert!(overlay.should_clear(5, 0));
+        assert!(overlay.should_clear(4, 1));
     }
 }
