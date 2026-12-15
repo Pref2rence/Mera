@@ -2,10 +2,13 @@ mod bridge;
 mod canvas;
 mod panels;
 mod state;
+mod theme;
+mod thumbnails;
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
+use gpui_kit::component::ThemeMode;
 use gpui_kit::component::dock::{DockArea, DockLayout, DockPlacement, DockSkin, panel_handle};
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, IntoElement, ParentElement as _, Render,
@@ -81,9 +84,10 @@ fn main() {
     let bridge_for_exit = std::sync::Arc::clone(&bridge);
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            theme::install_mera_themes(cx, ThemeMode::Light);
 
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
             gpui_kit::open_window(

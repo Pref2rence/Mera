@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, Context, Task};
@@ -15,7 +15,11 @@ pub struct BoardStore {
     bridge: Arc<HostBridge>,
     items: Vec<BoardItem>,
     version: u64,
-    selected_id: Option<BoardItemId>,
+    collection_epoch: u64,
+    can_undo: bool,
+    can_redo: bool,
+    selected_ids: BTreeSet<BoardItemId>,
+    primary_selected: Option<BoardItemId>,
     event_log: VecDeque<String>,
     last_error: Option<String>,
     _event_task: Task<()>,
@@ -26,9 +30,16 @@ impl BoardStore {
         let initial = bridge.snapshot_blocking().unwrap_or(BoardSnapshotData {
             version: 0,
             items: Vec::new(),
+            can_undo: false,
+            can_redo: false,
         });
 
-        let selected_id = initial.items.first().map(|item| item.id().clone());
+        let mut selected_ids = BTreeSet::new();
+        let primary_selected = initial.items.first().map(|item| item.id().clone());
+        if let Some(id) = &primary_selected {
+            selected_ids.insert(id.clone());
+        }
+
         let (tx, rx) = std::sync::mpsc::channel::<Event>();
         let mut bus_rx = bridge.subscribe_events();
         let lagged_project = bridge.active_project_id();
@@ -80,6 +91,9 @@ impl BoardStore {
                 }
 
                 let need_reload = batch.iter().any(|ev| matches!(ev, Event::Document { .. }));
+                let collection_changed = batch.iter().any(|ev| {
+                    matches!(ev, Event::Document { kind, .. } if kind.starts_with("collection."))
+                });
 
                 let snapshot = if need_reload {
                     let b = Arc::clone(&bridge_for_task);
@@ -105,6 +119,9 @@ impl BoardStore {
                             Event::Mod { kind, .. } => format!("mod event: {kind}"),
                         };
                         store.push_log(line);
+                    }
+                    if collection_changed {
+                        store.collection_epoch = store.collection_epoch.saturating_add(1);
                     }
                     if let Some(res) = snapshot {
                         match res {
@@ -132,7 +149,11 @@ impl BoardStore {
             bridge,
             items: initial.items,
             version: initial.version,
-            selected_id,
+            collection_epoch: 0,
+            can_undo: initial.can_undo,
+            can_redo: initial.can_redo,
+            selected_ids,
+            primary_selected,
             event_log: log,
             last_error: None,
             _event_task: event_task,
@@ -142,10 +163,14 @@ impl BoardStore {
     fn apply_snapshot(&mut self, data: BoardSnapshotData) {
         self.version = data.version;
         self.items = data.items;
-        if let Some(sel) = &self.selected_id
-            && !self.items.iter().any(|item| item.id() == sel)
+        self.can_undo = data.can_undo;
+        self.can_redo = data.can_redo;
+        self.selected_ids
+            .retain(|id| self.items.iter().any(|item| item.id() == id));
+        if let Some(primary) = &self.primary_selected
+            && !self.selected_ids.contains(primary)
         {
-            self.selected_id = self.items.first().map(|item| item.id().clone());
+            self.primary_selected = self.selected_ids.iter().next().cloned();
         }
         self.last_error = None;
     }
@@ -157,6 +182,10 @@ impl BoardStore {
         }
     }
 
+    pub fn bridge(&self) -> &Arc<HostBridge> {
+        &self.bridge
+    }
+
     pub fn items(&self) -> &[BoardItem] {
         &self.items
     }
@@ -165,12 +194,32 @@ impl BoardStore {
         self.version
     }
 
-    pub fn selected_id(&self) -> Option<&BoardItemId> {
-        self.selected_id.as_ref()
+    pub fn collection_epoch(&self) -> u64 {
+        self.collection_epoch
+    }
+
+    pub fn can_undo(&self) -> bool {
+        self.can_undo
+    }
+
+    pub fn can_redo(&self) -> bool {
+        self.can_redo
+    }
+
+    pub fn selected_ids(&self) -> &BTreeSet<BoardItemId> {
+        &self.selected_ids
+    }
+
+    pub fn selection_count(&self) -> usize {
+        self.selected_ids.len()
+    }
+
+    pub fn is_selected(&self, id: &BoardItemId) -> bool {
+        self.selected_ids.contains(id)
     }
 
     pub fn selected_item(&self) -> Option<&BoardItem> {
-        let id = self.selected_id.as_ref()?;
+        let id = self.primary_selected.as_ref()?;
         self.items.iter().find(|item| item.id() == id)
     }
 
@@ -183,7 +232,49 @@ impl BoardStore {
     }
 
     pub fn select(&mut self, id: Option<BoardItemId>, cx: &mut Context<Self>) {
-        self.selected_id = id;
+        self.selected_ids.clear();
+        self.primary_selected = id.clone();
+        if let Some(id) = id {
+            self.selected_ids.insert(id);
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_select(&mut self, id: BoardItemId, cx: &mut Context<Self>) {
+        if self.selected_ids.contains(&id) {
+            self.selected_ids.remove(&id);
+            if self.primary_selected.as_ref() == Some(&id) {
+                self.primary_selected = self.selected_ids.iter().next().cloned();
+            }
+        } else {
+            self.selected_ids.insert(id.clone());
+            self.primary_selected = Some(id);
+        }
+        cx.notify();
+    }
+
+    pub fn select_set(
+        &mut self,
+        ids: BTreeSet<BoardItemId>,
+        primary: Option<BoardItemId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.selected_ids = ids;
+        self.primary_selected = primary
+            .filter(|id| self.selected_ids.contains(id))
+            .or_else(|| self.selected_ids.iter().next().cloned());
+        cx.notify();
+    }
+
+    pub fn select_all(&mut self, cx: &mut Context<Self>) {
+        self.selected_ids = self.items.iter().map(|item| item.id().clone()).collect();
+        if self
+            .primary_selected
+            .as_ref()
+            .is_none_or(|id| !self.selected_ids.contains(id))
+        {
+            self.primary_selected = self.items.first().map(|item| item.id().clone());
+        }
         cx.notify();
     }
 
@@ -191,8 +282,11 @@ impl BoardStore {
         self.dispatch_bg(cx, move |bridge| bridge.add_note(x, y, content));
     }
 
-    pub fn move_item(&mut self, id: BoardItemId, x: i64, y: i64, cx: &mut Context<Self>) {
-        self.dispatch_bg(cx, move |bridge| bridge.move_item(id, x, y));
+    pub fn move_items(&mut self, moves: Vec<(BoardItemId, i64, i64)>, cx: &mut Context<Self>) {
+        if moves.is_empty() {
+            return;
+        }
+        self.dispatch_bg(cx, move |bridge| bridge.move_items(moves));
     }
 
     pub fn update_note(&mut self, id: BoardItemId, content: String, cx: &mut Context<Self>) {
@@ -200,9 +294,11 @@ impl BoardStore {
     }
 
     pub fn remove_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_id.clone() {
-            self.dispatch_bg(cx, move |bridge| bridge.remove_item(id));
+        if self.selected_ids.is_empty() {
+            return;
         }
+        let ids: Vec<BoardItemId> = self.selected_ids.iter().cloned().collect();
+        self.dispatch_bg(cx, move |bridge| bridge.remove_items(ids));
     }
 
     pub fn spawn_stress_notes(&mut self, count: usize, cx: &mut Context<Self>) {
@@ -247,7 +343,13 @@ pub fn note_preview(item: &BoardItem) -> &str {
 }
 
 pub fn format_item_summary(item: &BoardItem, _cx: &App) -> String {
-    let first_line = note_preview(item).lines().next().unwrap_or("(empty)");
+    let first_line = match item.kind() {
+        BoardItemKind::Note { content } => content.lines().next().unwrap_or("(empty)"),
+        BoardItemKind::AssetRef { artifact_id } => artifact_id.as_str(),
+        BoardItemKind::Collection { collection_id } => collection_id.as_str(),
+        BoardItemKind::WorkflowRef { workflow_id } => workflow_id.as_str(),
+        BoardItemKind::RunRef { run_id } => run_id.as_str(),
+    };
     format!(
         "[{}] {} ({}, {})",
         item.kind().label(),

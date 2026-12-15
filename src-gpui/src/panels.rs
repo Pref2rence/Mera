@@ -1,10 +1,12 @@
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _, Theme, ThemeMode};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
@@ -13,6 +15,7 @@ use mera_core::model::BoardItemId;
 
 use crate::canvas::BoardCanvasPanel;
 use crate::state::{BoardStore, format_item_summary, note_preview};
+use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS, toggle_theme};
 
 /// Left dock panel containing board controls, quick note entry, and the item list.
 pub struct SidebarPanel {
@@ -100,29 +103,40 @@ impl Panel for SidebarPanel {
 impl Render for SidebarPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
-        let border = theme.border;
-        let row_active = theme.list_active;
-        let row_hover = theme.list_hover;
+        let palette = MeraPalette::for_theme(theme);
         let is_dark = theme.mode.is_dark();
 
         let store_ref = self.store.read(cx);
-        let selected_id = store_ref.selected_id().cloned();
+        let can_undo = store_ref.can_undo();
+        let can_redo = store_ref.can_redo();
+        let selection_count = store_ref.selection_count();
         let total = store_ref.items().len();
-        let rows: Vec<(BoardItemId, String)> = store_ref
+        let rows: Vec<(BoardItemId, String, bool)> = store_ref
             .items()
             .iter()
-            .map(|item| (item.id().clone(), format_item_summary(item, cx)))
+            .map(|item| {
+                (
+                    item.id().clone(),
+                    format_item_summary(item, cx),
+                    store_ref.is_selected(item.id()),
+                )
+            })
             .collect();
+
+        let list_header = if selection_count > 0 {
+            format!("Board Items ({total}) · {selection_count} selected")
+        } else {
+            format!("Board Items ({total})")
+        };
 
         div()
             .size_full()
+            .bg(palette.app)
             .flex()
             .flex_col()
             .gap_3()
             .p_3()
-            .text_color(fg)
+            .text_color(palette.fg)
             .child(
                 div()
                     .flex()
@@ -152,6 +166,7 @@ impl Render for SidebarPanel {
                             .small()
                             .secondary()
                             .label("Undo")
+                            .disabled(!can_undo)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.store.update(cx, |store, cx| store.undo(cx));
                             })),
@@ -161,6 +176,7 @@ impl Render for SidebarPanel {
                             .small()
                             .secondary()
                             .label("Redo")
+                            .disabled(!can_redo)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.store.update(cx, |store, cx| store.redo(cx));
                             })),
@@ -169,23 +185,23 @@ impl Render for SidebarPanel {
                         Button::new("btn-theme")
                             .small()
                             .ghost()
+                            .icon(Icon::new(if is_dark {
+                                IconName::Sun
+                            } else {
+                                IconName::Moon
+                            }))
                             .label(if is_dark { "Light" } else { "Dark" })
                             .on_click(move |_, window, cx| {
-                                let next = if cx.theme().mode.is_dark() {
-                                    ThemeMode::Light
-                                } else {
-                                    ThemeMode::Dark
-                                };
-                                Theme::change(next, Some(window), cx);
+                                toggle_theme(Some(window), cx);
                             }),
                     )
                     .child(
-                        Button::new("btn-reset-view")
+                        Button::new("btn-fit-view")
                             .small()
                             .ghost()
-                            .label("Reset View")
+                            .label("Fit View")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                _ = this.canvas.update(cx, |canvas, cx| canvas.reset_view(cx));
+                                _ = this.canvas.update(cx, |canvas, cx| canvas.fit_to_view(cx));
                             })),
                     ),
             )
@@ -207,11 +223,11 @@ impl Render for SidebarPanel {
             .child(
                 div()
                     .text_xs()
-                    .text_color(muted_fg)
+                    .text_color(palette.fg2)
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(palette.hair_strong)
                     .pb_1()
-                    .child(format!("Board Items ({total})")),
+                    .child(list_header),
             )
             .child(
                 div()
@@ -222,20 +238,32 @@ impl Render for SidebarPanel {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(rows.into_iter().map(|(id, summary)| {
-                        let is_selected = selected_id.as_ref() == Some(&id);
+                    .children(rows.into_iter().map(|(id, summary, is_selected)| {
                         let id_click = id.clone();
                         div()
                             .id(SharedString::from(format!("sidebar-item-{}", id.as_str())))
                             .px_2()
                             .py_1p5()
-                            .rounded(px(6.))
+                            .rounded(px(RADIUS_XS))
                             .text_xs()
-                            .when_bg(is_selected, row_active)
-                            .hover(|style| style.bg(row_hover))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .border_1()
+                            .border_color(if is_selected {
+                                palette.accent_line
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .when_bg(is_selected, palette.accent_tint)
+                            .text_color(if is_selected { palette.fg } else { palette.fg2 })
+                            .hover(|style| style.bg(palette.hover).text_color(palette.fg))
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                let additive =
+                                    event.modifiers().shift || event.modifiers().secondary(cx);
                                 this.store.update(cx, |store, cx| {
-                                    store.select(Some(id_click.clone()), cx);
+                                    if additive {
+                                        store.toggle_select(id_click.clone(), cx);
+                                    } else {
+                                        store.select(Some(id_click.clone()), cx);
+                                    }
                                 });
                             }))
                             .child(summary)
@@ -279,9 +307,13 @@ impl InspectorPanel {
     fn sync_editor_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store_ref = self.store.read(cx);
         let version = store_ref.version();
-        let next_key = store_ref
-            .selected_item()
-            .map(|item| (item.id().clone(), version, note_preview(item).to_owned()));
+        let next_key = if store_ref.selection_count() == 1 {
+            store_ref
+                .selected_item()
+                .map(|item| (item.id().clone(), version, note_preview(item).to_owned()))
+        } else {
+            None
+        };
 
         match next_key {
             Some((id, ver, text)) => {
@@ -332,51 +364,97 @@ impl Render for InspectorPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_editor_if_needed(window, cx);
 
-        let theme = cx.theme();
-        let fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
-        let border = theme.border;
-        let card_bg = theme.muted;
-        let danger = theme.danger;
-
+        let palette = MeraPalette::for_theme(cx.theme());
         let store_ref = self.store.read(cx);
+        let selection_count = store_ref.selection_count();
         let selected = store_ref.selected_item().cloned();
         let last_error = store_ref.last_error().map(ToOwned::to_owned);
         let logs: Vec<String> = store_ref.event_log().iter().cloned().collect();
 
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
-            .text_color(fg)
-            .child(match selected {
+        let selection_section = if selection_count > 1 {
+            div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_3()
+                .rounded(px(RADIUS_SM))
+                .border_1()
+                .border_color(palette.hair_strong)
+                .bg(palette.surface)
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(palette.fg)
+                        .child(format!("{selection_count} items selected")),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg2)
+                        .child("Drag any selected card to move together, or delete the batch."),
+                )
+                .child(
+                    div().flex().justify_end().child(
+                        Button::new("btn-batch-delete")
+                            .small()
+                            .danger()
+                            .icon(Icon::new(IconName::Trash))
+                            .label(format!("Delete {selection_count}"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.store.update(cx, |store, cx| {
+                                    store.remove_selected(cx);
+                                });
+                            })),
+                    ),
+                )
+                .into_any_element()
+        } else {
+            match selected {
                 Some(item) => {
                     let is_note = matches!(item.kind(), BoardItemKind::Note { .. });
+                    let kind_detail = match item.kind() {
+                        BoardItemKind::AssetRef { artifact_id } => {
+                            Some(format!("asset: {}", artifact_id.as_str()))
+                        }
+                        BoardItemKind::Collection { collection_id } => {
+                            Some(format!("collection: {}", collection_id.as_str()))
+                        }
+                        BoardItemKind::WorkflowRef { workflow_id } => {
+                            Some(format!("workflow: {}", workflow_id.as_str()))
+                        }
+                        BoardItemKind::RunRef { run_id } => {
+                            Some(format!("run: {}", run_id.as_str()))
+                        }
+                        BoardItemKind::Note { .. } => None,
+                    };
                     let id_for_save = item.id().clone();
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
                         .p_2()
-                        .rounded(px(8.))
+                        .rounded(px(RADIUS_SM))
                         .border_1()
-                        .border_color(border)
-                        .bg(card_bg.opacity(0.45))
+                        .border_color(palette.hair_strong)
+                        .bg(palette.surface)
                         .child(div().text_xs().font_semibold().child(format!(
                             "{} ({})",
                             item.kind().label(),
                             item.id().as_str()
                         )))
-                        .child(div().text_xs().text_color(muted_fg).child(format!(
-                            "pos: ({}, {})  |  size: {}x{}  |  z: {}",
+                        .child(div().text_xs().text_color(palette.fg2).child(format!(
+                            "pos: ({}, {})  |  size: {}x{}  |  z: {}{}",
                             item.position().x,
                             item.position().y,
                             item.size().width,
                             item.size().height,
-                            item.z()
+                            item.z(),
+                            if item.is_locked() { "  |  locked" } else { "" }
                         )))
+                        .when_some(kind_detail, |el, detail| {
+                            el.child(div().text_xs().text_color(palette.fg2).child(detail))
+                        })
                         .child(if is_note {
                             div()
                                 .flex()
@@ -420,6 +498,8 @@ impl Render for InspectorPanel {
                                 .into_any_element()
                         } else {
                             div()
+                                .flex()
+                                .justify_end()
                                 .child(
                                     Button::new("btn-delete-nonnote")
                                         .small()
@@ -436,22 +516,34 @@ impl Render for InspectorPanel {
                 }
                 None => div()
                     .p_3()
-                    .rounded(px(8.))
+                    .rounded(px(RADIUS_SM))
                     .border_1()
-                    .border_color(border)
+                    .border_color(palette.hair_strong)
+                    .bg(palette.surface)
                     .text_xs()
-                    .text_color(muted_fg)
+                    .text_color(palette.fg2)
                     .child("No item selected")
                     .into_any_element(),
-            })
+            }
+        };
+
+        div()
+            .size_full()
+            .bg(palette.app)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_3()
+            .text_color(palette.fg)
+            .child(selection_section)
             .child(match last_error {
                 Some(err) => div()
                     .p_2()
-                    .rounded(px(6.))
+                    .rounded(px(RADIUS_XS))
                     .border_1()
-                    .border_color(danger)
+                    .border_color(palette.err)
                     .text_xs()
-                    .text_color(danger)
+                    .text_color(palette.err)
                     .child(err)
                     .into_any_element(),
                 None => div().into_any_element(),
@@ -459,9 +551,9 @@ impl Render for InspectorPanel {
             .child(
                 div()
                     .text_xs()
-                    .text_color(muted_fg)
+                    .text_color(palette.fg2)
                     .border_b_1()
-                    .border_color(border)
+                    .border_color(palette.hair_strong)
                     .pb_1()
                     .child("EventBus Feed"),
             )
@@ -479,9 +571,9 @@ impl Render for InspectorPanel {
                             .px_1p5()
                             .py_1()
                             .rounded(px(4.))
-                            .bg(card_bg.opacity(0.4))
+                            .bg(palette.tile)
                             .text_xs()
-                            .text_color(muted_fg)
+                            .text_color(palette.fg2)
                             .child(line)
                     })),
             )

@@ -1,24 +1,47 @@
 use std::cell::Cell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelEvent};
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
-use gpui_kit::component::{ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
-    InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Pixels, Point, Render,
-    ScrollEvent, SharedString, Styled as _, Subscription, Window, canvas, div, fill, point, px,
-    size,
+    AnyElement, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, MouseButton,
+    ObjectFit, ParentElement as _, Pixels, Point, Render, ScrollEvent, SharedString, Styled as _,
+    StyledImage as _, Subscription, Window, canvas, div, fill, img, point, px, size,
 };
 use mera_core::board::{BoardItem, BoardItemKind};
 use mera_core::model::BoardItemId;
 
-use crate::state::{BoardStore, note_preview};
+use crate::bridge::AssetResolution;
+use crate::state::BoardStore;
+use crate::theme::{
+    CANVAS_GRID_SPACING, FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_LG, RADIUS_MD,
+    RADIUS_SM, RADIUS_XS,
+};
+use crate::thumbnails::{
+    AssetLookupState, AssetRegistry, BoundedImageCache, CollectionLookupState,
+};
 
 const MIN_ZOOM: f32 = 0.25;
 const MAX_ZOOM: f32 = 2.0;
 const CULL_MARGIN_WORLD: f32 = 120.0;
+const FIT_PADDING_SCREEN: f32 = 48.0;
+const COMPACT_LOD_ZOOM: f32 = 0.45;
+const MARQUEE_MIN_DRAG_WORLD: f32 = 2.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CanvasTool {
+    #[default]
+    Select,
+    Pan,
+}
 
 #[derive(Debug, Clone, Copy)]
 pub struct Viewport {
@@ -66,6 +89,110 @@ impl Viewport {
     pub fn reset(&mut self) {
         *self = Self::default();
     }
+
+    /// Check whether a world-space rectangle overlaps the visible viewport plus `CULL_MARGIN_WORLD`.
+    pub fn is_rect_visible(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        view_w: f32,
+        view_h: f32,
+    ) -> bool {
+        if view_w <= 1.0 || view_h <= 1.0 {
+            return true;
+        }
+        let (left, top) = self.screen_to_world(0.0, 0.0);
+        let (right, bottom) = self.screen_to_world(view_w, view_h);
+
+        x + w >= left - CULL_MARGIN_WORLD
+            && x <= right + CULL_MARGIN_WORLD
+            && y + h >= top - CULL_MARGIN_WORLD
+            && y <= bottom + CULL_MARGIN_WORLD
+    }
+
+    /// Fit all provided items comfortably inside `(view_w, view_h)`, or reset if empty.
+    pub fn fit_items(&mut self, items: &[BoardItem], view_w: f32, view_h: f32) {
+        if items.is_empty() || view_w <= 1.0 || view_h <= 1.0 {
+            self.reset();
+            return;
+        }
+
+        let mut min_x = f32::INFINITY;
+        let mut min_y = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for item in items {
+            let x = item.position().x as f32;
+            let y = item.position().y as f32;
+            let w = item.size().width as f32;
+            let h = item.size().height as f32;
+            min_x = min_x.min(x);
+            min_y = min_y.min(y);
+            max_x = max_x.max(x + w);
+            max_y = max_y.max(y + h);
+        }
+
+        let world_w = (max_x - min_x).max(1.0);
+        let world_h = (max_y - min_y).max(1.0);
+        let avail_w = (view_w - FIT_PADDING_SCREEN * 2.0).max(64.0);
+        let avail_h = (view_h - FIT_PADDING_SCREEN * 2.0).max(64.0);
+        let zoom = (avail_w / world_w)
+            .min(avail_h / world_h)
+            .clamp(MIN_ZOOM, 1.0);
+
+        let center_wx = (min_x + max_x) * 0.5;
+        let center_wy = (min_y + max_y) * 0.5;
+
+        self.zoom = zoom;
+        self.offset_x = view_w * 0.5 - center_wx * zoom;
+        self.offset_y = view_h * 0.5 - center_wy * zoom;
+    }
+}
+
+/// Normalize two corner points into `(min_x, min_y, max_x, max_y)`.
+pub fn normalize_rect(a: (f32, f32), b: (f32, f32)) -> (f32, f32, f32, f32) {
+    (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
+}
+
+/// Return the set of board item ids intersecting `rect_world = (min_x, min_y, max_x, max_y)`.
+pub fn marquee_hit_test(
+    items: &[BoardItem],
+    rect_world: (f32, f32, f32, f32),
+) -> BTreeSet<BoardItemId> {
+    let (rx0, ry0, rx1, ry1) = rect_world;
+    items
+        .iter()
+        .filter(|item| {
+            let ix0 = item.position().x as f32;
+            let iy0 = item.position().y as f32;
+            let ix1 = ix0 + item.size().width as f32;
+            let iy1 = iy0 + item.size().height as f32;
+            ix1 >= rx0 && ix0 <= rx1 && iy1 >= ry0 && iy0 <= ry1
+        })
+        .map(|item| item.id().clone())
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct CardLayout {
+    is_locked: bool,
+    is_compact: bool,
+    font_px: f32,
+    caption_px: f32,
+    pad_px: f32,
+}
+
+#[derive(Clone, Copy)]
+struct HudSnapshot {
+    visible_count: usize,
+    total_count: usize,
+    version: u64,
+    selection_count: usize,
+    can_undo: bool,
+    can_redo: bool,
 }
 
 #[derive(Clone)]
@@ -73,11 +200,16 @@ enum DragState {
     Pan {
         last_window_pos: Point<Pixels>,
     },
-    Item {
-        item_id: BoardItemId,
+    Marquee {
         start_world: (f32, f32),
-        item_start: (i64, i64),
-        current: (i64, i64),
+        current_world: (f32, f32),
+        additive: bool,
+    },
+    BatchMove {
+        start_world: (f32, f32),
+        items: Vec<(BoardItemId, (i64, i64))>,
+        delta: (i64, i64),
+        pending_narrow_id: Option<BoardItemId>,
     },
 }
 
@@ -91,29 +223,57 @@ struct InlineNoteEditor {
 pub struct BoardCanvasPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
+    assets: Entity<AssetRegistry>,
     viewport: Viewport,
+    tool: CanvasTool,
+    space_held: bool,
+    last_collection_epoch: u64,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
     drag: Option<DragState>,
     editing: Option<InlineNoteEditor>,
-    _store_sub: Subscription,
+    _subs: Vec<Subscription>,
 }
 
 impl BoardCanvasPanel {
     pub fn new(store: Entity<BoardStore>, cx: &mut Context<Self>) -> Self {
-        let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let bridge = Arc::clone(store.read(cx).bridge());
+        let assets = cx.new(|cx| AssetRegistry::new(bridge, cx));
+        let store_sub = cx.observe(&store, |this, store, cx| {
+            let epoch = store.read(cx).collection_epoch();
+            if epoch != this.last_collection_epoch {
+                this.last_collection_epoch = epoch;
+                this.assets
+                    .update(cx, |registry, cx| registry.invalidate_collections(cx));
+            }
+            cx.notify();
+        });
+        let assets_sub = cx.observe(&assets, |_, _, cx| cx.notify());
         Self {
             focus_handle: cx.focus_handle(),
             store,
+            assets,
             viewport: Viewport::default(),
+            tool: CanvasTool::Select,
+            space_held: false,
+            last_collection_epoch: 0,
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
             drag: None,
             editing: None,
-            _store_sub: store_sub,
+            _subs: vec![store_sub, assets_sub],
         }
     }
 
     pub fn reset_view(&mut self, cx: &mut Context<Self>) {
         self.viewport.reset();
+        cx.notify();
+    }
+
+    pub fn fit_to_view(&mut self, cx: &mut Context<Self>) {
+        let b = self.bounds_cell.get();
+        let view_w = f32::from(b.size.width);
+        let view_h = f32::from(b.size.height);
+        let items = self.store.read(cx).items().to_vec();
+        self.viewport.fit_items(&items, view_w, view_h);
         cx.notify();
     }
 
@@ -191,34 +351,25 @@ impl BoardCanvasPanel {
         }
     }
 
-    fn is_item_visible(&self, item: &BoardItem, view_w: f32, view_h: f32) -> bool {
-        if view_w <= 1.0 || view_h <= 1.0 {
-            return true;
-        }
-        let (left, top) = self.viewport.screen_to_world(0.0, 0.0);
-        let (right, bottom) = self.viewport.screen_to_world(view_w, view_h);
-
-        let (ix, iy) = self.effective_position(item);
-        let ix = ix as f32;
-        let iy = iy as f32;
-        let iw = item.size().width as f32;
-        let ih = item.size().height as f32;
-
-        ix + iw >= left - CULL_MARGIN_WORLD
-            && ix <= right + CULL_MARGIN_WORLD
-            && iy + ih >= top - CULL_MARGIN_WORLD
-            && iy <= bottom + CULL_MARGIN_WORLD
-    }
-
     fn effective_position(&self, item: &BoardItem) -> (i64, i64) {
-        if let Some(DragState::Item {
-            item_id, current, ..
-        }) = &self.drag
-            && item_id == item.id()
+        if let Some(DragState::BatchMove { items, delta, .. }) = &self.drag
+            && let Some((_, start_pos)) = items.iter().find(|(id, _)| id == item.id())
         {
-            return *current;
+            return (start_pos.0 + delta.0, start_pos.1 + delta.1);
         }
         (item.position().x, item.position().y)
+    }
+
+    fn is_item_visible(&self, item: &BoardItem, view_w: f32, view_h: f32) -> bool {
+        let (ix, iy) = self.effective_position(item);
+        self.viewport.is_rect_visible(
+            ix as f32,
+            iy as f32,
+            item.size().width as f32,
+            item.size().height as f32,
+            view_w,
+            view_h,
+        )
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -237,12 +388,42 @@ impl BoardCanvasPanel {
         cx.notify();
     }
 
-    fn on_canvas_mouse_down(&mut self, event: &gpui_kit::MouseDownEvent, cx: &mut Context<Self>) {
+    fn on_canvas_mouse_down(
+        &mut self,
+        button: MouseButton,
+        event: &gpui_kit::MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        window.focus(&self.focus_handle, cx);
         if self.editing.is_some() {
             self.commit_inline_edit(None, cx);
         }
-        self.drag = Some(DragState::Pan {
-            last_window_pos: event.position,
+
+        let pan_requested = button == MouseButton::Middle
+            || self.tool == CanvasTool::Pan
+            || self.space_held
+            || event.modifiers.alt;
+
+        if pan_requested {
+            self.drag = Some(DragState::Pan {
+                last_window_pos: event.position,
+            });
+            cx.notify();
+            return;
+        }
+
+        let additive = event.modifiers.shift || event.modifiers.secondary(cx);
+        if !additive {
+            self.store.update(cx, |store, cx| store.select(None, cx));
+        }
+
+        let (lx, ly) = self.window_to_local(event.position);
+        let start_world = self.viewport.screen_to_world(lx, ly);
+        self.drag = Some(DragState::Marquee {
+            start_world,
+            current_world: start_world,
+            additive,
         });
         cx.notify();
     }
@@ -260,11 +441,15 @@ impl BoardCanvasPanel {
                 self.viewport.offset_y += dy;
                 cx.notify();
             }
-            DragState::Item {
-                start_world,
-                item_start,
-                current,
-                ..
+            DragState::Marquee { current_world, .. } => {
+                let origin = self.bounds_cell.get().origin;
+                let lx = f32::from(event.position.x - origin.x);
+                let ly = f32::from(event.position.y - origin.y);
+                *current_world = self.viewport.screen_to_world(lx, ly);
+                cx.notify();
+            }
+            DragState::BatchMove {
+                start_world, delta, ..
             } => {
                 let origin = self.bounds_cell.get().origin;
                 let lx = f32::from(event.position.x - origin.x);
@@ -272,8 +457,10 @@ impl BoardCanvasPanel {
                 let (wx, wy) = self.viewport.screen_to_world(lx, ly);
                 let dx = (wx - start_world.0).round() as i64;
                 let dy = (wy - start_world.1).round() as i64;
-                *current = (item_start.0 + dx, item_start.1 + dy);
-                cx.notify();
+                if *delta != (dx, dy) {
+                    *delta = (dx, dy);
+                    cx.notify();
+                }
             }
         }
     }
@@ -282,19 +469,1218 @@ impl BoardCanvasPanel {
         let Some(drag) = self.drag.take() else {
             return;
         };
-        if let DragState::Item {
-            item_id,
-            item_start,
-            current,
-            ..
-        } = drag
-            && current != item_start
-        {
-            self.store.update(cx, |store, cx| {
-                store.move_item(item_id, current.0, current.1, cx);
-            });
+        match drag {
+            DragState::Pan { .. } => {}
+            DragState::Marquee {
+                start_world,
+                current_world,
+                additive,
+            } => {
+                let rect = normalize_rect(start_world, current_world);
+                let rw = rect.2 - rect.0;
+                let rh = rect.3 - rect.1;
+                if rw >= MARQUEE_MIN_DRAG_WORLD || rh >= MARQUEE_MIN_DRAG_WORLD {
+                    self.store.update(cx, |store, cx| {
+                        let hits = marquee_hit_test(store.items(), rect);
+                        let mut next = if additive {
+                            store.selected_ids().clone()
+                        } else {
+                            BTreeSet::new()
+                        };
+                        let primary = hits.iter().next().cloned();
+                        next.extend(hits);
+                        store.select_set(next, primary, cx);
+                    });
+                }
+            }
+            DragState::BatchMove {
+                items,
+                delta,
+                pending_narrow_id,
+                ..
+            } => {
+                if delta != (0, 0) && !items.is_empty() {
+                    let moves: Vec<(BoardItemId, i64, i64)> = items
+                        .into_iter()
+                        .map(|(id, (sx, sy))| (id, sx + delta.0, sy + delta.1))
+                        .collect();
+                    self.store.update(cx, |store, cx| {
+                        store.move_items(moves, cx);
+                    });
+                } else if let Some(id) = pending_narrow_id {
+                    self.store.update(cx, |store, cx| {
+                        store.select(Some(id), cx);
+                    });
+                }
+            }
         }
         cx.notify();
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        let mods = event.keystroke.modifiers;
+
+        if self.editing.is_some() {
+            if key == "escape" {
+                self.cancel_inline_edit(cx);
+                window.focus(&self.focus_handle, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
+        if key == "space" && !mods.control && !mods.platform && !mods.alt {
+            if !self.space_held {
+                self.space_held = true;
+                cx.notify();
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        let secondary = mods.secondary(cx);
+        if secondary {
+            match key {
+                "z" if mods.shift => {
+                    self.store.update(cx, |store, cx| store.redo(cx));
+                    cx.stop_propagation();
+                }
+                "z" => {
+                    self.store.update(cx, |store, cx| store.undo(cx));
+                    cx.stop_propagation();
+                }
+                "y" => {
+                    self.store.update(cx, |store, cx| store.redo(cx));
+                    cx.stop_propagation();
+                }
+                "=" | "+" => {
+                    self.zoom_by_step(1.25, cx);
+                    cx.stop_propagation();
+                }
+                "-" => {
+                    self.zoom_by_step(0.8, cx);
+                    cx.stop_propagation();
+                }
+                "0" => {
+                    self.fit_to_view(cx);
+                    cx.stop_propagation();
+                }
+                "a" => {
+                    self.store.update(cx, |store, cx| store.select_all(cx));
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        match key {
+            "delete" | "backspace" => {
+                self.store.update(cx, |store, cx| store.remove_selected(cx));
+                cx.stop_propagation();
+            }
+            "escape" => {
+                if self.drag.take().is_some() {
+                    cx.notify();
+                } else {
+                    self.store.update(cx, |store, cx| store.select(None, cx));
+                }
+                cx.stop_propagation();
+            }
+            "v" => {
+                self.tool = CanvasTool::Select;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            "h" => {
+                self.tool = CanvasTool::Pan;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {}
+        }
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "space" && self.space_held {
+            self.space_held = false;
+            cx.notify();
+        }
+    }
+
+    fn render_card(
+        &self,
+        item: &BoardItem,
+        palette: &MeraPalette,
+        is_selected: bool,
+        is_editing: bool,
+        image_cache: &Entity<BoundedImageCache>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let zoom = self.viewport.zoom;
+        let item_id = item.id().clone();
+        let (wx, wy) = self.effective_position(item);
+        let (sx, sy) = self.viewport.world_to_screen(wx as f32, wy as f32);
+        let sw = (item.size().width as f32) * zoom;
+        let sh = (item.size().height as f32) * zoom;
+
+        let font_px = (FONT_SIZE_UI * zoom).clamp(7.5, 24.0);
+        let caption_px = (FONT_SIZE_CAPTION * zoom).clamp(7.0, 18.0);
+        let pad_px = (10.0 * zoom).clamp(3.0, 16.0);
+        let radius_px = (RADIUS_SM * zoom).clamp(3.0, 14.0);
+        let is_compact = zoom < COMPACT_LOD_ZOOM;
+        let is_locked = item.is_locked();
+        let is_note = matches!(item.kind(), BoardItemKind::Note { .. });
+
+        let card_bg = if is_note {
+            palette.note
+        } else {
+            palette.surface
+        };
+        let card_border = if is_selected {
+            palette.accent
+        } else if is_note {
+            palette.hair_strong
+        } else {
+            palette.hair
+        };
+
+        let id_for_down = item_id.clone();
+        let note_text_for_dbl = match item.kind() {
+            BoardItemKind::Note { content } => content.clone(),
+            _ => String::new(),
+        };
+
+        let layout = CardLayout {
+            is_locked,
+            is_compact,
+            font_px,
+            caption_px,
+            pad_px,
+        };
+        let body = if is_editing {
+            self.render_inline_note_editor(sh, cx)
+        } else {
+            match item.kind() {
+                BoardItemKind::Note { content } => render_note_body(content, layout, palette),
+                BoardItemKind::AssetRef { artifact_id } => {
+                    let state = self
+                        .assets
+                        .update(cx, |reg, cx| reg.asset_state(artifact_id.as_str(), cx));
+                    render_asset_body(artifact_id.as_str(), state, image_cache, layout, palette)
+                }
+                BoardItemKind::Collection { collection_id } => {
+                    let col_state = self.assets.update(cx, |reg, cx| {
+                        reg.collection_state(collection_id.as_str(), cx)
+                    });
+                    let preview_assets = match &col_state {
+                        CollectionLookupState::Ready(Some(info)) => info
+                            .preview_asset_ids
+                            .iter()
+                            .map(|aid| self.assets.update(cx, |reg, cx| reg.asset_state(aid, cx)))
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    render_collection_body(
+                        collection_id.as_str(),
+                        col_state,
+                        preview_assets,
+                        image_cache,
+                        is_locked,
+                        is_compact,
+                        font_px,
+                        caption_px,
+                        pad_px,
+                        palette,
+                    )
+                }
+                BoardItemKind::WorkflowRef { workflow_id } => render_reference_body(
+                    "Workflow",
+                    workflow_id.as_str(),
+                    IconName::Boxes,
+                    palette.tile,
+                    palette.fg2,
+                    is_locked,
+                    is_compact,
+                    font_px,
+                    caption_px,
+                    pad_px,
+                    palette,
+                ),
+                BoardItemKind::RunRef { run_id } => render_reference_body(
+                    "Run",
+                    run_id.as_str(),
+                    IconName::Play,
+                    palette.ok.opacity(0.14),
+                    palette.ok,
+                    is_locked,
+                    is_compact,
+                    font_px,
+                    caption_px,
+                    pad_px,
+                    palette,
+                ),
+            }
+        };
+
+        div()
+            .id(SharedString::from(format!("card-{}", item_id.as_str())))
+            .absolute()
+            .left(px(sx))
+            .top(px(sy))
+            .w(px(sw))
+            .h(px(sh))
+            .bg(card_bg)
+            .border(if is_selected { px(2.) } else { px(1.) })
+            .border_color(card_border)
+            .rounded(px(radius_px))
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .shadow_sm()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.focus_handle, cx);
+
+                    if this
+                        .editing
+                        .as_ref()
+                        .is_some_and(|ed| ed.item_id == id_for_down)
+                    {
+                        return;
+                    }
+                    if this.editing.is_some() {
+                        this.commit_inline_edit(None, cx);
+                    }
+
+                    if event.modifiers.shift || event.modifiers.secondary(cx) {
+                        this.drag = None;
+                        this.store.update(cx, |store, cx| {
+                            store.toggle_select(id_for_down.clone(), cx);
+                        });
+                        return;
+                    }
+
+                    if event.click_count >= 2 && is_note && !is_locked {
+                        this.drag = None;
+                        this.store.update(cx, |store, cx| {
+                            store.select(Some(id_for_down.clone()), cx);
+                        });
+                        this.start_inline_edit(
+                            id_for_down.clone(),
+                            note_text_for_dbl.clone(),
+                            window,
+                            cx,
+                        );
+                        return;
+                    }
+
+                    let was_multi_selected = this.store.update(cx, |store, cx| {
+                        let already_selected = store.is_selected(&id_for_down);
+                        let multi = already_selected && store.selection_count() > 1;
+                        if !already_selected {
+                            store.select(Some(id_for_down.clone()), cx);
+                        }
+                        multi
+                    });
+
+                    let draggable_items: Vec<(BoardItemId, (i64, i64))> = {
+                        let store_ref = this.store.read(cx);
+                        store_ref
+                            .items()
+                            .iter()
+                            .filter(|candidate| {
+                                store_ref.is_selected(candidate.id()) && !candidate.is_locked()
+                            })
+                            .map(|candidate| {
+                                (
+                                    candidate.id().clone(),
+                                    (candidate.position().x, candidate.position().y),
+                                )
+                            })
+                            .collect()
+                    };
+
+                    let (lx, ly) = this.window_to_local(event.position);
+                    let start_world = this.viewport.screen_to_world(lx, ly);
+                    this.drag = Some(DragState::BatchMove {
+                        start_world,
+                        items: draggable_items,
+                        delta: (0, 0),
+                        pending_narrow_id: was_multi_selected.then(|| id_for_down.clone()),
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(body)
+            .into_any_element()
+    }
+
+    fn render_inline_note_editor(&self, card_screen_h: f32, cx: &mut Context<Self>) -> AnyElement {
+        let editor_state = self.editing.as_ref().expect("editing").state.clone();
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .p(px(6.))
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .child(Textarea::new(&editor_state).h(px((card_screen_h - 48.0).max(40.0)))),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        Button::new("inline-cancel")
+                            .xsmall()
+                            .ghost()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.cancel_inline_edit(cx);
+                                window.focus(&this.focus_handle, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("inline-save")
+                            .xsmall()
+                            .primary()
+                            .label("Save")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.commit_inline_edit(None, cx);
+                                window.focus(&this.focus_handle, cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_marquee_overlay(&self, palette: &MeraPalette) -> Option<AnyElement> {
+        let Some(DragState::Marquee {
+            start_world,
+            current_world,
+            ..
+        }) = &self.drag
+        else {
+            return None;
+        };
+        let (wx0, wy0, wx1, wy1) = normalize_rect(*start_world, *current_world);
+        if (wx1 - wx0) < MARQUEE_MIN_DRAG_WORLD && (wy1 - wy0) < MARQUEE_MIN_DRAG_WORLD {
+            return None;
+        }
+        let (sx0, sy0) = self.viewport.world_to_screen(wx0, wy0);
+        let (sx1, sy1) = self.viewport.world_to_screen(wx1, wy1);
+        Some(
+            div()
+                .absolute()
+                .left(px(sx0))
+                .top(px(sy0))
+                .w(px((sx1 - sx0).max(1.0)))
+                .h(px((sy1 - sy0).max(1.0)))
+                .bg(palette.accent.opacity(0.12))
+                .border_1()
+                .border_color(palette.accent)
+                .rounded(px(3.))
+                .into_any_element(),
+        )
+    }
+
+    fn render_hud(
+        &self,
+        palette: &MeraPalette,
+        hud: HudSnapshot,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let plate_bg = palette.surface.opacity(0.95);
+        let plate_border = palette.hair_strong;
+        let active_tool = if self.space_held {
+            CanvasTool::Pan
+        } else {
+            self.tool
+        };
+        let HudSnapshot {
+            visible_count,
+            total_count,
+            version,
+            selection_count,
+            can_undo,
+            can_redo,
+        } = hud;
+
+        let left_dock = div()
+            .absolute()
+            .bottom(px(16.))
+            .left(px(16.))
+            .px(px(6.))
+            .py(px(4.))
+            .bg(plate_bg)
+            .border_1()
+            .border_color(plate_border)
+            .rounded(px(RADIUS_LG))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_1()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                Button::new("hud-tool-select")
+                    .xsmall()
+                    .icon(Icon::new(IconName::MousePointer2))
+                    .tooltip("Select & Marquee (V)")
+                    .when_else(
+                        active_tool == CanvasTool::Select,
+                        |b| b.primary(),
+                        |b| b.ghost(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.tool = CanvasTool::Select;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                Button::new("hud-tool-pan")
+                    .xsmall()
+                    .icon(Icon::new(IconName::Hand))
+                    .tooltip("Pan (H or hold Space)")
+                    .when_else(
+                        active_tool == CanvasTool::Pan,
+                        |b| b.primary(),
+                        |b| b.ghost(),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.tool = CanvasTool::Pan;
+                        window.focus(&this.focus_handle, cx);
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx(px(2.))
+                    .bg(palette.hair_strong),
+            )
+            .child(
+                Button::new("hud-undo")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Undo2))
+                    .tooltip("Undo (Cmd/Ctrl+Z)")
+                    .disabled(!can_undo)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.store.update(cx, |store, cx| store.undo(cx));
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            )
+            .child(
+                Button::new("hud-redo")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Redo2))
+                    .tooltip("Redo (Cmd/Ctrl+Shift+Z)")
+                    .disabled(!can_redo)
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.store.update(cx, |store, cx| store.redo(cx));
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            )
+            .when(selection_count > 0, |bar| {
+                bar.child(
+                    div()
+                        .w(px(1.))
+                        .h(px(16.))
+                        .mx(px(2.))
+                        .bg(palette.hair_strong),
+                )
+                .child(
+                    div()
+                        .px(px(6.))
+                        .py(px(2.))
+                        .rounded(px(RADIUS_XS))
+                        .bg(palette.accent_tint)
+                        .text_xs()
+                        .font_medium()
+                        .text_color(palette.accent)
+                        .child(format!("{selection_count} selected")),
+                )
+                .child(
+                    Button::new("hud-delete-selected")
+                        .xsmall()
+                        .danger()
+                        .icon(Icon::new(IconName::Trash))
+                        .tooltip("Delete selected (Delete / Backspace)")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.store.update(cx, |store, cx| store.remove_selected(cx));
+                            window.focus(&this.focus_handle, cx);
+                        })),
+                )
+            });
+
+        let zoom_bar = div()
+            .absolute()
+            .bottom(px(16.))
+            .right(px(16.))
+            .px(px(8.))
+            .py(px(4.))
+            .bg(plate_bg)
+            .border_1()
+            .border_color(plate_border)
+            .rounded(px(RADIUS_LG))
+            .shadow_md()
+            .flex()
+            .items_center()
+            .gap_1()
+            .text_xs()
+            .text_color(palette.fg2)
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .pr(px(4.))
+                    .child(format!("{visible_count}/{total_count} · v{version}")),
+            )
+            .child(
+                div()
+                    .w(px(1.))
+                    .h(px(16.))
+                    .mx(px(2.))
+                    .bg(palette.hair_strong),
+            )
+            .child(
+                Button::new("hud-zoom-out")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Minus))
+                    .tooltip("Zoom out (Cmd/Ctrl+-)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.zoom_by_step(0.8, cx);
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            )
+            .child(
+                Button::new("hud-zoom-reset")
+                    .xsmall()
+                    .ghost()
+                    .label(format!("{:.0}%", self.viewport.zoom * 100.0))
+                    .tooltip("Reset zoom to 100%")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.reset_view(cx);
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            )
+            .child(
+                Button::new("hud-zoom-in")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Plus))
+                    .tooltip("Zoom in (Cmd/Ctrl+=)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.zoom_by_step(1.25, cx);
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            )
+            .child(
+                Button::new("hud-zoom-fit")
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::Scan))
+                    .tooltip("Fit all items (Cmd/Ctrl+0)")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.fit_to_view(cx);
+                        window.focus(&this.focus_handle, cx);
+                    })),
+            );
+
+        div()
+            .absolute()
+            .inset_0()
+            .child(left_dock)
+            .child(zoom_bar)
+            .into_any_element()
+    }
+}
+
+fn lock_badge(palette: &MeraPalette, icon_px: f32) -> AnyElement {
+    div()
+        .flex_shrink_0()
+        .text_color(palette.fg3)
+        .child(Icon::new(IconName::Lock).size(px(icon_px)))
+        .into_any_element()
+}
+
+fn render_note_body(content: &str, layout: CardLayout, palette: &MeraPalette) -> AnyElement {
+    let CardLayout {
+        is_locked,
+        is_compact,
+        font_px,
+        caption_px,
+        pad_px,
+    } = layout;
+    let icon_px = (caption_px * 1.05).clamp(8.0, 14.0);
+    div()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .p(px(pad_px))
+        .flex()
+        .flex_col()
+        .gap(px((pad_px * 0.5).max(2.0)))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .text_size(px(caption_px))
+                .font_medium()
+                .text_color(palette.fg2)
+                .child("Note")
+                .when(is_locked, |el| el.child(lock_badge(palette, icon_px))),
+        )
+        .when(!is_compact, |el| {
+            let is_empty = content.trim().is_empty();
+            let display_text = if is_empty {
+                "Double-click to edit".to_owned()
+            } else {
+                content.to_owned()
+            };
+            el.child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .text_size(px(font_px))
+                    .text_color(if is_empty { palette.fg3 } else { palette.fg })
+                    .child(display_text),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_asset_body(
+    artifact_id: &str,
+    state: AssetLookupState,
+    image_cache: &Entity<BoundedImageCache>,
+    layout: CardLayout,
+    palette: &MeraPalette,
+) -> AnyElement {
+    let CardLayout {
+        is_locked,
+        is_compact,
+        caption_px,
+        pad_px,
+        ..
+    } = layout;
+    let icon_px = (caption_px * 1.15).clamp(8.0, 16.0);
+    let inner_radius = (RADIUS_XS * (pad_px / 10.0)).clamp(2.0, 8.0);
+    let (media_icon, media_el) = match state {
+        AssetLookupState::Pending => (
+            IconName::FileImage,
+            render_media_fallback(
+                IconName::FileImage,
+                "Loading…",
+                is_compact,
+                caption_px,
+                palette,
+            ),
+        ),
+        AssetLookupState::Ready(AssetResolution::Image { path, .. }) => {
+            let fallback_id = artifact_id.to_owned();
+            let fallback_fg = palette.fg3;
+            let fallback_tile = palette.tile;
+            let image = render_cached_image(
+                path,
+                image_cache,
+                ObjectFit::Contain,
+                fallback_id,
+                fallback_tile,
+                fallback_fg,
+                is_compact,
+                caption_px,
+            );
+            (IconName::FileImage, image)
+        }
+        AssetLookupState::Ready(AssetResolution::Text {
+            snippet,
+            media_type,
+            ..
+        }) => {
+            let el = if is_compact {
+                render_media_fallback(IconName::FileText, "Text", true, caption_px, palette)
+            } else {
+                div()
+                    .size_full()
+                    .overflow_hidden()
+                    .p(px((pad_px * 0.75).max(3.0)))
+                    .text_size(px((caption_px * 0.9).clamp(6.5, 13.0)))
+                    .text_color(palette.fg2)
+                    .child(if snippet.trim().is_empty() {
+                        media_type
+                    } else {
+                        snippet
+                    })
+                    .into_any_element()
+            };
+            (IconName::FileText, el)
+        }
+        AssetLookupState::Ready(AssetResolution::Other { media_type, .. }) => (
+            IconName::FileBox,
+            render_media_fallback(
+                IconName::FileBox,
+                friendly_media_label(&media_type),
+                is_compact,
+                caption_px,
+                palette,
+            ),
+        ),
+        AssetLookupState::Ready(AssetResolution::Missing) => (
+            IconName::ImageOff,
+            render_media_fallback(
+                IconName::ImageOff,
+                "Missing asset",
+                is_compact,
+                caption_px,
+                palette,
+            ),
+        ),
+    };
+
+    div()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .p(px(pad_px))
+        .flex()
+        .flex_col()
+        .gap(px((pad_px * 0.6).max(2.0)))
+        .overflow_hidden()
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .w_full()
+                .min_h_0()
+                .rounded(px(inner_radius))
+                .bg(palette.tile)
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(media_el)
+                .when(is_locked, |el| {
+                    el.child(
+                        div()
+                            .absolute()
+                            .top(px(4.))
+                            .right(px(4.))
+                            .p(px(3.))
+                            .rounded(px(4.))
+                            .bg(palette.surface.opacity(0.9))
+                            .child(lock_badge(palette, icon_px)),
+                    )
+                }),
+        )
+        .when(!is_compact, |el| {
+            el.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .min_w_0()
+                    .text_size(px(caption_px))
+                    .font_medium()
+                    .text_color(palette.fg)
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(palette.fg3)
+                            .child(Icon::new(media_icon).size(px(icon_px))),
+                    )
+                    .child(div().flex_1().truncate().child(artifact_id.to_owned())),
+            )
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_cached_image(
+    path: PathBuf,
+    image_cache: &Entity<BoundedImageCache>,
+    fit: ObjectFit,
+    fallback_label: String,
+    tile_bg: gpui_kit::Hsla,
+    muted_fg: gpui_kit::Hsla,
+    is_compact: bool,
+    caption_px: f32,
+) -> AnyElement {
+    let icon_sz = (caption_px * 1.8).clamp(10.0, 26.0);
+    let label_for_fallback = fallback_label.clone();
+    img(path)
+        .image_cache(image_cache)
+        .size_full()
+        .object_fit(fit)
+        .with_loading(move || {
+            div()
+                .size_full()
+                .bg(tile_bg)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(muted_fg)
+                .child(Icon::new(IconName::FileImage).size(px(icon_sz)))
+                .into_any_element()
+        })
+        .with_fallback(move || {
+            div()
+                .size_full()
+                .bg(tile_bg)
+                .p(px(4.))
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(2.))
+                .text_color(muted_fg)
+                .child(Icon::new(IconName::ImageOff).size(px(icon_sz)))
+                .when(!is_compact, |el| {
+                    el.child(
+                        div()
+                            .max_w_full()
+                            .truncate()
+                            .text_size(px(caption_px))
+                            .child(label_for_fallback.clone()),
+                    )
+                })
+                .into_any_element()
+        })
+        .into_any_element()
+}
+
+fn render_media_fallback(
+    icon: IconName,
+    label: &str,
+    is_compact: bool,
+    caption_px: f32,
+    palette: &MeraPalette,
+) -> AnyElement {
+    let icon_sz = (caption_px * 1.8).clamp(10.0, 24.0);
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(3.))
+        .p(px(4.))
+        .text_color(palette.fg3)
+        .child(Icon::new(icon).size(px(icon_sz)))
+        .when(!is_compact, |el| {
+            el.child(
+                div()
+                    .text_size(px(caption_px))
+                    .max_w_full()
+                    .truncate()
+                    .child(label.to_owned()),
+            )
+        })
+        .into_any_element()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_collection_body(
+    collection_id: &str,
+    state: CollectionLookupState,
+    preview_assets: Vec<AssetLookupState>,
+    image_cache: &Entity<BoundedImageCache>,
+    is_locked: bool,
+    is_compact: bool,
+    font_px: f32,
+    caption_px: f32,
+    pad_px: f32,
+    palette: &MeraPalette,
+) -> AnyElement {
+    let icon_px = (caption_px * 1.1).clamp(8.0, 15.0);
+    let badge_sz = (pad_px * 2.2).clamp(12.0, 26.0);
+    let inner_radius = (RADIUS_XS * (pad_px / 10.0)).clamp(2.0, 8.0);
+
+    let (title, count_label) = match &state {
+        CollectionLookupState::Pending => (collection_id.to_owned(), "Loading…".to_owned()),
+        CollectionLookupState::Ready(Some(info)) => {
+            let count = if info.slot_count == 1 {
+                "1 asset".to_owned()
+            } else {
+                format!("{} assets", info.slot_count)
+            };
+            (info.name.clone(), count)
+        }
+        CollectionLookupState::Ready(None) => (collection_id.to_owned(), "0 assets".to_owned()),
+    };
+
+    let preview_grid = if preview_assets.is_empty() {
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .rounded(px(inner_radius))
+            .bg(palette.tile)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(palette.fg3)
+            .child(Icon::new(IconName::Layers).size(px((caption_px * 1.8).clamp(10.0, 22.0))))
+            .into_any_element()
+    } else if preview_assets.len() == 1 {
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .rounded(px(inner_radius))
+            .bg(palette.tile)
+            .overflow_hidden()
+            .child(render_slot_tile(
+                &preview_assets[0],
+                image_cache,
+                palette,
+                caption_px,
+            ))
+            .into_any_element()
+    } else {
+        let mut tiles = Vec::with_capacity(4);
+        for slot_state in preview_assets.iter().take(4) {
+            tiles.push(
+                div().w_1_2().h_1_2().p(px(1.)).child(
+                    div()
+                        .size_full()
+                        .rounded(px((inner_radius * 0.6).max(2.0)))
+                        .bg(palette.tile)
+                        .overflow_hidden()
+                        .child(render_slot_tile(
+                            slot_state,
+                            image_cache,
+                            palette,
+                            caption_px,
+                        )),
+                ),
+            );
+        }
+        div()
+            .flex_1()
+            .w_full()
+            .min_h_0()
+            .flex()
+            .flex_wrap()
+            .overflow_hidden()
+            .children(tiles)
+            .into_any_element()
+    };
+
+    div()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .p(px(pad_px))
+        .flex()
+        .flex_col()
+        .gap(px((pad_px * 0.6).max(2.0)))
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(4.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .w(px(badge_sz))
+                                .h(px(badge_sz))
+                                .flex_shrink_0()
+                                .rounded(px((RADIUS_XS * 0.8).max(3.0)))
+                                .bg(palette.accent_tint)
+                                .text_color(palette.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(IconName::Layers).size(px(icon_px))),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .truncate()
+                                .text_size(px(font_px))
+                                .font_semibold()
+                                .text_color(palette.fg)
+                                .child(title),
+                        ),
+                )
+                .when(is_locked, |el| el.child(lock_badge(palette, icon_px))),
+        )
+        .child(preview_grid)
+        .when(!is_compact, |el| {
+            el.child(
+                div()
+                    .text_size(px(caption_px))
+                    .text_color(palette.fg2)
+                    .child(count_label),
+            )
+        })
+        .into_any_element()
+}
+
+fn render_slot_tile(
+    state: &AssetLookupState,
+    image_cache: &Entity<BoundedImageCache>,
+    palette: &MeraPalette,
+    caption_px: f32,
+) -> AnyElement {
+    match state {
+        AssetLookupState::Ready(AssetResolution::Image { path, .. }) => render_cached_image(
+            path.clone(),
+            image_cache,
+            ObjectFit::Cover,
+            String::new(),
+            palette.tile,
+            palette.fg3,
+            true,
+            caption_px,
+        ),
+        AssetLookupState::Ready(AssetResolution::Text { snippet, .. }) => div()
+            .size_full()
+            .p(px(2.))
+            .overflow_hidden()
+            .text_size(px((caption_px * 0.75).clamp(6.0, 10.0)))
+            .text_color(palette.fg3)
+            .child(snippet.clone())
+            .into_any_element(),
+        AssetLookupState::Ready(AssetResolution::Missing) => div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(palette.fg3)
+            .child(Icon::new(IconName::ImageOff).size(px((caption_px * 1.2).clamp(8.0, 16.0))))
+            .into_any_element(),
+        _ => div()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(palette.fg3)
+            .child(Icon::new(IconName::FileBox).size(px((caption_px * 1.2).clamp(8.0, 16.0))))
+            .into_any_element(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_reference_body(
+    kind_label: &str,
+    id_text: &str,
+    icon: IconName,
+    badge_bg: gpui_kit::Hsla,
+    badge_fg: gpui_kit::Hsla,
+    is_locked: bool,
+    is_compact: bool,
+    font_px: f32,
+    caption_px: f32,
+    pad_px: f32,
+    palette: &MeraPalette,
+) -> AnyElement {
+    let icon_px = (caption_px * 1.15).clamp(8.0, 16.0);
+    let badge_sz = (pad_px * 2.8).clamp(14.0, 32.0);
+    div()
+        .flex_1()
+        .w_full()
+        .h_full()
+        .p(px(pad_px))
+        .flex()
+        .flex_col()
+        .justify_between()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .min_w_0()
+                        .flex_1()
+                        .child(
+                            div()
+                                .w(px(badge_sz))
+                                .h(px(badge_sz))
+                                .flex_shrink_0()
+                                .rounded(px((RADIUS_MD * (pad_px / 10.0)).clamp(3.0, 10.0)))
+                                .bg(badge_bg)
+                                .text_color(badge_fg)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(Icon::new(icon).size(px(icon_px))),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .text_size(px(caption_px))
+                                        .font_medium()
+                                        .text_color(palette.fg2)
+                                        .child(kind_label.to_owned()),
+                                )
+                                .when(!is_compact, |el| {
+                                    el.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(font_px))
+                                            .font_medium()
+                                            .text_color(palette.fg)
+                                            .child(id_text.to_owned()),
+                                    )
+                                }),
+                        ),
+                )
+                .when(is_locked, |el| el.child(lock_badge(palette, icon_px))),
+        )
+        .into_any_element()
+}
+
+fn friendly_media_label(media_type: &str) -> &str {
+    if media_type.starts_with("video/") {
+        "Video"
+    } else if media_type.starts_with("audio/") {
+        "Audio"
+    } else if media_type == "application/pdf" {
+        "PDF"
+    } else if media_type == "application/json" {
+        "JSON"
+    } else {
+        "File"
     }
 }
 
@@ -328,30 +1714,30 @@ impl Panel for BoardCanvasPanel {
 
 impl Render for BoardCanvasPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let bg = theme.background;
-        let card_bg = theme.popover;
-        let card_fg = theme.foreground;
-        let muted_fg = theme.muted_foreground;
-        let border = theme.border;
-        let primary = theme.primary;
-        let header_bg = theme.muted;
-        let dot_color = theme.border.opacity(0.65);
+        let palette = MeraPalette::for_theme(cx.theme());
+        let dot_color = palette.grid;
+        let image_cache = self.assets.read(cx).image_cache().clone();
 
-        let store_snapshot = self.store.read(cx);
-        let version = store_snapshot.version();
-        let selected_id = store_snapshot.selected_id().cloned();
-        let total_count = store_snapshot.items().len();
+        let (version, total_count, selection_count, can_undo, can_redo, selected_ids, items_snap) = {
+            let store_snapshot = self.store.read(cx);
+            (
+                store_snapshot.version(),
+                store_snapshot.items().len(),
+                store_snapshot.selection_count(),
+                store_snapshot.can_undo(),
+                store_snapshot.can_redo(),
+                store_snapshot.selected_ids().clone(),
+                store_snapshot.items().to_vec(),
+            )
+        };
 
         let last_bounds = self.bounds_cell.get();
         let view_w = f32::from(last_bounds.size.width);
         let view_h = f32::from(last_bounds.size.height);
 
-        let visible_items: Vec<BoardItem> = store_snapshot
-            .items()
-            .iter()
+        let visible_items: Vec<BoardItem> = items_snap
+            .into_iter()
             .filter(|item| self.is_item_visible(item, view_w, view_h))
-            .cloned()
             .collect();
         let visible_count = visible_items.len();
 
@@ -362,8 +1748,8 @@ impl Render for BoardCanvasPanel {
                 bounds_cell.set(bounds);
             },
             move |bounds, _, window, _| {
-                let mut world_step = 32.0_f32;
-                while world_step * viewport.zoom < 18.0 {
+                let mut world_step = CANVAS_GRID_SPACING;
+                while world_step * viewport.zoom < 14.0 {
                     world_step *= 2.0;
                 }
                 let screen_step = world_step * viewport.zoom;
@@ -372,7 +1758,7 @@ impl Render for BoardCanvasPanel {
 
                 let start_x = viewport.offset_x.rem_euclid(screen_step);
                 let start_y = viewport.offset_y.rem_euclid(screen_step);
-                let dot_sz = (2.0 * viewport.zoom).clamp(1.2, 3.0);
+                let dot_sz = (1.8 * viewport.zoom).clamp(1.2, 2.6);
 
                 let mut y = start_y;
                 while y < bh {
@@ -394,205 +1780,29 @@ impl Render for BoardCanvasPanel {
         .top_0()
         .left_0();
 
-        let zoom = self.viewport.zoom;
-        let font_px = (13.0 * zoom).clamp(7.0, 26.0);
-        let header_font_px = (11.0 * zoom).clamp(6.5, 18.0);
-        let padding_px = (8.0 * zoom).clamp(3.0, 14.0);
-
         let mut cards = Vec::with_capacity(visible_count);
-        for item in visible_items {
-            let item_id = item.id().clone();
-            let (wx, wy) = self.effective_position(&item);
-            let (sx, sy) = self.viewport.world_to_screen(wx as f32, wy as f32);
-            let sw = (item.size().width as f32) * zoom;
-            let sh = (item.size().height as f32) * zoom;
-
-            let is_selected = selected_id.as_ref() == Some(&item_id);
+        for item in &visible_items {
+            let is_selected = selected_ids.contains(item.id());
             let is_editing = self
                 .editing
                 .as_ref()
-                .is_some_and(|editor| editor.item_id == item_id);
-
-            let card_border = if is_selected { primary } else { border };
-            let preview_text = note_preview(&item).to_owned();
-            let kind_label = item.kind().label().to_owned();
-            let is_note = matches!(item.kind(), BoardItemKind::Note { .. });
-
-            let id_for_down = item_id.clone();
-            let text_for_dbl = preview_text.clone();
-            let start_pos = (wx, wy);
-
-            let card =
-                div()
-                    .id(SharedString::from(format!("card-{}", item_id.as_str())))
-                    .absolute()
-                    .left(px(sx))
-                    .top(px(sy))
-                    .w(px(sw))
-                    .h(px(sh))
-                    .bg(card_bg)
-                    .border(if is_selected { px(2.) } else { px(1.) })
-                    .border_color(card_border)
-                    .rounded(px((8.0 * zoom).clamp(3.0, 14.0)))
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .shadow_sm()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, event: &gpui_kit::MouseDownEvent, window, cx| {
-                            cx.stop_propagation();
-                            this.store.update(cx, |store, cx| {
-                                store.select(Some(id_for_down.clone()), cx);
-                            });
-                            if event.click_count >= 2 && is_note {
-                                this.drag = None;
-                                this.start_inline_edit(
-                                    id_for_down.clone(),
-                                    text_for_dbl.clone(),
-                                    window,
-                                    cx,
-                                );
-                                return;
-                            }
-                            if this
-                                .editing
-                                .as_ref()
-                                .is_some_and(|ed| ed.item_id == id_for_down)
-                            {
-                                return;
-                            }
-                            if this.editing.is_some() {
-                                this.commit_inline_edit(None, cx);
-                            }
-                            let (lx, ly) = this.window_to_local(event.position);
-                            let start_world = this.viewport.screen_to_world(lx, ly);
-                            this.drag = Some(DragState::Item {
-                                item_id: id_for_down.clone(),
-                                start_world,
-                                item_start: start_pos,
-                                current: start_pos,
-                            });
-                            cx.notify();
-                        }),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(padding_px))
-                            .py(px((4.0 * zoom).clamp(2.0, 8.0)))
-                            .bg(header_bg)
-                            .border_b_1()
-                            .border_color(border)
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_size(px(header_font_px))
-                            .text_color(muted_fg)
-                            .child(format!("{kind_label} · ({wx}, {wy})"))
-                            .child(if is_editing {
-                                "Editing (Cmd+Enter)"
-                            } else {
-                                ""
-                            }),
-                    )
-                    .child(if is_editing {
-                        let editor_state = self.editing.as_ref().expect("editing").state.clone();
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .min_h_0()
-                            .p(px(4.))
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                            .child(
-                                div().flex_1().w_full().min_h_0().child(
-                                    Textarea::new(&editor_state).h(px((sh - 56.0).max(40.0))),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .justify_end()
-                                    .gap_1()
-                                    .child(
-                                        Button::new("inline-cancel")
-                                            .xsmall()
-                                            .ghost()
-                                            .label("Cancel")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.cancel_inline_edit(cx);
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("inline-save")
-                                            .xsmall()
-                                            .primary()
-                                            .label("Save")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.commit_inline_edit(None, cx);
-                                            })),
-                                    ),
-                            )
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex_1()
-                            .w_full()
-                            .overflow_hidden()
-                            .p(px(padding_px))
-                            .text_size(px(font_px))
-                            .text_color(card_fg)
-                            .child(preview_text)
-                            .into_any_element()
-                    });
-
-            cards.push(card);
+                .is_some_and(|editor| editor.item_id == *item.id());
+            cards.push(self.render_card(item, &palette, is_selected, is_editing, &image_cache, cx));
         }
 
-        let hud = div()
-            .absolute()
-            .top(px(12.))
-            .left(px(12.))
-            .px(px(10.))
-            .py(px(6.))
-            .bg(card_bg.opacity(0.92))
-            .border_1()
-            .border_color(border)
-            .rounded(px(8.))
-            .flex()
-            .items_center()
-            .gap_2()
-            .text_xs()
-            .text_color(card_fg)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(format!(
-                "Visible: {visible_count}/{total_count}  |  Zoom: {:.0}%  |  Board v{version}",
-                self.viewport.zoom * 100.0
-            ))
-            .child(
-                Button::new("hud-zoom-out")
-                    .xsmall()
-                    .secondary()
-                    .label("-")
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by_step(0.8, cx))),
-            )
-            .child(
-                Button::new("hud-zoom-reset")
-                    .xsmall()
-                    .ghost()
-                    .label("100%")
-                    .on_click(cx.listener(|this, _, _, cx| this.reset_view(cx))),
-            )
-            .child(
-                Button::new("hud-zoom-in")
-                    .xsmall()
-                    .secondary()
-                    .label("+")
-                    .on_click(cx.listener(|this, _, _, cx| this.zoom_by_step(1.25, cx))),
-            );
+        let marquee = self.render_marquee_overlay(&palette);
+        let hud = self.render_hud(
+            &palette,
+            HudSnapshot {
+                visible_count,
+                total_count,
+                version,
+                selection_count,
+                can_undo,
+                can_redo,
+            },
+            cx,
+        );
 
         div()
             .id("board-canvas")
@@ -600,11 +1810,21 @@ impl Render for BoardCanvasPanel {
             .relative()
             .size_full()
             .overflow_hidden()
-            .bg(bg)
+            .bg(palette.ground)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
             .on_scroll(cx.listener(Self::on_scroll))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, event, _, cx| this.on_canvas_mouse_down(event, cx)),
+                cx.listener(|this, event, window, cx| {
+                    this.on_canvas_mouse_down(MouseButton::Left, event, window, cx);
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Middle,
+                cx.listener(|this, event, window, cx| {
+                    this.on_canvas_mouse_down(MouseButton::Middle, event, window, cx);
+                }),
             )
             .on_mouse_move(cx.listener(|this, event, _, cx| this.on_mouse_move(event, cx)))
             .on_mouse_up(
@@ -615,9 +1835,306 @@ impl Render for BoardCanvasPanel {
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| this.on_mouse_up(cx)),
             )
+            .on_mouse_up(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| this.on_mouse_up(cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| this.on_mouse_up(cx)),
+            )
             .child(grid_canvas)
             .children(cards)
+            .when_some(marquee, |el, rect| el.child(rect))
             .child(hud)
             .child(gpui_fps::fps_monitor(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    use mera_app_host::AssetStore;
+    use mera_core::board::{BoardCommand, BoardItemPosition, BoardItemSize};
+    use mera_core::collection::Slot;
+    use mera_core::model::{ArtifactId, CollectionId, SlotId, StepId};
+
+    use crate::bridge::{AssetResolution, HostBridge};
+    use crate::thumbnails::LruBudgetCache;
+
+    fn make_test_png_bytes() -> &'static [u8] {
+        &[
+            0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        ]
+    }
+
+    #[test]
+    fn viewport_projection_fit_and_marquee_hit_test() {
+        let items = vec![
+            BoardItem::new(
+                BoardItemId::new("a"),
+                BoardItemKind::Note {
+                    content: "A".to_string(),
+                },
+                BoardItemPosition::new(0, 0),
+                BoardItemSize::new(200, 100),
+            ),
+            BoardItem::new(
+                BoardItemId::new("b"),
+                BoardItemKind::Note {
+                    content: "B".to_string(),
+                },
+                BoardItemPosition::new(400, 300),
+                BoardItemSize::new(200, 100),
+            ),
+            BoardItem::new(
+                BoardItemId::new("c"),
+                BoardItemKind::Note {
+                    content: "C".to_string(),
+                },
+                BoardItemPosition::new(2000, 2000),
+                BoardItemSize::new(200, 100),
+            ),
+        ];
+
+        let hits = marquee_hit_test(&items, (-10.0, -10.0, 450.0, 350.0));
+        assert_eq!(hits.len(), 2);
+        assert!(hits.contains(&BoardItemId::new("a")));
+        assert!(hits.contains(&BoardItemId::new("b")));
+        assert!(!hits.contains(&BoardItemId::new("c")));
+
+        let mut vp = Viewport::default();
+        vp.fit_items(&items, 1200.0, 800.0);
+        assert!((MIN_ZOOM..=1.0).contains(&vp.zoom));
+        assert!(vp.is_rect_visible(0.0, 0.0, 200.0, 100.0, 1200.0, 800.0));
+        assert!(vp.is_rect_visible(2000.0, 2000.0, 200.0, 100.0, 1200.0, 800.0));
+    }
+
+    #[test]
+    fn stress_benchmark_500_mixed_board_items() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+        let project_id = bridge.active_project_id();
+        let workspace = bridge.desktop_host().workspace_arc();
+        let project_dir = workspace.config().paths().project_dir(project_id.as_str());
+        let asset_store = AssetStore::new(&project_dir);
+
+        // Ingest real PNG + text assets for AssetRef and Collection cards.
+        let png_path = temp.path().join("thumb.png");
+        std::fs::write(&png_path, make_test_png_bytes()).expect("write png");
+        let txt_path = temp.path().join("meta.txt");
+        std::fs::write(&txt_path, b"bench asset text").expect("write txt");
+
+        let mut image_ids = Vec::new();
+        for idx in 0..8 {
+            let rec = bridge
+                .runtime()
+                .block_on(asset_store.ingest_file(
+                    StepId::new(format!("bench-step-{idx}")),
+                    &png_path,
+                    Some("image/png"),
+                ))
+                .expect("ingest png");
+            image_ids.push(rec.id);
+        }
+        let txt_rec = bridge
+            .runtime()
+            .block_on(asset_store.ingest_file(
+                StepId::new("bench-step-txt"),
+                &txt_path,
+                Some("text/plain"),
+            ))
+            .expect("ingest txt");
+
+        let mut collection_ids = Vec::new();
+        for cidx in 0..20 {
+            let cid = CollectionId::new(format!("bench-col-{cidx}"));
+            let slots = vec![
+                Slot::new(SlotId::new("s1"), image_ids[cidx % image_ids.len()].clone()),
+                Slot::new(SlotId::new("s2"), txt_rec.id.clone()),
+            ];
+            bridge
+                .runtime()
+                .block_on(workspace.collection_service().create(
+                    &project_id,
+                    &cid,
+                    format!("Collection #{cidx}"),
+                    slots,
+                ))
+                .expect("create collection");
+            collection_ids.push(cid);
+        }
+
+        // Populate 540 mixed items in a 24-column grid.
+        let total_spawn = 540usize;
+        let cols = 24_i64;
+        let commands: Vec<BoardCommand> = (0..total_spawn)
+            .map(|idx| {
+                let col = (idx as i64) % cols;
+                let row = (idx as i64) / cols;
+                let x = col * 300;
+                let y = 320 + row * 220;
+                let kind = match idx % 3 {
+                    0 => BoardItemKind::Note {
+                        content: format!("Mixed Note #{idx}\nGrid ({col}, {row})"),
+                    },
+                    1 => {
+                        let aid = if idx % 15 == 1 {
+                            // Exercise graceful missing fallback on a subset.
+                            ArtifactId::new("asset-missing-fallback")
+                        } else if idx % 6 == 1 {
+                            ArtifactId::new(txt_rec.id.as_str())
+                        } else {
+                            ArtifactId::new(image_ids[idx % image_ids.len()].as_str())
+                        };
+                        BoardItemKind::AssetRef { artifact_id: aid }
+                    }
+                    _ => BoardItemKind::Collection {
+                        collection_id: collection_ids[idx % collection_ids.len()].clone(),
+                    },
+                };
+                BoardCommand::AddItem {
+                    item_id: BoardItemId::new(format!("bench-item-{idx:04}")),
+                    kind,
+                    position: BoardItemPosition::new(x, y),
+                    size: BoardItemSize::new(260, 180),
+                }
+            })
+            .collect();
+
+        let t_spawn = Instant::now();
+        bridge
+            .apply_commands_blocking(commands)
+            .expect("spawn 540 mixed items");
+        let spawn_ms = t_spawn.elapsed().as_secs_f64() * 1000.0;
+
+        let t_snap = Instant::now();
+        let snapshot = bridge.snapshot_blocking().expect("snapshot 540+ items");
+        let snap_ms = t_snap.elapsed().as_secs_f64() * 1000.0;
+        assert!(snapshot.items.len() >= 542);
+        assert!(snapshot.can_undo);
+
+        // Exercise 1,000 pan/zoom frames over a 1400x900 viewport.
+        let view_w = 1400.0_f32;
+        let view_h = 900.0_f32;
+        let mut vp = Viewport::default();
+        let mut frame_us = Vec::with_capacity(1000);
+        let mut total_visible = 0usize;
+
+        for frame in 0..1000usize {
+            let zoom_phase = (frame % 80) as f32 / 80.0;
+            vp.zoom = 0.25 + zoom_phase * 1.75;
+            vp.offset_x = -((frame % 40) as f32) * 140.0;
+            vp.offset_y = -((frame / 40) as f32) * 90.0;
+
+            let t_frame = Instant::now();
+            let mut projected_count = 0usize;
+            for item in &snapshot.items {
+                let ix = item.position().x as f32;
+                let iy = item.position().y as f32;
+                let iw = item.size().width as f32;
+                let ih = item.size().height as f32;
+                if vp.is_rect_visible(ix, iy, iw, ih, view_w, view_h) {
+                    let _ = vp.world_to_screen(ix, iy);
+                    projected_count += 1;
+                }
+            }
+            frame_us.push(t_frame.elapsed().as_secs_f64() * 1_000_000.0);
+            total_visible += projected_count;
+        }
+        frame_us.sort_by(f64::total_cmp);
+        let mean_frame_us = frame_us.iter().sum::<f64>() / frame_us.len() as f64;
+        let p95_frame_us = frame_us[(frame_us.len() * 95) / 100];
+        let avg_visible = total_visible as f64 / frame_us.len() as f64;
+
+        // Exercise marquee hit-test + atomic batch move + undo/redo roundtrip.
+        let t_marquee = Instant::now();
+        let selected = marquee_hit_test(&snapshot.items, (0.0, 320.0, 3600.0, 2200.0));
+        let marquee_us = t_marquee.elapsed().as_secs_f64() * 1_000_000.0;
+        assert!(selected.len() >= 100);
+
+        let batch_moves: Vec<(BoardItemId, i64, i64)> = snapshot
+            .items
+            .iter()
+            .filter(|item| selected.contains(item.id()))
+            .take(120)
+            .map(|item| {
+                (
+                    item.id().clone(),
+                    item.position().x + 40,
+                    item.position().y + 25,
+                )
+            })
+            .collect();
+        let first_moved_id = batch_moves[0].0.clone();
+        let expected_moved_pos = (batch_moves[0].1, batch_moves[0].2);
+        let t_batch_move = Instant::now();
+        bridge.move_items(batch_moves).expect("atomic batch move");
+        let batch_move_ms = t_batch_move.elapsed().as_secs_f64() * 1000.0;
+
+        let after_move = bridge.snapshot_blocking().expect("after move");
+        let moved_item = after_move
+            .items
+            .iter()
+            .find(|i| i.id() == &first_moved_id)
+            .expect("moved item exists");
+        assert_eq!(
+            (moved_item.position().x, moved_item.position().y),
+            expected_moved_pos
+        );
+        assert!(bridge.undo().expect("undo batch move"));
+        assert!(bridge.redo().expect("redo batch move"));
+
+        // Verify asset resolution handles valid PNG, text, and missing fallback.
+        assert!(matches!(
+            bridge.resolve_asset_blocking(image_ids[0].as_str()),
+            AssetResolution::Image { .. }
+        ));
+        assert!(matches!(
+            bridge.resolve_asset_blocking("asset-missing-fallback"),
+            AssetResolution::Missing
+        ));
+
+        // Exercise bounded LRU thumbnail cache eviction (200 x 256 KiB = 50 MiB under 16 MiB / 64 cap).
+        let max_entries = 64usize;
+        let max_bytes = 16 * 1024 * 1024usize;
+        let mut thumb_cache = LruBudgetCache::<usize, Vec<u8>>::new(max_entries, max_bytes);
+        let t_cache = Instant::now();
+        for idx in 0..200usize {
+            let payload_bytes = 256 * 1024;
+            let _ = thumb_cache.insert(idx, vec![0u8; 64], payload_bytes);
+            if idx >= 10 {
+                let _ = thumb_cache.get(&(idx - 5));
+            }
+        }
+        let cache_ms = t_cache.elapsed().as_secs_f64() * 1000.0;
+        let stats = thumb_cache.stats();
+        assert!(stats.entries <= max_entries);
+        assert!(stats.total_bytes <= max_bytes);
+        assert!(stats.evictions >= 136);
+
+        println!(
+            "[mera-gpui 500+ benchmark] items={} spawn_ms={:.2} snapshot_ms={:.2} avg_visible={:.1} cull_project_mean_us={:.2} cull_project_p95_us={:.2} marquee_us={:.2} batch_move_120_ms={:.2} cache_200_ms={:.2} cache_entries={} cache_bytes={} cache_evictions={}",
+            snapshot.items.len(),
+            spawn_ms,
+            snap_ms,
+            avg_visible,
+            mean_frame_us,
+            p95_frame_us,
+            marquee_us,
+            batch_move_ms,
+            cache_ms,
+            stats.entries,
+            stats.total_bytes,
+            stats.evictions
+        );
+
+        bridge.shutdown();
     }
 }

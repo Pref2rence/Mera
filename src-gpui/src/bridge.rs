@@ -6,9 +6,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
 use mera_app_host::dto::{ProjectDto, ProjectMetadataInputDto};
 use mera_app_host::{
-    AppHostError, DesktopHost, default_data_path, default_desktop_app_data_dir,
+    AppHostError, AssetStore, DesktopHost, default_data_path, default_desktop_app_data_dir,
     resolve_desktop_roots,
 };
+use mera_core::asset::AssetRecord;
 use mera_core::board::{
     BoardCommand, BoardDocument, BoardItem, BoardItemKind, BoardItemPosition, BoardItemSize,
 };
@@ -18,8 +19,9 @@ use mera_core::diagnostic::{
     DiagnosticTargetDomain,
 };
 use mera_core::event::{EventReceiver, Timestamp};
-use mera_core::model::{BoardItemId, DiagnosticId, ProjectId};
+use mera_core::model::{AssetId, BoardItemId, CollectionId, DiagnosticId, ProjectId};
 use mera_core::project::ProjectMetadata;
+use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Runtime;
 
 const DEFAULT_PROJECT_ID: &str = "default";
@@ -247,10 +249,15 @@ impl HostBridge {
     pub fn snapshot_blocking(&self) -> Result<BoardSnapshotData, AppHostError> {
         let project_id = self.host.active_project_id();
         let workspace = self.host.workspace_arc();
-        let doc = self
-            .runtime
-            .block_on(workspace.board_service().snapshot(&project_id))?;
-        Ok(BoardSnapshotData::from_doc(&doc))
+        let (doc, (can_undo, can_redo)) = self.runtime.block_on(async {
+            let doc = workspace.board_service().snapshot(&project_id).await?;
+            let history = workspace
+                .board_service()
+                .history_availability(&project_id)
+                .await?;
+            Ok::<_, AppHostError>((doc, history))
+        })?;
+        Ok(BoardSnapshotData::from_doc(&doc, can_undo, can_redo))
     }
 
     pub fn add_note(&self, x: i64, y: i64, content: String) -> Result<(), AppHostError> {
@@ -263,12 +270,24 @@ impl HostBridge {
         self.apply_commands_blocking(vec![cmd])
     }
 
+    #[allow(dead_code)]
     pub fn move_item(&self, item_id: BoardItemId, x: i64, y: i64) -> Result<(), AppHostError> {
-        let cmd = BoardCommand::MoveItem {
-            item_id,
-            position: BoardItemPosition::new(x, y),
-        };
-        self.apply_commands_blocking(vec![cmd])
+        self.move_items(vec![(item_id, x, y)])
+    }
+
+    /// Move multiple board items atomically in one `CommandBatch`.
+    pub fn move_items(&self, moves: Vec<(BoardItemId, i64, i64)>) -> Result<(), AppHostError> {
+        if moves.is_empty() {
+            return Ok(());
+        }
+        let commands = moves
+            .into_iter()
+            .map(|(item_id, x, y)| BoardCommand::MoveItem {
+                item_id,
+                position: BoardItemPosition::new(x, y),
+            })
+            .collect();
+        self.apply_commands_blocking(commands)
     }
 
     pub fn update_note(&self, item_id: BoardItemId, content: String) -> Result<(), AppHostError> {
@@ -276,9 +295,110 @@ impl HostBridge {
         self.apply_commands_blocking(vec![cmd])
     }
 
+    #[allow(dead_code)]
     pub fn remove_item(&self, item_id: BoardItemId) -> Result<(), AppHostError> {
-        let cmd = BoardCommand::RemoveItem { item_id };
-        self.apply_commands_blocking(vec![cmd])
+        self.remove_items(vec![item_id])
+    }
+
+    /// Remove multiple board items atomically in one `CommandBatch`.
+    pub fn remove_items(&self, item_ids: Vec<BoardItemId>) -> Result<(), AppHostError> {
+        if item_ids.is_empty() {
+            return Ok(());
+        }
+        let commands = item_ids
+            .into_iter()
+            .map(|item_id| BoardCommand::RemoveItem { item_id })
+            .collect();
+        self.apply_commands_blocking(commands)
+    }
+
+    /// Resolve an asset id against the active project store (falling back to
+    /// the global library store) without blocking the UI render thread.
+    pub fn resolve_asset_blocking(&self, asset_id: &str) -> AssetResolution {
+        let Ok(id) = AssetId::try_new(asset_id) else {
+            return AssetResolution::Missing;
+        };
+        let project_id = self.host.active_project_id();
+        let workspace = self.host.workspace_arc();
+
+        self.runtime.block_on(async move {
+            let project_dir = workspace.config().paths().project_dir(project_id.as_str());
+            let project_store = AssetStore::new(&project_dir);
+
+            let resolved: Option<(PathBuf, AssetRecord)> = match project_store.get_asset(&id).await
+            {
+                Ok(Some(rec)) => Some((project_store.content_path(&rec.hash), rec)),
+                _ => {
+                    let lib_store = workspace.library_service().asset_store();
+                    match lib_store.get_asset(&id).await {
+                        Ok(Some(rec)) => Some((lib_store.content_path(&rec.hash), rec)),
+                        _ => None,
+                    }
+                }
+            };
+
+            let Some((path, record)) = resolved else {
+                return AssetResolution::Missing;
+            };
+
+            let Ok(meta) = tokio::fs::metadata(&path).await else {
+                return AssetResolution::Missing;
+            };
+            if !meta.is_file() {
+                return AssetResolution::Missing;
+            }
+
+            if record.media_type.starts_with("image/") {
+                return AssetResolution::Image {
+                    path,
+                    media_type: record.media_type,
+                    size: record.size,
+                };
+            }
+
+            if record.media_type.starts_with("text/") || record.media_type == "application/json" {
+                let snippet = read_text_preview(&path, 512).await;
+                return AssetResolution::Text {
+                    snippet,
+                    media_type: record.media_type,
+                    size: record.size,
+                };
+            }
+
+            AssetResolution::Other {
+                media_type: record.media_type,
+                size: record.size,
+            }
+        })
+    }
+
+    /// Resolve a collection summary and up to 4 preview slot asset ids.
+    pub fn resolve_collection_blocking(
+        &self,
+        collection_id: &str,
+    ) -> Option<CollectionSummaryInfo> {
+        let col_id = CollectionId::try_new(collection_id).ok()?;
+        let project_id = self.host.active_project_id();
+        let workspace = self.host.workspace_arc();
+
+        self.runtime.block_on(async move {
+            let doc = workspace
+                .collection_service()
+                .snapshot(&project_id, &col_id)
+                .await
+                .ok()?;
+            let preview_asset_ids = doc
+                .slots()
+                .iter()
+                .take(4)
+                .map(|slot| slot.asset.as_str().to_owned())
+                .collect();
+            Some(CollectionSummaryInfo {
+                name: doc.name().to_owned(),
+                slot_count: doc.slots().len(),
+                preview_asset_ids,
+            })
+        })
     }
 
     pub fn spawn_stress_notes(&self, count: usize) -> Result<(), AppHostError> {
@@ -332,7 +452,11 @@ impl HostBridge {
         });
     }
 
-    fn apply_commands_blocking(&self, commands: Vec<BoardCommand>) -> Result<(), AppHostError> {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn apply_commands_blocking(
+        &self,
+        commands: Vec<BoardCommand>,
+    ) -> Result<(), AppHostError> {
         let project_id = self.host.active_project_id();
         let workspace = self.host.workspace_arc();
         self.runtime
@@ -370,19 +494,61 @@ fn bootstrap_root_error(message: String) -> AppHostError {
     )))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AssetResolution {
+    Image {
+        path: PathBuf,
+        media_type: String,
+        size: u64,
+    },
+    Text {
+        snippet: String,
+        media_type: String,
+        size: u64,
+    },
+    Other {
+        media_type: String,
+        size: u64,
+    },
+    Missing,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionSummaryInfo {
+    pub name: String,
+    pub slot_count: usize,
+    pub preview_asset_ids: Vec<String>,
+}
+
+async fn read_text_preview(path: &PathBuf, max_bytes: usize) -> String {
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return String::new();
+    };
+    let mut buf = Vec::with_capacity(max_bytes);
+    let mut limited = file.take(max_bytes as u64);
+    if limited.read_to_end(&mut buf).await.is_err() {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
 #[derive(Debug, Clone)]
 pub struct BoardSnapshotData {
     pub version: u64,
     pub items: Vec<BoardItem>,
+    pub can_undo: bool,
+    pub can_redo: bool,
 }
 
 impl BoardSnapshotData {
-    pub fn from_doc(doc: &BoardDocument) -> Self {
+    pub fn from_doc(doc: &BoardDocument, can_undo: bool, can_redo: bool) -> Self {
         let mut items: Vec<BoardItem> = doc.items().values().cloned().collect();
         items.sort_by_key(|item| (item.z(), item.id().as_str().to_owned()));
         Self {
             version: doc.version().get(),
             items,
+            can_undo,
+            can_redo,
         }
     }
 }
@@ -433,6 +599,39 @@ mod tests {
         assert!(redone);
         let after_redo = bridge.snapshot_blocking().expect("snapshot after redo");
         assert_eq!(after_redo.items.len(), 3);
+
+        // Batch move + batch remove roundtrip
+        let moved_ids: Vec<(BoardItemId, i64, i64)> = after_redo
+            .items
+            .iter()
+            .map(|item| {
+                (
+                    item.id().clone(),
+                    item.position().x + 50,
+                    item.position().y + 30,
+                )
+            })
+            .collect();
+        bridge.move_items(moved_ids).expect("batch move");
+        let after_batch_move = bridge.snapshot_blocking().expect("after batch move");
+        assert!(after_batch_move.can_undo);
+        assert!(!after_batch_move.can_redo);
+
+        let all_ids: Vec<BoardItemId> = after_batch_move
+            .items
+            .iter()
+            .map(|item| item.id().clone())
+            .collect();
+        bridge.remove_items(all_ids).expect("batch remove");
+        let after_batch_remove = bridge.snapshot_blocking().expect("after batch remove");
+        assert!(after_batch_remove.items.is_empty());
+
+        // Single atomic undo restores all 3 items.
+        assert!(bridge.undo().expect("undo batch remove"));
+        let restored = bridge.snapshot_blocking().expect("restored");
+        assert_eq!(restored.items.len(), 3);
+        assert!(restored.can_undo);
+        assert!(restored.can_redo);
 
         bridge.shutdown();
     }

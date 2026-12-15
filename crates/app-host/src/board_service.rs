@@ -132,6 +132,19 @@ impl BoardService {
         self.load_or_create(project_id).await
     }
 
+    /// Whether the active board session has undoable or redoable history entries.
+    pub async fn history_availability(
+        &self,
+        project_id: &ProjectId,
+    ) -> AppHostResult<(bool, bool)> {
+        let session = self.session_for(project_id).await?;
+        let guard = session.lock().await;
+        Ok((
+            guard.undo_entry_id().is_some(),
+            guard.redo_entry_id().is_some(),
+        ))
+    }
+
     /// Preview a command batch without mutating the board.
     pub async fn preview_batch(
         &self,
