@@ -515,6 +515,11 @@ fn resolve_gpui_dir_override() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+#[cfg(target_os = "macos")]
+const COMMAND_PALETTE_KEYSTROKE: &str = "cmd-k";
+#[cfg(not(target_os = "macos"))]
+const COMMAND_PALETTE_KEYSTROKE: &str = "ctrl-k";
+
 fn main() {
     let bridge = HostBridge::bootstrap_desktop(resolve_gpui_dir_override())
         .expect("failed to bootstrap HostBridge");
@@ -525,7 +530,11 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
-            cx.bind_keys([KeyBinding::new("secondary-k", ToggleCommandPalette, None)]);
+            cx.bind_keys([KeyBinding::new(
+                COMMAND_PALETTE_KEYSTROKE,
+                ToggleCommandPalette,
+                None,
+            )]);
             theme::install_mera_themes(cx, saved_theme_mode);
 
             let bounds = Bounds::centered(None, size(px(1400.), px(900.)), cx);
