@@ -28,6 +28,8 @@ pub enum DockPanelTarget {
     Collections,
     Projects,
     Inspector,
+    Mods,
+    Scripts,
     Settings,
 }
 
@@ -248,6 +250,16 @@ pub fn build_palette_entries(
             DockPanelTarget::Inspector,
             "Focus Inspector Panel",
             "Selection properties & EventBus",
+        ),
+        (
+            DockPanelTarget::Mods,
+            "Focus Mods Panel",
+            "Manage installed mods, local packages, sources & runtime",
+        ),
+        (
+            DockPanelTarget::Scripts,
+            "Focus Scripts Panel",
+            "Review Python script approvals and sandbox status",
         ),
         (
             DockPanelTarget::Settings,
@@ -1009,6 +1021,20 @@ mod tests {
         assert!(!fps_matches.is_empty());
         assert_eq!(fps_matches[0].entry.action, PaletteAction::ToggleFpsMonitor);
         assert_eq!(fps_matches[0].entry.title, "Toggle FPS Monitor");
+
+        // Mods & Scripts panel focus commands are registered and discoverable.
+        let mods_matches = filter_and_rank_entries(&entries, "mods panel");
+        assert!(!mods_matches.is_empty());
+        assert_eq!(
+            mods_matches[0].entry.action,
+            PaletteAction::FocusPanel(DockPanelTarget::Mods)
+        );
+        let scripts_matches = filter_and_rank_entries(&entries, "scripts panel");
+        assert!(!scripts_matches.is_empty());
+        assert_eq!(
+            scripts_matches[0].entry.action,
+            PaletteAction::FocusPanel(DockPanelTarget::Scripts)
+        );
 
         bridge.shutdown();
     }

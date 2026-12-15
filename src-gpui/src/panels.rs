@@ -2,7 +2,9 @@ mod assets;
 mod collections;
 mod inspector;
 mod library;
+mod mods;
 mod projects;
+mod scripts;
 mod settings;
 mod sidebar;
 
@@ -10,7 +12,9 @@ pub use assets::AssetsPanel;
 pub use collections::CollectionsPanel;
 pub use inspector::InspectorPanel;
 pub use library::LibraryPanel;
+pub use mods::ModsPanel;
 pub use projects::ProjectsPanel;
+pub use scripts::ScriptsPanel;
 pub use settings::SettingsPanel;
 pub use sidebar::SidebarPanel;
 

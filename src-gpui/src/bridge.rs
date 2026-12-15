@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
 use mera_app_host::dto::{
-    ProjectDto, ProjectMetadataInputDto, StorageCleanResultDto, StoragePreflightResultDto,
-    StorageStatusDto, StorageWriteKind,
+    ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto,
+    ModSourcesListDto, ProjectDto, ProjectMetadataInputDto, ScriptApprovalsSnapshotDto,
+    StorageCleanResultDto, StoragePreflightResultDto, StorageStatusDto, StorageWriteKind,
+    ThirdPartySourceDto,
 };
 use mera_app_host::{
     AddResult, AppHostError, AssetStore, CollectionSummary, DesktopHost, InvokeResult, LibraryItem,
@@ -596,6 +598,228 @@ impl HostBridge {
         self.runtime.block_on(
             self.host
                 .storage_preflight_write(kind, estimated_bytes, paths),
+        )
+    }
+
+    // ─── Mod manager facade ────────────────────────────────────────
+
+    pub fn mods_list(&self) -> ModListResponseDto {
+        self.host.mods_list()
+    }
+
+    pub fn ensure_mods_dir(&self) -> Result<PathBuf, AppHostError> {
+        self.host.ensure_mods_dir()
+    }
+
+    pub fn mods_preview_archive(&self, path: &str) -> Result<ModInstallPreviewDto, AppHostError> {
+        self.host.mods_preview_archive(path)
+    }
+
+    pub fn mods_preview_directory(&self, path: &str) -> Result<ModInstallPreviewDto, AppHostError> {
+        self.host.mods_preview_directory(path)
+    }
+
+    pub fn mods_inspect(&self, path: &str) -> Result<ModInstallPreviewDto, AppHostError> {
+        if Path::new(path).is_dir() {
+            self.mods_preview_directory(path)
+        } else {
+            self.mods_preview_archive(path)
+        }
+    }
+
+    pub fn mods_install_archive(
+        &self,
+        path: &str,
+        consent_granted: bool,
+        consent_permission_expansion: bool,
+        enabled: bool,
+        agent_visible_operations: Vec<String>,
+    ) -> Result<ModEntryDto, AppHostError> {
+        self.runtime.block_on(self.host.mods_install_archive(
+            path,
+            consent_granted,
+            consent_permission_expansion,
+            enabled,
+            agent_visible_operations,
+        ))
+    }
+
+    pub fn mods_install_directory(
+        &self,
+        path: &str,
+        consent_granted: bool,
+        consent_permission_expansion: bool,
+        enabled: bool,
+        agent_visible_operations: Vec<String>,
+    ) -> Result<ModEntryDto, AppHostError> {
+        self.runtime.block_on(self.host.mods_install_directory(
+            path,
+            consent_granted,
+            consent_permission_expansion,
+            enabled,
+            agent_visible_operations,
+        ))
+    }
+
+    pub fn mods_install(
+        &self,
+        path: &str,
+        consent_granted: bool,
+        consent_permission_expansion: bool,
+        enabled: bool,
+        agent_visible_operations: Vec<String>,
+    ) -> Result<ModEntryDto, AppHostError> {
+        if Path::new(path).is_dir() {
+            self.mods_install_directory(
+                path,
+                consent_granted,
+                consent_permission_expansion,
+                enabled,
+                agent_visible_operations,
+            )
+        } else {
+            self.mods_install_archive(
+                path,
+                consent_granted,
+                consent_permission_expansion,
+                enabled,
+                agent_visible_operations,
+            )
+        }
+    }
+
+    pub fn mods_set_enabled(
+        &self,
+        mod_id: &str,
+        enabled: bool,
+    ) -> Result<ModEntryDto, AppHostError> {
+        self.runtime
+            .block_on(self.host.mods_set_enabled(mod_id, enabled))
+    }
+
+    pub fn mods_set_agent_visibility(
+        &self,
+        mod_id: &str,
+        operations: Vec<String>,
+    ) -> Result<ModEntryDto, AppHostError> {
+        self.runtime
+            .block_on(self.host.mods_set_agent_visibility(mod_id, operations))
+    }
+
+    pub fn mods_reload_local(
+        &self,
+        mod_id: &str,
+        consent_permission_expansion: bool,
+    ) -> Result<ModEntryDto, AppHostError> {
+        self.runtime.block_on(
+            self.host
+                .mods_reload_local(mod_id, consent_permission_expansion),
+        )
+    }
+
+    pub fn mods_uninstall(&self, mod_id: &str, remove_files: bool) -> Result<(), AppHostError> {
+        self.runtime
+            .block_on(self.host.mods_uninstall(mod_id, remove_files))
+    }
+
+    pub fn mods_runtime_env(&self) -> ModRuntimeEnvironmentDto {
+        self.host.mods_runtime_status()
+    }
+
+    pub fn mods_uv_bootstrap(
+        &self,
+        archive_url: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<ModRuntimeEnvironmentDto, AppHostError> {
+        self.runtime
+            .block_on(self.host.mods_uv_bootstrap(archive_url, expected_sha256))
+    }
+
+    pub fn mods_sources_list(&self) -> Result<ModSourcesListDto, AppHostError> {
+        self.host.mods_sources_list()
+    }
+
+    pub fn mods_sources_add(
+        &self,
+        name: &str,
+        url: &str,
+        public_key_ed25519: Option<&str>,
+    ) -> Result<ThirdPartySourceDto, AppHostError> {
+        self.host.mods_sources_add(name, url, public_key_ed25519)
+    }
+
+    pub fn mods_sources_set_enabled(
+        &self,
+        source_id: &str,
+        enabled: bool,
+    ) -> Result<ThirdPartySourceDto, AppHostError> {
+        self.host.mods_sources_set_enabled(source_id, enabled)
+    }
+
+    pub fn mods_sources_remove(&self, source_id: &str) -> Result<(), AppHostError> {
+        self.host.mods_sources_remove(source_id)
+    }
+
+    // ─── Script approval facade ─────────────────────────────────────
+
+    pub fn script_approvals_snapshot(&self) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime
+            .block_on(self.host.script_approvals_snapshot(project_id.as_str()))
+    }
+
+    pub fn script_approve_execution(
+        &self,
+        exec_digest: &str,
+    ) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime.block_on(
+            self.host
+                .script_approve_execution(project_id.as_str(), exec_digest),
+        )
+    }
+
+    pub fn script_dismiss_execution(
+        &self,
+        exec_digest: &str,
+    ) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime.block_on(
+            self.host
+                .script_dismiss_execution(project_id.as_str(), exec_digest),
+        )
+    }
+
+    pub fn script_revoke_execution(
+        &self,
+        exec_digest: &str,
+    ) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime.block_on(
+            self.host
+                .script_revoke_execution(project_id.as_str(), exec_digest),
+        )
+    }
+
+    pub fn script_approve_online_prepare(
+        &self,
+        env_hash: &str,
+    ) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime.block_on(
+            self.host
+                .script_approve_online_prepare(project_id.as_str(), env_hash),
+        )
+    }
+
+    pub fn script_dismiss_online_prepare(
+        &self,
+        env_hash: &str,
+    ) -> Result<ScriptApprovalsSnapshotDto, AppHostError> {
+        let project_id = self.host.active_project_id();
+        self.runtime.block_on(
+            self.host
+                .script_dismiss_online_prepare(project_id.as_str(), env_hash),
         )
     }
 
@@ -1388,6 +1612,106 @@ mod tests {
         assert!(ops.iter().any(|op| op.spec.name == "asset.list"));
         assert!(ops.iter().any(|op| op.spec.name == "library.place"));
         assert!(ops.iter().any(|op| op.spec.name == "collection.create"));
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_mods_list_runtime_env_and_sources_roundtrip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let mods_dir = bridge.ensure_mods_dir().expect("ensure mods dir");
+        assert!(mods_dir.is_dir());
+        assert_eq!(mods_dir, bridge.mods_root());
+
+        let initial_list = bridge.mods_list();
+        assert_eq!(initial_list.mods_root, mods_dir.display().to_string());
+        assert!(initial_list.mods.is_empty());
+
+        let runtime_env = bridge.mods_runtime_env();
+        assert!(!runtime_env.sandbox_backend.is_empty());
+        assert!(!runtime_env.uv.managed_dir.is_empty());
+
+        let initial_sources = bridge.mods_sources_list().expect("list initial sources");
+        assert!(!initial_sources.official_url.is_empty());
+        assert!(initial_sources.third_party.is_empty());
+
+        let added = bridge
+            .mods_sources_add("Community Studio", "https://example.com/mods.json", None)
+            .expect("add third-party source");
+        assert_eq!(added.name, "Community Studio");
+        assert_eq!(added.url, "https://example.com/mods.json");
+        assert!(added.enabled);
+        assert!(!added.has_public_key);
+
+        let after_add = bridge.mods_sources_list().expect("list after add");
+        assert_eq!(after_add.third_party.len(), 1);
+        assert_eq!(after_add.third_party[0].id, added.id);
+
+        let disabled = bridge
+            .mods_sources_set_enabled(&added.id, false)
+            .expect("disable source");
+        assert!(!disabled.enabled);
+
+        bridge
+            .mods_sources_remove(&added.id)
+            .expect("remove source");
+        let after_remove = bridge.mods_sources_list().expect("list after remove");
+        assert!(after_remove.third_party.is_empty());
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn bridge_script_approvals_snapshot_approve_and_revoke_roundtrip() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let snap = bridge
+            .script_approvals_snapshot()
+            .expect("initial script approvals snapshot");
+        assert_eq!(snap.project_id, "default");
+        assert!(!snap.sandbox_backend.is_empty());
+        assert!(snap.pending_executions.is_empty());
+        assert!(snap.pending_online_prepares.is_empty());
+        assert!(snap.approved_executions.is_empty());
+
+        let digest = "a".repeat(64);
+        let after_approve = bridge
+            .script_approve_execution(&digest)
+            .expect("approve execution digest");
+        assert_eq!(after_approve.approved_executions.len(), 1);
+        assert_eq!(after_approve.approved_executions[0].exec_digest, digest);
+
+        // Switching to a second project isolates per-project approvals.
+        bridge
+            .create_project(
+                "other-proj".to_owned(),
+                ProjectMetadataInputDto {
+                    name: "Other Project".to_owned(),
+                    description: String::new(),
+                    created_at: None,
+                    updated_at: None,
+                },
+            )
+            .expect("create other project");
+        bridge
+            .set_active_project("other-proj")
+            .expect("switch to other-proj");
+        let other_snap = bridge
+            .script_approvals_snapshot()
+            .expect("other project snapshot");
+        assert_eq!(other_snap.project_id, "other-proj");
+        assert!(other_snap.approved_executions.is_empty());
+
+        bridge
+            .set_active_project("default")
+            .expect("switch back to default");
+        let after_revoke = bridge
+            .script_revoke_execution(&digest)
+            .expect("revoke execution digest");
+        assert!(after_revoke.approved_executions.is_empty());
 
         bridge.shutdown();
     }

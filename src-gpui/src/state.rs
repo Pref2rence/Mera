@@ -74,6 +74,8 @@ pub struct BoardStore {
     library_epoch: u64,
     collection_epoch: u64,
     storage_epoch: u64,
+    mods_epoch: u64,
+    scripts_epoch: u64,
     can_undo: bool,
     can_redo: bool,
     selected_ids: BTreeSet<BoardItemId>,
@@ -169,6 +171,27 @@ impl BoardStore {
                 let library_changed = batch.iter().any(
                     |ev| matches!(ev, Event::Document { kind, .. } if kind.starts_with("library.")),
                 );
+                let mod_changed = batch
+                    .iter()
+                    .any(|ev| matches!(ev, Event::Mod { kind, .. } if kind.starts_with("mod.")));
+                let mod_storage_changed = batch.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        Event::Mod { kind, .. }
+                        if matches!(kind.as_str(), "mod.installed" | "mod.uninstalled")
+                    )
+                });
+                let script_changed = batch.iter().any(|ev| {
+                    matches!(
+                        ev,
+                        Event::Mod { kind, payload }
+                        if kind.starts_with("script.")
+                            && payload
+                                .get("projectId")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|pid| pid == active_id_str)
+                    )
+                });
 
                 let snapshot = if need_reload {
                     let b = Arc::clone(&bridge_for_task);
@@ -200,6 +223,15 @@ impl BoardStore {
                     }
                     if library_changed {
                         store.library_epoch = store.library_epoch.saturating_add(1);
+                    }
+                    if mod_changed {
+                        store.mods_epoch = store.mods_epoch.saturating_add(1);
+                    }
+                    if mod_storage_changed {
+                        store.storage_epoch = store.storage_epoch.saturating_add(1);
+                    }
+                    if script_changed {
+                        store.scripts_epoch = store.scripts_epoch.saturating_add(1);
                     }
                     if let Some(res) = snapshot {
                         match res {
@@ -235,6 +267,8 @@ impl BoardStore {
             library_epoch: 0,
             collection_epoch: 0,
             storage_epoch: 0,
+            mods_epoch: 0,
+            scripts_epoch: 0,
             can_undo: initial.can_undo,
             can_redo: initial.can_redo,
             selected_ids,
@@ -317,6 +351,14 @@ impl BoardStore {
         self.storage_epoch
     }
 
+    pub fn mods_epoch(&self) -> u64 {
+        self.mods_epoch
+    }
+
+    pub fn scripts_epoch(&self) -> u64 {
+        self.scripts_epoch
+    }
+
     pub fn can_undo(&self) -> bool {
         self.can_undo
     }
@@ -359,6 +401,17 @@ impl BoardStore {
     pub fn notify_library_changed(&mut self, cx: &mut Context<Self>) {
         self.library_epoch = self.library_epoch.saturating_add(1);
         self.storage_epoch = self.storage_epoch.saturating_add(1);
+        cx.notify();
+    }
+
+    pub fn notify_mods_changed(&mut self, cx: &mut Context<Self>) {
+        self.mods_epoch = self.mods_epoch.saturating_add(1);
+        self.storage_epoch = self.storage_epoch.saturating_add(1);
+        cx.notify();
+    }
+
+    pub fn notify_scripts_changed(&mut self, cx: &mut Context<Self>) {
+        self.scripts_epoch = self.scripts_epoch.saturating_add(1);
         cx.notify();
     }
 
@@ -440,6 +493,7 @@ impl BoardStore {
                         store.asset_epoch = store.asset_epoch.saturating_add(1);
                         store.collection_epoch = store.collection_epoch.saturating_add(1);
                         store.storage_epoch = store.storage_epoch.saturating_add(1);
+                        store.scripts_epoch = store.scripts_epoch.saturating_add(1);
                         store.apply_snapshot(snapshot, true);
                         store.push_log(format!("switched to project `{}`", active_id.as_str()));
                     }
@@ -500,6 +554,7 @@ impl BoardStore {
                         store.asset_epoch = store.asset_epoch.saturating_add(1);
                         store.collection_epoch = store.collection_epoch.saturating_add(1);
                         store.storage_epoch = store.storage_epoch.saturating_add(1);
+                        store.scripts_epoch = store.scripts_epoch.saturating_add(1);
                         store.apply_snapshot(snapshot, true);
                         store.push_log(format!("created & switched to `{}`", active_id.as_str()));
                     }
@@ -592,6 +647,7 @@ impl BoardStore {
                             store.project_epoch = store.project_epoch.saturating_add(1);
                             store.asset_epoch = store.asset_epoch.saturating_add(1);
                             store.collection_epoch = store.collection_epoch.saturating_add(1);
+                            store.scripts_epoch = store.scripts_epoch.saturating_add(1);
                             store.apply_snapshot(snapshot, true);
                         }
                         store.push_log(format!("deleted project `{deleted_id}`"));

@@ -28,8 +28,8 @@ use crate::bridge::HostBridge;
 use crate::canvas::BoardCanvasPanel;
 use crate::palette::{CommandPaletteOverlay, DockPanelTarget, PaletteAction, PaletteEvent};
 use crate::panels::{
-    AssetsPanel, CollectionsPanel, InspectorPanel, LibraryPanel, ProjectsPanel, SettingsPanel,
-    SidebarPanel, WhenBg as _,
+    AssetsPanel, CollectionsPanel, InspectorPanel, LibraryPanel, ModsPanel, ProjectsPanel,
+    ScriptsPanel, SettingsPanel, SidebarPanel, WhenBg as _,
 };
 use crate::state::BoardStore;
 use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS, toggle_theme};
@@ -48,6 +48,8 @@ struct MeraWorkbench {
     collections: Entity<CollectionsPanel>,
     projects: Entity<ProjectsPanel>,
     inspector: Entity<InspectorPanel>,
+    mods: Entity<ModsPanel>,
+    scripts: Entity<ScriptsPanel>,
     settings: Entity<SettingsPanel>,
     palette_overlay: Entity<CommandPaletteOverlay>,
     project_menu_open: bool,
@@ -69,6 +71,8 @@ impl MeraWorkbench {
             cx.new(|cx| CollectionsPanel::new(store.clone(), canvas.downgrade(), window, cx));
         let projects = cx.new(|cx| ProjectsPanel::new(store.clone(), window, cx));
         let inspector = cx.new(|cx| InspectorPanel::new(store.clone(), window, cx));
+        let mods = cx.new(|cx| ModsPanel::new(store.clone(), window, cx));
+        let scripts = cx.new(|cx| ScriptsPanel::new(store.clone(), cx));
         let settings = cx.new(|cx| SettingsPanel::new(store.clone(), cx));
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
@@ -95,6 +99,8 @@ impl MeraWorkbench {
                 DockPlacement::Right,
                 DockLayout::tabs()
                     .panel_view(panel_handle(inspector.clone()), cx)
+                    .panel_view(panel_handle(mods.clone()), cx)
+                    .panel_view(panel_handle(scripts.clone()), cx)
                     .panel_view(panel_handle(settings.clone()), cx),
                 window,
                 cx,
@@ -127,6 +133,8 @@ impl MeraWorkbench {
             collections,
             projects,
             inspector,
+            mods,
+            scripts,
             settings,
             palette_overlay,
             project_menu_open: false,
@@ -188,6 +196,16 @@ impl MeraWorkbench {
                 DockPlacement::Right,
                 PanelId::from(self.inspector.entity_id()),
                 self.inspector.read(cx).focus_handle(cx),
+            ),
+            DockPanelTarget::Mods => (
+                DockPlacement::Right,
+                PanelId::from(self.mods.entity_id()),
+                self.mods.read(cx).focus_handle(cx),
+            ),
+            DockPanelTarget::Scripts => (
+                DockPlacement::Right,
+                PanelId::from(self.scripts.entity_id()),
+                self.scripts.read(cx).focus_handle(cx),
             ),
             DockPanelTarget::Settings => (
                 DockPlacement::Right,
