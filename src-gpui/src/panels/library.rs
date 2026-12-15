@@ -8,7 +8,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, VirtualListScrollHandle, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    VirtualListScrollHandle, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -17,13 +18,17 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px, size,
 };
 use mera_app_host::LibraryItem;
+use mera_core::model::AssetId;
 
 use crate::canvas::BoardCanvasPanel;
-use crate::panels::{WhenBg as _, canvas_place_coords, format_bytes, media_icon_for_type};
+use crate::panels::{
+    MediaFilter, WhenBg as _, canvas_place_coords, format_bytes, friendly_media_label,
+    media_icon_for_type, render_filter_pill, render_status_banner,
+};
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_SM};
 
-/// Left dock panel for browsing, adding to, and placing items from the global Asset Library.
+/// Full-page panel for browsing, adding to, removing from, and placing items from the global Asset Library.
 pub struct LibraryPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
@@ -31,6 +36,8 @@ pub struct LibraryPanel {
     search_input: Entity<InputState>,
     path_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
+    filter: MediaFilter,
+    show_path_bar: bool,
     items: Vec<LibraryItem>,
     selected_ids: BTreeSet<String>,
     last_library_epoch: u64,
@@ -82,6 +89,8 @@ impl LibraryPanel {
             search_input,
             path_input,
             scroll_handle: VirtualListScrollHandle::new(),
+            filter: MediaFilter::All,
+            show_path_bar: false,
             items: Vec::new(),
             selected_ids: BTreeSet::new(),
             last_library_epoch: 0,
@@ -198,6 +207,7 @@ impl LibraryPanel {
         let query = self.search_input.read(cx).value().trim().to_lowercase();
         self.items
             .iter()
+            .filter(|item| self.filter.matches(&item.media_type))
             .filter(|item| {
                 query.is_empty()
                     || item.name.to_lowercase().contains(&query)
@@ -209,6 +219,13 @@ impl LibraryPanel {
             .collect()
     }
 
+    fn count_for_filter(&self, filter: MediaFilter) -> usize {
+        self.items
+            .iter()
+            .filter(|item| filter.matches(&item.media_type))
+            .count()
+    }
+
     fn place_items(&mut self, item_ids: Vec<String>, cx: &mut Context<Self>) {
         if item_ids.is_empty() {
             return;
@@ -217,6 +234,33 @@ impl LibraryPanel {
         self.store.update(cx, |store, cx| {
             store.place_library_items(item_ids, x, y, None, cx);
         });
+    }
+
+    fn remove_item(&mut self, asset_id: AssetId, cx: &mut Context<Self>) {
+        let id_str = asset_id.as_str().to_owned();
+        let bridge = Arc::clone(self.store.read(cx).bridge());
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge.remove_library_item(asset_id) })
+                .await;
+            _ = this.update(cx, |panel, cx| {
+                match result {
+                    Ok(()) => {
+                        panel.selected_ids.remove(&id_str);
+                        panel
+                            .store
+                            .update(cx, |store, cx| store.notify_library_changed(cx));
+                        panel.reload_library(cx);
+                    }
+                    Err(err) => {
+                        panel.status_msg = Some(err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 }
 
@@ -230,205 +274,333 @@ impl Render for LibraryPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
         let filtered = self.filtered_items(cx);
-        let item_sizes = Rc::new(vec![size(px(260.), px(64.)); filtered.len()]);
+        let item_sizes = Rc::new(vec![size(px(800.), px(46.)); filtered.len()]);
         let total = self.items.len();
-        let shown = filtered.len();
         let selected_count = self.selected_ids.len();
+
+        let filter_pills: Vec<_> = MediaFilter::ALL
+            .into_iter()
+            .map(|f| {
+                let count = self.count_for_filter(f);
+                let selected = self.filter == f;
+                render_filter_pill(
+                    SharedString::from(format!("lib-chip-{}", f.label())),
+                    f.label(),
+                    count,
+                    selected,
+                    &palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.filter = f;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
 
         div()
             .size_full()
             .bg(palette.ground)
+            .px(px(28.))
+            .py(px(20.))
             .flex()
             .flex_col()
-            .gap_2p5()
-            .p_3()
+            .gap_4()
             .text_color(palette.fg)
+            // Top horizontal toolbar row
             .child(
                 div()
                     .flex()
+                    .flex_wrap()
                     .items_center()
-                    .justify_between()
-                    .gap_2()
+                    .gap_3()
+                    // Search pill
                     .child(
-                        Button::new("lib-add-btn")
-                            .small()
-                            .primary()
-                            .icon(Icon::new(IconName::Plus))
-                            .label("Add to Library…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.add_via_picker(cx);
-                            })),
+                        div()
+                            .w(px(240.))
+                            .h(px(32.))
+                            .px_3()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.hair_strong)
+                            .bg(palette.surface)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(14.))
+                                    .text_color(palette.fg3),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .cleanable(true)
+                                        .small(),
+                                ),
+                            ),
                     )
+                    // Media filter pills
+                    .child(div().flex().items_center().gap_1p5().children(filter_pills))
+                    // Right-aligned action pills
                     .child(
-                        Button::new("lib-refresh-btn")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .tooltip("Refresh global library")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_library(cx);
-                            })),
-                    ),
-            )
-            .child(Input::new(&self.path_input))
-            .child(Input::new(&self.search_input))
-            .when(selected_count > 0, |el| {
-                el.child(
-                    div()
-                        .p_2()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.accent_tint)
-                        .border_1()
-                        .border_color(palette.accent_line)
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .child(format!("{selected_count} selected")),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .when(selected_count > 0, |el| {
+                                el.child(
                                     Button::new("lib-clear-sel")
-                                        .xsmall()
+                                        .small()
                                         .ghost()
+                                        .rounded(px(9999.))
                                         .label("Clear")
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.selected_ids.clear();
                                             cx.notify();
                                         })),
                                 )
-                                .child(
-                                    Button::new("lib-place-sel")
-                                        .xsmall()
-                                        .primary()
-                                        .label(if selected_count > 1 {
-                                            "Place as Collection"
-                                        } else {
-                                            "Place"
-                                        })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            let ids: Vec<String> =
-                                                this.selected_ids.iter().cloned().collect();
-                                            this.selected_ids.clear();
-                                            this.place_items(ids, cx);
-                                        })),
-                                ),
+                            })
+                            .child(
+                                Button::new("lib-place-sel")
+                                    .small()
+                                    .rounded(px(9999.))
+                                    .when_else(
+                                        selected_count > 0,
+                                        |b| b.primary(),
+                                        |b| b.secondary(),
+                                    )
+                                    .icon(Icon::new(IconName::Layers))
+                                    .label(if selected_count > 0 {
+                                        format!("Place Selected ({selected_count})")
+                                    } else {
+                                        "Place Selected".to_owned()
+                                    })
+                                    .disabled(selected_count == 0)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let ids: Vec<String> =
+                                            this.selected_ids.iter().cloned().collect();
+                                        this.selected_ids.clear();
+                                        this.place_items(ids, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("lib-add-btn")
+                                    .small()
+                                    .secondary()
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::Plus))
+                                    .label("Add Files")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_via_picker(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("lib-toggle-path-btn")
+                                    .small()
+                                    .when_else(self.show_path_bar, |b| b.secondary(), |b| b.ghost())
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .tooltip("Paste file path to add")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_path_bar = !this.show_path_bar;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("lib-refresh-btn")
+                                    .small()
+                                    .ghost()
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .tooltip("Refresh global library")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload_library(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            // Collapsible path-paste bar
+            .when(self.show_path_bar, |el| {
+                el.child(
+                    div()
+                        .p_2()
+                        .rounded(px(RADIUS_SM))
+                        .border_1()
+                        .border_color(palette.hair)
+                        .bg(palette.surface)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.path_input)))
+                        .child(
+                            Button::new("lib-add-path-submit")
+                                .small()
+                                .secondary()
+                                .label("Add Path")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.add_from_path_input(window, cx);
+                                })),
                         ),
                 )
             })
+            // Status banner
             .when_some(self.status_msg.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.tile)
-                        .text_xs()
-                        .text_color(palette.fg2)
-                        .child(msg),
-                )
-            })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.fg2)
-                    .border_b_1()
-                    .border_color(palette.hair_strong)
-                    .pb_1()
-                    .child(if self.loading {
-                        "Loading global library…".to_owned()
-                    } else {
-                        format!("Global Library ({shown}/{total}) · click row to select, or Place")
+                el.child(render_status_banner(
+                    "lib-dismiss-status",
+                    msg,
+                    &palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.status_msg = None;
+                        cx.notify();
                     }),
-            )
-            .child(if filtered.is_empty() {
+                ))
+            })
+            // Table area
+            .child(if self.loading && total == 0 {
                 div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(palette.fg3)
-                    .child(if total == 0 {
-                        "Global library is empty. Add files above."
-                    } else {
-                        "No library items match your search."
-                    })
+                    .text_color(palette.fg2)
+                    .child("Loading global library…")
+                    .into_any_element()
+            } else if filtered.is_empty() {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded(px(12.))
+                            .bg(palette.tile)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.fg3)
+                            .child(Icon::new(IconName::FolderOpen).size(px(18.))),
+                    )
+                    .child(div().text_sm().font_medium().text_color(palette.fg).child(
+                        if total == 0 {
+                            "Global library is empty"
+                        } else {
+                            "No matching items"
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg2)
+                            .child(if total == 0 {
+                                "Use Add Files above to store reusable media in the global library."
+                            } else {
+                                "Try clearing your search or choosing another media filter."
+                            }),
+                    )
                     .into_any_element()
             } else {
                 let rows = Rc::new(filtered);
                 div()
-                    .relative()
                     .flex_1()
                     .min_h_0()
+                    .flex()
+                    .flex_col()
+                    // Table column headers
                     .child(
-                        v_virtual_list(
-                            cx.entity().clone(),
-                            "global-library-vlist",
-                            item_sizes,
-                            move |this, range, _, cx| {
-                                let palette = MeraPalette::for_theme(cx.theme());
-                                range
-                                    .filter_map(|ix| rows.get(ix).cloned())
-                                    .map(|item| {
-                                        let id_str = item.id.as_str().to_owned();
-                                        let is_selected = this.selected_ids.contains(&id_str);
-                                        let id_for_toggle = id_str.clone();
-                                        let id_for_place = id_str.clone();
-                                        let drag_payload = DraggedWorkbenchItem {
-                                            kind: DraggedItemKind::LibraryItem(id_str.clone()),
-                                            label: item.name.clone(),
-                                        };
-                                        let drag_label = item.name.clone();
-                                        let subtitle = if item.tags.is_empty() {
-                                            format!(
-                                                "{} · {}",
-                                                item.media_type,
-                                                format_bytes(item.size)
-                                            )
-                                        } else {
-                                            format!(
-                                                "{} · #{}",
-                                                format_bytes(item.size),
-                                                item.tags.join(" #")
-                                            )
-                                        };
+                        div()
+                            .h(px(34.))
+                            .px_3()
+                            .border_b_1()
+                            .border_color(palette.hair)
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .text_xs()
+                            .text_color(palette.fg2)
+                            .child(div().flex_1().min_w_0().child("Name"))
+                            .child(div().w(px(136.)).flex_shrink_0().child("Type"))
+                            .child(div().w(px(220.)).flex_shrink_0().child("Size / Details"))
+                            .child(
+                                div()
+                                    .w(px(236.))
+                                    .flex_shrink_0()
+                                    .text_right()
+                                    .child("Actions"),
+                            ),
+                    )
+                    // Virtualized rows
+                    .child(
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                v_virtual_list(
+                                    cx.entity().clone(),
+                                    "global-library-vlist",
+                                    item_sizes,
+                                    move |this, range, _, cx| {
+                                        let palette = MeraPalette::for_theme(cx.theme());
+                                        range
+                                            .filter_map(|ix| rows.get(ix).cloned())
+                                            .map(|item| {
+                                                let asset_id = item.id.clone();
+                                                let id_str = item.id.as_str().to_owned();
+                                                let is_selected =
+                                                    this.selected_ids.contains(&id_str);
+                                                let id_for_toggle = id_str.clone();
+                                                let id_for_place = id_str.clone();
+                                                let drag_payload = DraggedWorkbenchItem {
+                                                    kind: DraggedItemKind::LibraryItem(
+                                                        id_str.clone(),
+                                                    ),
+                                                    label: item.name.clone(),
+                                                };
+                                                let drag_label = item.name.clone();
+                                                let details = if item.tags.is_empty() {
+                                                    format_bytes(item.size)
+                                                } else {
+                                                    format!(
+                                                        "{} · #{}",
+                                                        format_bytes(item.size),
+                                                        item.tags.join(" #")
+                                                    )
+                                                };
+                                                let type_label =
+                                                    friendly_media_label(&item.media_type);
 
-                                        div()
-                                            .id(SharedString::from(format!("lib-row-{id_str}")))
-                                            .w_full()
-                                            .pb_1p5()
-                                            .on_drag(drag_payload, move |_, _, _, cx| {
-                                                cx.new(|_| DragItemPreview::new(drag_label.clone()))
-                                            })
-                                            .child(
                                                 div()
                                                     .id(SharedString::from(format!(
-                                                        "lib-card-{id_str}"
+                                                        "lib-row-{id_str}"
                                                     )))
                                                     .w_full()
-                                                    .p_2()
-                                                    .rounded(px(RADIUS_SM))
-                                                    .border_1()
-                                                    .border_color(if is_selected {
-                                                        palette.accent_line
-                                                    } else {
-                                                        palette.hair_strong
-                                                    })
+                                                    .h(px(46.))
+                                                    .px_3()
+                                                    .border_b_1()
+                                                    .border_color(palette.hair_soft)
                                                     .when_bg(is_selected, palette.accent_tint)
-                                                    .when(!is_selected, |el| el.bg(palette.surface))
-                                                    .hover(|s| s.border_color(palette.accent_line))
+                                                    .when(!is_selected, |el| {
+                                                        el.hover(|s| s.bg(palette.hover))
+                                                    })
+                                                    .cursor_pointer()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_3()
+                                                    .on_drag(drag_payload, move |_, _, _, cx| {
+                                                        cx.new(|_| {
+                                                            DragItemPreview::new(drag_label.clone())
+                                                        })
+                                                    })
                                                     .on_click(cx.listener(move |this, _, _, cx| {
                                                         if this
                                                             .selected_ids
@@ -442,76 +614,113 @@ impl Render for LibraryPanel {
                                                         }
                                                         cx.notify();
                                                     }))
-                                                    .child(
-                                                        div()
-                                                            .w(px(30.))
-                                                            .h(px(30.))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(RADIUS_XS))
-                                                            .bg(palette.tile)
-                                                            .text_color(if is_selected {
-                                                                palette.accent
-                                                            } else {
-                                                                palette.fg2
-                                                            })
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                Icon::new(media_icon_for_type(
-                                                                    &item.media_type,
-                                                                ))
-                                                                .size(px(15.)),
-                                                            ),
-                                                    )
+                                                    // Name column
                                                     .child(
                                                         div()
                                                             .flex_1()
                                                             .min_w_0()
                                                             .flex()
-                                                            .flex_col()
+                                                            .items_center()
+                                                            .gap_2p5()
                                                             .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .text_color(palette.fg)
-                                                                    .child(item.name.clone()),
+                                                                Icon::new(media_icon_for_type(
+                                                                    &item.media_type,
+                                                                ))
+                                                                .size(px(15.))
+                                                                .text_color(if is_selected {
+                                                                    palette.accent
+                                                                } else {
+                                                                    palette.fg3
+                                                                }),
                                                             )
                                                             .child(
                                                                 div()
                                                                     .truncate()
                                                                     .text_xs()
-                                                                    .text_color(palette.fg3)
-                                                                    .child(subtitle),
+                                                                    .font_medium()
+                                                                    .text_color(palette.fg)
+                                                                    .child(item.name.clone()),
                                                             ),
                                                     )
+                                                    // Type column
                                                     .child(
-                                                        Button::new(SharedString::from(format!(
-                                                            "lib-place-{id_str}"
-                                                        )))
-                                                        .xsmall()
-                                                        .secondary()
-                                                        .label("Place")
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                cx.stop_propagation();
-                                                                this.place_items(
-                                                                    vec![id_for_place.clone()],
-                                                                    cx,
-                                                                );
-                                                            },
-                                                        )),
-                                                    ),
-                                            )
-                                    })
-                                    .collect()
-                            },
-                        )
-                        .track_scroll(&self.scroll_handle)
-                        .size_full(),
+                                                        div()
+                                                            .w(px(136.))
+                                                            .flex_shrink_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(palette.fg2)
+                                                            .child(type_label),
+                                                    )
+                                                    // Size / Details column
+                                                    .child(
+                                                        div()
+                                                            .w(px(220.))
+                                                            .flex_shrink_0()
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .text_color(palette.fg2)
+                                                            .child(details),
+                                                    )
+                                                    // Actions column
+                                                    .child(
+                                                        div()
+                                                            .w(px(236.))
+                                                            .flex_shrink_0()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_end()
+                                                            .gap_1p5()
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("lib-place-{id_str}"),
+                                                                ))
+                                                                .xsmall()
+                                                                .secondary()
+                                                                .rounded(px(9999.))
+                                                                .icon(Icon::new(IconName::Plus))
+                                                                .label("Place on Canvas")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.place_items(
+                                                                            vec![
+                                                                                id_for_place
+                                                                                    .clone(),
+                                                                            ],
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            )
+                                                            .child(
+                                                                Button::new(SharedString::from(
+                                                                    format!("lib-remove-{id_str}"),
+                                                                ))
+                                                                .xsmall()
+                                                                .ghost()
+                                                                .rounded(px(9999.))
+                                                                .label("Remove")
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.remove_item(
+                                                                            asset_id.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                )),
+                                                            ),
+                                                    )
+                                            })
+                                            .collect()
+                                    },
+                                )
+                                .track_scroll(&self.scroll_handle)
+                                .size_full(),
+                            )
+                            .child(Scrollbar::vertical(&self.scroll_handle)),
                     )
-                    .child(Scrollbar::vertical(&self.scroll_handle))
                     .into_any_element()
             })
     }

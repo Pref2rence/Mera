@@ -11,17 +11,45 @@ use gpui_kit::component::{ActiveTheme as _, Disableable as _, Icon, Sizable as _
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString, Styled as _,
-    Subscription, Window, div, px,
+    IntoElement, ParentElement as _, PathPromptOptions, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use mera_app_host::dto::{
-    ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto, ModSourceDto,
-    ModSourcesListDto,
+    ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModOperationSummaryDto,
+    ModRuntimeEnvironmentDto, ModSourceDto, ModSourcesListDto,
 };
 use mera_app_host::mod_manager::UvSource;
 
+use crate::panels::{render_pill, render_status_banner};
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModsTab {
+    Installed,
+    InstallLocal,
+    SourcesRuntime,
+}
+
+impl ModsTab {
+    const ALL: [Self; 3] = [Self::Installed, Self::InstallLocal, Self::SourcesRuntime];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::Installed => "mods-tab-installed",
+            Self::InstallLocal => "mods-tab-install-local",
+            Self::SourcesRuntime => "mods-tab-sources-runtime",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Installed => "Installed",
+            Self::InstallLocal => "Install Local",
+            Self::SourcesRuntime => "Sources & Runtime",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 struct PendingInstallState {
@@ -30,10 +58,11 @@ struct PendingInstallState {
     selected_ops: BTreeSet<String>,
 }
 
-/// Right dock panel for managing installed mods, local package installs, sources, and runtime status.
+/// Full-page panel for managing installed mods, local package installs, sources, and runtime status.
 pub struct ModsPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
+    active_tab: ModsTab,
     install_path_input: Entity<InputState>,
     source_name_input: Entity<InputState>,
     source_url_input: Entity<InputState>,
@@ -90,6 +119,7 @@ impl ModsPanel {
         let mut panel = Self {
             focus_handle: cx.focus_handle(),
             store,
+            active_tab: ModsTab::Installed,
             install_path_input,
             source_name_input,
             source_url_input,
@@ -243,6 +273,7 @@ impl ModsPanel {
                             preview,
                             selected_ops,
                         });
+                        panel.active_tab = ModsTab::InstallLocal;
                     }
                     Err(err) => {
                         panel.status_msg = Some(err.to_string());
@@ -289,6 +320,7 @@ impl ModsPanel {
                 match result {
                     Ok(_) => {
                         panel.pending_install = None;
+                        panel.active_tab = ModsTab::Installed;
                         panel.status_msg = Some(format!("Installed {mod_name} v{mod_version}"));
                         panel
                             .store
@@ -621,255 +653,43 @@ impl Render for ModsPanel {
                     .display()
                     .to_string()
             });
-        let mods_empty = self.mods_list.is_some() && mods.is_empty();
         let mod_count = mods.len();
-        let mod_cards: Vec<_> = mods
-            .into_iter()
-            .map(|entry| self.render_mod_card(entry, &palette, cx).into_any_element())
-            .collect();
+
+        let tab_content = match self.active_tab {
+            ModsTab::Installed => self
+                .render_installed_tab(mods, &palette, cx)
+                .into_any_element(),
+            ModsTab::InstallLocal => self
+                .render_install_local_tab(&palette, cx)
+                .into_any_element(),
+            ModsTab::SourcesRuntime => self
+                .render_sources_runtime_tab(&mods_root, &palette, cx)
+                .into_any_element(),
+        };
 
         div()
             .id("mods-panel-scroll")
             .size_full()
             .bg(palette.ground)
             .overflow_y_scrollbar()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
             .text_color(palette.fg)
-            // Top bar
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_semibold()
-                            .child(Icon::new(IconName::Package).size(px(14.)))
-                            .child(format!("Mods ({mod_count})")),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                Button::new("mods-open-dir-btn")
-                                    .xsmall()
-                                    .secondary()
-                                    .icon(Icon::new(IconName::FolderOpen))
-                                    .label("Mods Dir")
-                                    .tooltip("Ensure and open Mods directory")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.open_mods_dir(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("mods-refresh-btn")
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(Icon::new(IconName::RefreshCw))
-                                    .tooltip("Refresh mods, sources, and runtime")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.reload_all(cx);
-                                    })),
-                            ),
-                    ),
-            )
-            // Status banner
-            .when_some(self.status_msg.clone(), |el, msg| {
-                el.child(
+                div().w_full().flex().justify_center().child(
                     div()
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.tile)
+                        .w_full()
+                        .max_w(px(896.))
+                        .px(px(32.))
+                        .py(px(28.))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().flex_1().text_xs().text_color(palette.fg2).child(msg))
+                        .flex_col()
+                        .gap_5()
+                        // Top page header
                         .child(
-                            Button::new("mods-dismiss-status")
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::new(IconName::X))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.status_msg = None;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            })
-            // Local Mod Install Card
-            .child(
-                div()
-                    .p_2p5()
-                    .rounded(px(RADIUS_SM))
-                    .border_1()
-                    .border_color(palette.hair_strong)
-                    .bg(palette.surface)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_semibold()
-                            .child(Icon::new(IconName::PackagePlus).size(px(14.)))
-                            .child("Install Local Mod"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_1p5()
-                            .child(
-                                Button::new("mods-pick-archive")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::new(IconName::Package))
-                                    .label("Pick Archive…")
-                                    .disabled(self.install_busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_local_archive(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("mods-pick-dir")
-                                    .small()
-                                    .secondary()
-                                    .icon(Icon::new(IconName::FolderOpen))
-                                    .label("Mount Folder…")
-                                    .disabled(self.install_busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.pick_local_directory(cx);
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .child(div().flex_1().min_w_0().child(Input::new(&self.install_path_input)))
-                            .child(
-                                Button::new("mods-inspect-path")
-                                    .small()
-                                    .ghost()
-                                    .label("Inspect")
-                                    .disabled(self.install_busy)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.inspect_from_input(cx);
-                                    })),
-                            ),
-                    )
-                    .when_some(self.pending_install.clone(), |el, pending| {
-                        let preview = &pending.preview;
-                        let conflict = preview.source_conflict.clone();
-                        let blocked = conflict.is_some() || self.install_busy;
-                        let perm_lines = format_permission_lines(
-                            preview.permissions.host_paths,
-                            preview.permissions.network,
-                            &preview.permissions.events_subscribe,
-                            &preview.permissions.events_publish,
-                            preview.permissions.filesystem_note.as_deref(),
-                        );
-                        let confirm_label = if self.install_busy {
-                            "Installing…"
-                        } else if preview.is_upgrade {
-                            "Confirm Upgrade"
-                        } else {
-                            "Confirm Install"
-                        };
-                        el.child(
                             div()
-                                .p_2()
-                                .rounded(px(RADIUS_XS))
-                                .border_1()
-                                .border_color(palette.accent_line)
-                                .bg(palette.ground)
                                 .flex()
-                                .flex_col()
-                                .gap_2()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .justify_between()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_semibold()
-                                                .child(format!("{} v{}", preview.name, preview.version)),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.fg3)
-                                                .child(format!("{} · API {}", preview.id, preview.api)),
-                                        ),
-                                )
-                                .when_some(preview.package_sha256.clone(), |el, sha| {
-                                    el.child(
-                                        div()
-                                            .text_xs()
-                                            .text_color(palette.fg3)
-                                            .child(format!("SHA-256: {}", short_hash(&sha))),
-                                    )
-                                })
-                                .when_some(conflict, |el, msg| {
-                                    el.child(
-                                        div()
-                                            .p_1p5()
-                                            .rounded(px(RADIUS_XS))
-                                            .bg(palette.err.opacity(0.14))
-                                            .text_xs()
-                                            .text_color(palette.err)
-                                            .child(format!("Source conflict: {msg}")),
-                                    )
-                                })
-                                .when(!preview.permission_expansions.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .p_1p5()
-                                            .rounded(px(RADIUS_XS))
-                                            .bg(palette.warn.opacity(0.14))
-                                            .text_xs()
-                                            .text_color(palette.warn)
-                                            .child(format!(
-                                                "Permission expansion: {}",
-                                                preview.permission_expansions.join("; ")
-                                            )),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_0p5()
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(palette.fg2)
-                                                .child("Declared Permissions"),
-                                        )
-                                        .children(perm_lines.into_iter().map(|line| {
-                                            div().text_xs().text_color(palette.fg3).child(format!("• {line}"))
-                                        })),
-                                )
+                                .items_start()
+                                .justify_between()
+                                .gap_4()
                                 .child(
                                     div()
                                         .flex()
@@ -877,136 +697,568 @@ impl Render for ModsPanel {
                                         .gap_1()
                                         .child(
                                             div()
-                                                .text_xs()
-                                                .font_medium()
-                                                .text_color(palette.fg2)
-                                                .child(format!(
-                                                    "Agent-visible Operations ({}/{})",
-                                                    pending.selected_ops.len(),
-                                                    preview.operations.len()
-                                                )),
+                                                .text_xl()
+                                                .font_semibold()
+                                                .text_color(palette.fg)
+                                                .child("Mods"),
                                         )
-                                        .children(preview.operations.iter().map(|op| {
-                                            let op_name = op.name.clone();
-                                            let checked = pending.selected_ops.contains(&op_name);
-                                            let op_toggle = op_name.clone();
+                                        .child(
                                             div()
-                                                .p_1p5()
-                                                .rounded(px(RADIUS_XS))
-                                                .bg(palette.surface)
-                                                .flex()
-                                                .items_start()
-                                                .gap_2()
-                                                .child(
-                                                    Checkbox::new(SharedString::from(format!(
-                                                        "preview-op-{op_name}"
-                                                    )))
-                                                    .checked(checked)
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        if let Some(p) = &mut this.pending_install {
-                                                            if !p.selected_ops.remove(&op_toggle) {
-                                                                p.selected_ops.insert(op_toggle.clone());
-                                                            }
-                                                            cx.notify();
-                                                        }
-                                                    })),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .flex_1()
-                                                        .min_w_0()
-                                                        .flex()
-                                                        .flex_col()
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .font_medium()
-                                                                .child(op.name.clone()),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .text_xs()
-                                                                .text_color(palette.fg3)
-                                                                .child(op.description.clone()),
-                                                        ),
-                                                )
-                                        })),
+                                                .text_xs()
+                                                .text_color(palette.fg2)
+                                                .child("Manage installed extensions, inspect local packages, and configure trusted sources."),
+                                        ),
                                 )
                                 .child(
                                     div()
                                         .flex()
-                                        .justify_end()
-                                        .gap_1p5()
+                                        .items_center()
+                                        .gap_2()
                                         .child(
-                                            Button::new("mods-preview-cancel")
+                                            Button::new("mods-open-dir-btn")
                                                 .small()
-                                                .ghost()
-                                                .label("Cancel")
-                                                .disabled(self.install_busy)
+                                                .secondary()
+                                                .icon(Icon::new(IconName::FolderOpen))
+                                                .label("Mods Dir")
+                                                .tooltip("Ensure and open Mods directory")
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.pending_install = None;
-                                                    cx.notify();
+                                                    this.open_mods_dir(cx);
                                                 })),
                                         )
                                         .child(
-                                            Button::new("mods-preview-confirm")
+                                            Button::new("mods-refresh-btn")
                                                 .small()
-                                                .primary()
-                                                .label(confirm_label)
-                                                .disabled(blocked)
-                                                .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.confirm_install(window, cx);
+                                                .ghost()
+                                                .icon(Icon::new(IconName::RefreshCw))
+                                                .label("Refresh")
+                                                .tooltip("Refresh mods, sources, and runtime")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.reload_all(cx);
                                                 })),
                                         ),
                                 ),
                         )
-                    }),
+                        // Segmented tab bar + summary count
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .p(px(3.))
+                                        .rounded(px(RADIUS_SM))
+                                        .border_1()
+                                        .border_color(palette.hair)
+                                        .bg(palette.surface)
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .children(ModsTab::ALL.into_iter().map(|tab| {
+                                            let selected = self.active_tab == tab;
+                                            div()
+                                                .id(tab.id())
+                                                .px_3()
+                                                .py_1()
+                                                .rounded(px(RADIUS_XS))
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .font_medium()
+                                                .when(selected, |el| {
+                                                    el.bg(palette.tile)
+                                                        .text_color(palette.fg)
+                                                        .shadow_xs()
+                                                })
+                                                .when(!selected, |el| {
+                                                    el.text_color(palette.fg2)
+                                                        .hover(|s| s.text_color(palette.fg))
+                                                })
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.active_tab = tab;
+                                                    cx.notify();
+                                                }))
+                                                .child(tab.label())
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(palette.fg3)
+                                        .child(format!("{mod_count} installed")),
+                                ),
+                        )
+                        // Status banner
+                        .when_some(self.status_msg.clone(), |el, msg| {
+                            el.child(render_status_banner(
+                                "mods-dismiss-status",
+                                msg,
+                                &palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.status_msg = None;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        // Active tab body
+                        .child(tab_content),
+                ),
             )
-            // Installed Mods List
+    }
+}
+
+impl ModsPanel {
+    fn render_installed_tab(
+        &self,
+        mods: Vec<ModEntryDto>,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let mods_empty = self.mods_list.is_some() && mods.is_empty();
+        let mod_cards: Vec<_> = mods
+            .into_iter()
+            .map(|entry| self.render_mod_card(entry, palette, cx).into_any_element())
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .when(self.loading && self.mods_list.is_none(), |el| {
+                el.child(
+                    div()
+                        .p_5()
+                        .rounded(px(RADIUS_LG))
+                        .border_1()
+                        .border_color(palette.hair)
+                        .bg(palette.surface)
+                        .shadow_xs()
+                        .text_xs()
+                        .text_color(palette.fg2)
+                        .child("Loading mods…"),
+                )
+            })
+            .when(mods_empty, |el| {
+                el.child(
+                    div()
+                        .p_5()
+                        .rounded(px(RADIUS_LG))
+                        .border_1()
+                        .border_color(palette.hair)
+                        .bg(palette.surface)
+                        .shadow_xs()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap_3()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(palette.fg2)
+                                .child("No mods installed yet. Switch to Install Local to add a package or dev folder."),
+                        )
+                        .child(
+                            Button::new("mods-empty-goto-install")
+                                .small()
+                                .secondary()
+                                .label("Install Local…")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_tab = ModsTab::InstallLocal;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
+            .children(mod_cards)
+    }
+
+    fn render_install_local_tab(
+        &self,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
             .child(
                 div()
+                    .p_5()
+                    .rounded(px(RADIUS_LG))
+                    .border_1()
+                    .border_color(palette.hair)
+                    .bg(palette.surface)
+                    .shadow_xs()
                     .flex()
                     .flex_col()
-                    .gap_2()
+                    .gap_4()
                     .child(
                         div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.fg2)
-                            .child("Installed Mods"),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_sm()
+                                            .font_semibold()
+                                            .child(Icon::new(IconName::PackagePlus).size(px(15.)))
+                                            .child("Install Local Mod"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(palette.fg2)
+                                            .child("Inspect a signed .tar.gz archive or mount a local development folder before granting permissions."),
+                                    ),
+                            ),
                     )
-                    .when(self.loading && self.mods_list.is_none(), |el| {
-                        el.child(
-                            div()
-                                .p_2p5()
-                                .rounded(px(RADIUS_SM))
-                                .border_1()
-                                .border_color(palette.hair_strong)
-                                .bg(palette.surface)
-                                .text_xs()
-                                .text_color(palette.fg3)
-                                .child("Loading mods…"),
-                        )
-                    })
-                    .when(mods_empty, |el| {
-                        el.child(
-                            div()
-                                .p_2p5()
-                                .rounded(px(RADIUS_SM))
-                                .border_1()
-                                .border_color(palette.hair_strong)
-                                .bg(palette.surface)
-                                .text_xs()
-                                .text_color(palette.fg3)
-                                .child("No mods installed yet. Install a local package or folder above."),
-                        )
-                    })
-                    .children(mod_cards),
+                    .child(
+                        div()
+                            .p_4()
+                            .rounded(px(RADIUS_SM))
+                            .border_1()
+                            .border_color(palette.hair_strong)
+                            .bg(palette.ground)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(36.))
+                                            .h(px(36.))
+                                            .rounded(px(RADIUS_SM))
+                                            .bg(palette.surface)
+                                            .border_1()
+                                            .border_color(palette.hair)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(palette.fg2)
+                                            .child(Icon::new(IconName::Package).size(px(16.))),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .gap_0p5()
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .font_medium()
+                                                    .text_color(palette.fg)
+                                                    .child("Select a local mod archive or folder"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(palette.fg3)
+                                                    .child("Archives are unpacked into the Mods directory; folders mount in place for live reload."),
+                                            ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        Button::new("mods-pick-archive")
+                                            .small()
+                                            .secondary()
+                                            .icon(Icon::new(IconName::Package))
+                                            .label("Pick Archive")
+                                            .disabled(self.install_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_local_archive(cx);
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("mods-pick-dir")
+                                            .small()
+                                            .secondary()
+                                            .icon(Icon::new(IconName::FolderOpen))
+                                            .label("Pick Folder")
+                                            .disabled(self.install_busy)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.pick_local_directory(cx);
+                                            })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.install_path_input)))
+                            .child(
+                                Button::new("mods-inspect-path")
+                                    .small()
+                                    .secondary()
+                                    .label("Inspect")
+                                    .disabled(self.install_busy)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.inspect_from_input(cx);
+                                    })),
+                            ),
+                    ),
             )
-            // Mod Sources Card
-            .child(self.render_sources_card(&palette, cx))
-            // Runtime Environment Card
-            .child(self.render_runtime_card(&mods_root, &palette, cx))
+            .when_some(self.pending_install.clone(), |el, pending| {
+                let preview = &pending.preview;
+                let conflict = preview.source_conflict.clone();
+                let blocked = conflict.is_some() || self.install_busy;
+                let perm_lines = format_permission_lines(
+                    preview.permissions.host_paths,
+                    preview.permissions.network,
+                    &preview.permissions.events_subscribe,
+                    &preview.permissions.events_publish,
+                    preview.permissions.filesystem_note.as_deref(),
+                );
+                let confirm_label = if self.install_busy {
+                    "Installing…"
+                } else if preview.is_upgrade {
+                    "Confirm Upgrade"
+                } else {
+                    "Confirm Install"
+                };
+                el.child(
+                    div()
+                        .p_5()
+                        .rounded(px(RADIUS_LG))
+                        .border_1()
+                        .border_color(palette.accent_line)
+                        .bg(palette.surface)
+                        .shadow_xs()
+                        .flex()
+                        .flex_col()
+                        .gap_4()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .child(format!("{} v{}", preview.name, preview.version)),
+                                        )
+                                        .child(render_pill(
+                                            format!("{} · API {}", preview.id, preview.api),
+                                            palette.fg2,
+                                            palette.tile,
+                                        ))
+                                        .when(preview.is_upgrade, |el| {
+                                            el.child(render_pill(
+                                                "Upgrade",
+                                                palette.accent,
+                                                palette.accent_tint,
+                                            ))
+                                        }),
+                                ),
+                        )
+                        .when_some(preview.package_sha256.clone(), |el, sha| {
+                            el.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(palette.fg2)
+                                    .child(format!("SHA-256: {sha}")),
+                            )
+                        })
+                        .when_some(conflict, |el, msg| {
+                            el.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(palette.err.opacity(0.14))
+                                    .text_xs()
+                                    .text_color(palette.err)
+                                    .child(format!("Source conflict: {msg}")),
+                            )
+                        })
+                        .when(!preview.permission_expansions.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .p_2p5()
+                                    .rounded(px(RADIUS_XS))
+                                    .bg(palette.warn.opacity(0.14))
+                                    .text_xs()
+                                    .text_color(palette.warn)
+                                    .child(format!(
+                                        "Permission expansion: {}",
+                                        preview.permission_expansions.join("; ")
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .p_3()
+                                .rounded(px(RADIUS_SM))
+                                .bg(palette.ground)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.fg2)
+                                        .child("Declared Permissions"),
+                                )
+                                .children(perm_lines.into_iter().map(|line| {
+                                    div().text_xs().text_color(palette.fg2).child(format!("• {line}"))
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .font_semibold()
+                                        .text_color(palette.fg2)
+                                        .child(format!(
+                                            "Agent-visible Operations ({}/{})",
+                                            pending.selected_ops.len(),
+                                            preview.operations.len()
+                                        )),
+                                )
+                                .children(preview.operations.iter().map(|op| {
+                                    let op_name = op.name.clone();
+                                    let checked = pending.selected_ops.contains(&op_name);
+                                    let op_toggle = op_name.clone();
+                                    div()
+                                        .p_2p5()
+                                        .rounded(px(RADIUS_XS))
+                                        .border_1()
+                                        .border_color(palette.hair_soft)
+                                        .bg(palette.ground)
+                                        .flex()
+                                        .items_start()
+                                        .gap_2p5()
+                                        .child(
+                                            Checkbox::new(SharedString::from(format!(
+                                                "preview-op-{op_name}"
+                                            )))
+                                            .checked(checked)
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(p) = &mut this.pending_install {
+                                                    if !p.selected_ops.remove(&op_toggle) {
+                                                        p.selected_ops.insert(op_toggle.clone());
+                                                    }
+                                                    cx.notify();
+                                                }
+                                            })),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_0p5()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .flex_wrap()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .font_semibold()
+                                                                .child(op.name.clone()),
+                                                        )
+                                                        .children(render_op_badges(op, false, palette)),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.fg2)
+                                                        .child(op.description.clone()),
+                                                ),
+                                        )
+                                })),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_2()
+                                .child(
+                                    Button::new("mods-preview-cancel")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .disabled(self.install_busy)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.pending_install = None;
+                                            cx.notify();
+                                        })),
+                                )
+                                .child(
+                                    Button::new("mods-preview-confirm")
+                                        .small()
+                                        .primary()
+                                        .label(confirm_label)
+                                        .disabled(blocked)
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.confirm_install(window, cx);
+                                        })),
+                                ),
+                        ),
+                )
+            })
+    }
+
+    fn render_sources_runtime_tab(
+        &self,
+        mods_root: &str,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_start()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(self.render_sources_card(palette, cx)),
+            )
+            .child(
+                div()
+                    .w(px(336.))
+                    .flex_shrink_0()
+                    .child(self.render_runtime_card(mods_root, palette, cx)),
+            )
     }
 }
 
@@ -1022,14 +1274,29 @@ impl ModsPanel {
         let expanded = self.expanded_mod_ids.contains(&mod_id);
         let confirming_uninstall = self.confirm_uninstall_id.as_deref() == Some(mod_id.as_str());
         let is_unavailable = entry.health.status == "unavailable";
-        let (status_label, status_color, status_bg) = if entry.read_only_bundled {
-            ("Always Active", palette.ok, palette.ok.opacity(0.14))
+        let (status_label, status_dot, status_color, status_bg) = if entry.read_only_bundled {
+            (
+                "Always Active",
+                palette.ok,
+                palette.ok,
+                palette.ok.opacity(0.14),
+            )
         } else if !entry.enabled {
-            ("Disabled", palette.fg3, palette.tile)
+            ("Disabled", palette.fg3, palette.fg3, palette.tile)
         } else if is_unavailable {
-            ("Unavailable", palette.err, palette.err.opacity(0.14))
+            (
+                "Unavailable",
+                palette.err,
+                palette.err,
+                palette.err.opacity(0.14),
+            )
         } else {
-            ("Available", palette.ok, palette.ok.opacity(0.14))
+            (
+                "Available",
+                palette.ok,
+                palette.ok,
+                palette.ok.opacity(0.14),
+            )
         };
 
         let (trust_label, trust_color, trust_bg) = trust_badge(&entry, palette);
@@ -1050,132 +1317,111 @@ impl ModsPanel {
 
         div()
             .id(SharedString::from(format!("mod-card-{mod_id}")))
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair)
             .bg(palette.surface)
+            .shadow_xs()
+            .overflow_hidden()
             .flex()
             .flex_col()
-            .gap_2()
             .child(
                 div()
+                    .p_4()
                     .flex()
-                    .items_start()
+                    .items_center()
                     .justify_between()
-                    .gap_2()
+                    .gap_4()
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap_0p5()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_2()
                             .child(
                                 div()
-                                    .truncate()
-                                    .text_xs()
+                                    .text_sm()
                                     .font_semibold()
+                                    .text_color(palette.fg)
                                     .child(entry.name.clone()),
+                            )
+                            .child(render_pill(
+                                format!("{} · v{}", entry.id, entry.version),
+                                palette.fg2,
+                                palette.tile,
+                            ))
+                            .child(render_pill(trust_label, trust_color, trust_bg))
+                            .when(entry.entrypoint_kind == "uv", |el| {
+                                el.child(render_pill("uv", palette.fg2, palette.tile))
+                            })
+                            .child(
+                                div()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(9999.))
+                                    .bg(status_bg)
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .w(px(6.))
+                                            .h(px(6.))
+                                            .rounded(px(9999.))
+                                            .bg(status_dot),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(status_color)
+                                            .child(status_label),
+                                    ),
                             )
                             .child(
                                 div()
-                                    .truncate()
+                                    .px_2()
+                                    .py(px(2.))
+                                    .rounded(px(9999.))
+                                    .border_1()
+                                    .border_color(palette.agent_line)
+                                    .bg(palette.agent_soft)
                                     .text_xs()
-                                    .text_color(palette.fg3)
-                                    .child(format!("{} · v{}", entry.id, entry.version)),
+                                    .font_medium()
+                                    .text_color(palette.agent)
+                                    .child(format!("{visible_ops}/{total_ops} ops")),
                             ),
                     )
                     .child(
-                        Switch::new(SharedString::from(format!("mod-enable-{mod_id}")))
-                            .checked(entry.enabled || entry.read_only_bundled)
-                            .disabled(entry.read_only_bundled || busy)
-                            .on_change(cx.listener(move |this, next, _, cx| {
-                                this.toggle_mod_enabled(id_for_toggle.clone(), *next, cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(badge_pill(status_label, status_color, status_bg))
-                    .child(badge_pill(trust_label, trust_color, trust_bg))
-                    .child(badge_pill(
-                        format!("{visible_ops}/{total_ops} ops"),
-                        palette.agent,
-                        palette.agent_soft,
-                    ))
-                    .when(entry.entrypoint_kind == "uv", |el| {
-                        el.child(badge_pill("uv", palette.fg2, palette.tile))
-                    }),
-            )
-            .when_some(entry.health.message.clone(), |el, msg| {
-                el.child(
-                    div()
-                        .p_1p5()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.err.opacity(0.12))
-                        .text_xs()
-                        .text_color(palette.err)
-                        .child(msg),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap_1p5()
-                    .child(
-                        Button::new(SharedString::from(format!("mod-details-{mod_id}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(if expanded {
-                                IconName::ChevronDown
-                            } else {
-                                IconName::ChevronRight
-                            }))
-                            .label(if expanded { "Hide Details" } else { "Details" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_mod_ids.remove(&id_for_expand) {
-                                    this.expanded_mod_ids.insert(id_for_expand.clone());
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .when(!entry.read_only_bundled, |el| {
-                        el.child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap_1()
-                                .when(is_local_dir, |el| {
-                                    let reload_path = local_dir_path.clone();
-                                    el.child(
-                                        Button::new(SharedString::from(format!(
-                                            "mod-reload-{mod_id}"
-                                        )))
-                                        .xsmall()
-                                        .ghost()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .label("Reload")
-                                        .disabled(busy)
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.reload_local_mod(
-                                                    id_for_reload.clone(),
-                                                    reload_path.clone(),
-                                                    cx,
-                                                );
-                                            }),
-                                        ),
-                                    )
-                                })
-                                .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .when(!entry.read_only_bundled && is_local_dir, |el| {
+                                let reload_path = local_dir_path.clone();
+                                el.child(
+                                    Button::new(SharedString::from(format!(
+                                        "mod-reload-{mod_id}"
+                                    )))
+                                    .xsmall()
+                                    .secondary()
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .label("Reload")
+                                    .disabled(busy)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.reload_local_mod(
+                                            id_for_reload.clone(),
+                                            reload_path.clone(),
+                                            cx,
+                                        );
+                                    })),
+                                )
+                            })
+                            .when(!entry.read_only_bundled, |el| {
+                                el.child(
                                     Button::new(SharedString::from(format!(
                                         "mod-uninstall-ask-{mod_id}"
                                     )))
@@ -1190,21 +1436,48 @@ impl ModsPanel {
                                         this.uninstall_remove_files = !is_local_dir;
                                         cx.notify();
                                     })),
-                                ),
-                        )
-                    }),
+                                )
+                            })
+                            .child(
+                                Switch::new(SharedString::from(format!("mod-enable-{mod_id}")))
+                                    .checked(entry.enabled || entry.read_only_bundled)
+                                    .disabled(entry.read_only_bundled || busy)
+                                    .on_change(cx.listener(move |this, next, _, cx| {
+                                        this.toggle_mod_enabled(
+                                            id_for_toggle.clone(),
+                                            *next,
+                                            cx,
+                                        );
+                                    })),
+                            ),
+                    ),
             )
+            .when_some(entry.health.message.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .mx_4()
+                        .mb_3()
+                        .p_2p5()
+                        .rounded(px(RADIUS_XS))
+                        .bg(palette.err.opacity(0.12))
+                        .text_xs()
+                        .text_color(palette.err)
+                        .child(msg),
+                )
+            })
             .when(confirming_uninstall, |el| {
                 el.child(
                     div()
-                        .p_2()
-                        .rounded(px(RADIUS_XS))
+                        .mx_4()
+                        .mb_3()
+                        .p_3()
+                        .rounded(px(RADIUS_SM))
                         .border_1()
-                        .border_color(palette.err.opacity(0.5))
+                        .border_color(palette.err.opacity(0.45))
                         .bg(palette.err.opacity(0.08))
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap_2()
                         .child(
                             div()
                                 .text_xs()
@@ -1231,7 +1504,7 @@ impl ModsPanel {
                             div()
                                 .flex()
                                 .justify_end()
-                                .gap_1p5()
+                                .gap_2()
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "mod-uninstall-cancel-{mod_id}"
@@ -1265,93 +1538,193 @@ impl ModsPanel {
                         ),
                 )
             })
-            .when(expanded, |el| {
-                let perm_lines = format_permission_lines(
-                    entry.permissions.host_paths,
-                    entry.permissions.network,
-                    &entry.permissions.events_subscribe,
-                    &entry.permissions.events_publish,
-                    entry.permissions.filesystem_note.as_deref(),
-                );
-                el.child(
-                    div()
-                        .p_2()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.ground)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .child(
+            .child(
+                div()
+                    .border_t_1()
+                    .border_color(palette.hair_soft)
+                    .px_4()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new(SharedString::from(format!("mod-details-{mod_id}")))
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(Icon::new(if expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    }))
+                                    .label(if expanded {
+                                        "Hide Details"
+                                    } else {
+                                        "Details & Permissions"
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if !this.expanded_mod_ids.remove(&id_for_expand) {
+                                            this.expanded_mod_ids.insert(id_for_expand.clone());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .when(!entry.read_only_bundled, |el| {
+                                el.child(div().text_xs().text_color(palette.fg3).child(format!(
+                                    "Sandbox: {} ({})",
+                                    entry.sandbox.backend,
+                                    if entry.sandbox.enforced {
+                                        "enforced"
+                                    } else {
+                                        "fallback"
+                                    }
+                                )))
+                            }),
+                    )
+                    .when(expanded, |el| {
+                        let perm_lines = format_permission_lines(
+                            entry.permissions.host_paths,
+                            entry.permissions.network,
+                            &entry.permissions.events_subscribe,
+                            &entry.permissions.events_publish,
+                            entry.permissions.filesystem_note.as_deref(),
+                        );
+                        el.child(
                             div()
-                                .text_xs()
-                                .text_color(palette.fg3)
-                                .child(format!("Source: {}", format_source_label(&entry.source))),
-                        )
-                        .child(div().text_xs().text_color(palette.fg3).child(format!(
-                            "Sandbox: {} ({})",
-                            entry.sandbox.backend,
-                            if entry.sandbox.enforced {
-                                "enforced"
-                            } else {
-                                "fallback"
-                            }
-                        )))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette.fg2)
-                                .child("Permissions"),
-                        )
-                        .children(perm_lines.into_iter().map(|line| {
-                            div()
-                                .text_xs()
-                                .text_color(palette.fg3)
-                                .child(format!("• {line}"))
-                        }))
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_medium()
-                                .text_color(palette.fg2)
-                                .child("Operations (toggle agent visibility)"),
-                        )
-                        .children(entry.operations.iter().map(|op| {
-                            let op_name = op.name.clone();
-                            let op_visible = entry.agent_visible_operations.contains(&op_name);
-                            let entry_clone = entry_for_ops.clone();
-                            let op_for_click = op_name.clone();
-                            div()
+                                .pb_2()
                                 .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_2()
+                                .flex_col()
+                                .gap_3()
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_xs()
-                                        .text_color(palette.fg)
-                                        .child(op.name.clone()),
+                                        .p_3()
+                                        .rounded(px(RADIUS_SM))
+                                        .bg(palette.ground)
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg2)
+                                                .child(format!(
+                                                    "Source: {}",
+                                                    format_source_label(&entry.source)
+                                                )),
+                                        )
+                                        .when_some(entry.package_sha256.clone(), |el, sha| {
+                                            el.child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.fg3)
+                                                    .child(format!("SHA-256: {sha}")),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .mt_1()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.fg2)
+                                                .child("Declared Permissions"),
+                                        )
+                                        .children(perm_lines.into_iter().map(|line| {
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg2)
+                                                .child(format!("• {line}"))
+                                        })),
                                 )
                                 .child(
-                                    Switch::new(SharedString::from(format!(
-                                        "mod-op-vis-{mod_id}-{op_name}"
-                                    )))
-                                    .checked(op_visible)
-                                    .disabled(entry.read_only_bundled || busy)
-                                    .on_change(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_op_visibility(
-                                            entry_clone.clone(),
-                                            op_for_click.clone(),
-                                            cx,
-                                        );
-                                    })),
-                                )
-                        })),
-                )
-            })
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1p5()
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .font_semibold()
+                                                .text_color(palette.fg2)
+                                                .child(if entry.read_only_bundled {
+                                                    "Operations (bundled mod operations are always active)"
+                                                } else {
+                                                    "Operations (toggle visibility to the AI agent)"
+                                                }),
+                                        )
+                                        .children(entry.operations.iter().map(|op| {
+                                            let op_name = op.name.clone();
+                                            let op_visible =
+                                                entry.agent_visible_operations.contains(&op_name);
+                                            let entry_clone = entry_for_ops.clone();
+                                            let op_for_click = op_name.clone();
+                                            div()
+                                                .p_2p5()
+                                                .rounded(px(RADIUS_XS))
+                                                .border_1()
+                                                .border_color(palette.hair_soft)
+                                                .bg(palette.ground)
+                                                .flex()
+                                                .items_start()
+                                                .gap_2p5()
+                                                .child(
+                                                    Checkbox::new(SharedString::from(format!(
+                                                        "mod-op-vis-{mod_id}-{op_name}"
+                                                    )))
+                                                    .checked(op_visible)
+                                                    .disabled(entry.read_only_bundled || busy)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            this.toggle_op_visibility(
+                                                                entry_clone.clone(),
+                                                                op_for_click.clone(),
+                                                                cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .gap_0p5()
+                                                        .child(
+                                                            div()
+                                                                .flex()
+                                                                .flex_wrap()
+                                                                .items_center()
+                                                                .gap_1p5()
+                                                                .child(
+                                                                    div()
+                                                                        .text_xs()
+                                                                        .font_semibold()
+                                                                        .text_color(palette.fg)
+                                                                        .child(op.name.clone()),
+                                                                )
+                                                                .children(render_op_badges(
+                                                                    op,
+                                                                    entry.read_only_bundled,
+                                                                    palette,
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .text_xs()
+                                                                .text_color(palette.fg2)
+                                                                .child(op.description.clone()),
+                                                        ),
+                                                )
+                                        })),
+                                ),
+                        )
+                    }),
+            )
     }
 
     fn render_sources_card(
@@ -1371,30 +1744,32 @@ impl ModsPanel {
             .unwrap_or_default();
 
         div()
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_5()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair)
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap_2()
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1p5()
-                            .text_xs()
+                            .gap_2()
+                            .text_sm()
                             .font_semibold()
-                            .child(Icon::new(IconName::Globe).size(px(14.)))
+                            .child(Icon::new(IconName::Globe).size(px(15.)))
                             .child("Mod Sources"),
                     )
-                    .child(badge_pill(
+                    .child(render_pill(
                         "TUF Ed25519",
                         palette.ok,
                         palette.ok.opacity(0.14),
@@ -1402,25 +1777,43 @@ impl ModsPanel {
             )
             .child(
                 div()
-                    .p_1p5()
-                    .rounded(px(RADIUS_XS))
-                    .bg(palette.tile)
-                    .text_xs()
-                    .text_color(palette.fg2)
-                    .child(format!("Official: {official_url}")),
-            )
-            .child(
-                div()
-                    .p_2()
+                    .p_2p5()
                     .rounded(px(RADIUS_XS))
                     .bg(palette.ground)
+                    .border_1()
+                    .border_color(palette.hair_soft)
                     .flex()
                     .flex_col()
-                    .gap_1p5()
+                    .gap_0p5()
                     .child(
                         div()
                             .text_xs()
                             .font_medium()
+                            .text_color(palette.fg)
+                            .child("Official Registry"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.fg2)
+                            .child(official_url),
+                    ),
+            )
+            .child(
+                div()
+                    .p_3()
+                    .rounded(px(RADIUS_SM))
+                    .bg(palette.ground)
+                    .border_1()
+                    .border_color(palette.hair_soft)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_semibold()
                             .text_color(palette.fg2)
                             .child("Add Third-Party Source"),
                     )
@@ -1454,10 +1847,10 @@ impl ModsPanel {
                 let src_id_remove = src.id.clone();
                 div()
                     .id(SharedString::from(format!("mod-src-{}", src.id)))
-                    .p_2()
-                    .rounded(px(RADIUS_XS))
+                    .p_3()
+                    .rounded(px(RADIUS_SM))
                     .border_1()
-                    .border_color(palette.hair_strong)
+                    .border_color(palette.hair)
                     .bg(palette.ground)
                     .flex()
                     .flex_col()
@@ -1479,11 +1872,11 @@ impl ModsPanel {
                                         div()
                                             .truncate()
                                             .text_xs()
-                                            .font_medium()
+                                            .font_semibold()
                                             .child(src.name.clone()),
                                     )
                                     .when(src.has_public_key, |el| {
-                                        el.child(badge_pill(
+                                        el.child(render_pill(
                                             "Ed25519",
                                             palette.ok,
                                             palette.ok.opacity(0.14),
@@ -1494,7 +1887,7 @@ impl ModsPanel {
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
+                                    .gap_1p5()
                                     .child(
                                         Switch::new(SharedString::from(format!(
                                             "mod-src-toggle-{}",
@@ -1549,29 +1942,49 @@ impl ModsPanel {
     ) -> impl IntoElement {
         let env = self.runtime_env.as_ref();
         div()
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_5()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair)
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
             .flex_col()
-            .gap_2()
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_xs()
+                    .gap_2()
+                    .text_sm()
                     .font_semibold()
-                    .child(Icon::new(IconName::Shield).size(px(14.)))
-                    .child("Runtime & Sandbox"),
+                    .child(Icon::new(IconName::Shield).size(px(15.)))
+                    .child("OS Sandbox & uv Runtime"),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(palette.fg3)
-                    .child(format!("Mods Dir: {mods_root}")),
+                    .p_2p5()
+                    .rounded(px(RADIUS_XS))
+                    .bg(palette.ground)
+                    .border_1()
+                    .border_color(palette.hair_soft)
+                    .flex()
+                    .flex_col()
+                    .gap_0p5()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(palette.fg2)
+                            .child("Mods Directory"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_xs()
+                            .text_color(palette.fg3)
+                            .child(mods_root.to_owned()),
+                    ),
             )
             .child(match env {
                 Some(rt) => {
@@ -1584,14 +1997,14 @@ impl ModsPanel {
                     div()
                         .flex()
                         .flex_col()
-                        .gap_1p5()
+                        .gap_2p5()
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .gap_1()
-                                .child(badge_pill(
+                                .gap_1p5()
+                                .child(render_pill(
                                     format!("Sandbox: {}", rt.sandbox_backend),
                                     if rt.sandbox_enforced {
                                         palette.ok
@@ -1604,7 +2017,7 @@ impl ModsPanel {
                                         palette.warn.opacity(0.14)
                                     },
                                 ))
-                                .child(badge_pill(
+                                .child(render_pill(
                                     if rt.uv.available {
                                         format!("uv: {uv_source}")
                                     } else {
@@ -1659,6 +2072,36 @@ impl ModsPanel {
     }
 }
 
+fn render_op_badges(
+    op: &ModOperationSummaryDto,
+    read_only_bundled: bool,
+    palette: &MeraPalette,
+) -> Vec<gpui_kit::AnyElement> {
+    let mut badges = Vec::new();
+    if !read_only_bundled && op.recommended_for_agent {
+        badges.push(render_pill("recommended", palette.fg2, palette.tile).into_any_element());
+    }
+    if op.read_only {
+        badges.push(render_pill("read-only", palette.fg2, palette.tile).into_any_element());
+    }
+    if op.destructive {
+        badges.push(
+            render_pill("destructive", palette.err, palette.err.opacity(0.14)).into_any_element(),
+        );
+    }
+    if op.open_world {
+        badges.push(
+            render_pill("open-world", palette.warn, palette.warn.opacity(0.14)).into_any_element(),
+        );
+    }
+    if op.uses_host_path {
+        badges.push(
+            render_pill("host-path", palette.warn, palette.warn.opacity(0.14)).into_any_element(),
+        );
+    }
+    badges
+}
+
 fn trust_badge(
     entry: &ModEntryDto,
     palette: &MeraPalette,
@@ -1683,21 +2126,6 @@ fn trust_badge(
             ("Local Dev Folder", palette.warn, palette.warn.opacity(0.14))
         }
     }
-}
-
-fn badge_pill(
-    label: impl Into<SharedString>,
-    fg: gpui_kit::Hsla,
-    bg: gpui_kit::Hsla,
-) -> impl IntoElement {
-    div()
-        .px_1p5()
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(bg)
-        .text_xs()
-        .text_color(fg)
-        .child(label.into())
 }
 
 fn format_source_label(source: &ModSourceDto) -> String {
@@ -1737,12 +2165,4 @@ fn format_permission_lines(
         lines.push("No elevated permissions declared".to_owned());
     }
     lines
-}
-
-fn short_hash(hex: &str) -> String {
-    if hex.len() > 20 {
-        format!("{}…{}", &hex[..12], &hex[hex.len() - 6..])
-    } else {
-        hex.to_owned()
-    }
 }

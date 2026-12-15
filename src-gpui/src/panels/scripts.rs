@@ -14,10 +14,11 @@ use mera_app_host::dto::{ModRuntimeEnvironmentDto, ScriptApprovalsSnapshotDto};
 use mera_app_host::mod_manager::UvSource;
 use mera_app_host::{ApprovedScriptRecord, OnlinePrepareReview, ScriptApprovalReview};
 
+use crate::panels::{render_pill, render_status_banner};
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_XS};
 
-/// Right dock panel displaying project script approvals, pending HITL reviews, and sandbox status.
+/// Full-page panel displaying project script approvals, pending HITL reviews, and sandbox status.
 pub struct ScriptsPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
@@ -245,112 +246,151 @@ impl Render for ScriptsPanel {
             .size_full()
             .bg(palette.ground)
             .overflow_y_scrollbar()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .p_3()
             .text_color(palette.fg)
-            // Top bar
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_1p5()
-                            .text_xs()
-                            .font_semibold()
-                            .child(Icon::new(IconName::Terminal).size(px(14.)))
-                            .child("Scripts")
-                            .child(pill(project_id, palette.fg2, palette.tile)),
-                    )
-                    .child(
-                        Button::new("scripts-refresh-btn")
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .tooltip("Refresh script approvals and sandbox status")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload(cx);
-                            })),
-                    ),
-            )
-            // Status banner
-            .when_some(self.status_msg.clone(), |el, msg| {
-                el.child(
+                div().w_full().flex().justify_center().child(
                     div()
-                        .px_2()
-                        .py_1p5()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.tile)
+                        .w_full()
+                        .max_w(px(896.))
+                        .px(px(32.))
+                        .py(px(28.))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap_2()
-                        .child(div().flex_1().text_xs().text_color(palette.fg2).child(msg))
+                        .flex_col()
+                        .gap_5()
+                        // Top page header
                         .child(
-                            Button::new("scripts-dismiss-status")
-                                .xsmall()
-                                .ghost()
-                                .icon(Icon::new(IconName::X))
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            div()
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2p5()
+                                                .child(
+                                                    div()
+                                                        .text_xl()
+                                                        .font_semibold()
+                                                        .text_color(palette.fg)
+                                                        .child("Scripts"),
+                                                )
+                                                .child(render_pill(
+                                                    project_id,
+                                                    palette.fg2,
+                                                    palette.tile,
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg2)
+                                                .child("Review sandboxed Python script execution requests, dependency prepares, and saved approvals."),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("scripts-refresh-btn")
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label("Refresh")
+                                        .tooltip("Refresh script approvals and sandbox status")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reload(cx);
+                                        })),
+                                ),
+                        )
+                        // Feedback status banner
+                        .when_some(self.status_msg.clone(), |el, msg| {
+                            el.child(render_status_banner(
+                                "scripts-dismiss-status",
+                                msg,
+                                &palette,
+                                cx.listener(|this, _, _, cx| {
                                     this.status_msg = None;
                                     cx.notify();
-                                })),
+                                }),
+                            ))
+                        })
+                        // Sandbox & Interpreter Status Banner
+                        .child(self.render_status_card(&palette))
+                        // Pending Reviews Section
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(palette.fg)
+                                                .child("Pending Reviews"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg3)
+                                                .child(format!("{pending_count} pending")),
+                                        ),
+                                )
+                                .when(self.loading && self.snapshot.is_none(), |el| {
+                                    el.child(empty_box("Loading script approvals…", &palette))
+                                })
+                                .when(self.snapshot.is_some() && pending_count == 0, |el| {
+                                    el.child(empty_box(
+                                        "No pending script execution or dependency prepare requests.",
+                                        &palette,
+                                    ))
+                                })
+                                .children(online_cards)
+                                .children(exec_cards),
+                        )
+                        // Approved Scripts Section
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap_3()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            div()
+                                                .text_sm()
+                                                .font_semibold()
+                                                .text_color(palette.fg)
+                                                .child("Approved Scripts"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg3)
+                                                .child(format!("{approved_count} saved")),
+                                        ),
+                                )
+                                .when(self.snapshot.is_some() && approved_count == 0, |el| {
+                                    el.child(empty_box(
+                                        "No approved script digests saved for this project.",
+                                        &palette,
+                                    ))
+                                })
+                                .children(approved_cards),
                         ),
-                )
-            })
-            // Sandbox & Interpreter Status Card
-            .child(self.render_status_card(&palette))
-            // Pending Reviews Section
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.fg2)
-                            .child(format!("Pending Reviews ({pending_count})")),
-                    )
-                    .when(self.loading && self.snapshot.is_none(), |el| {
-                        el.child(empty_box("Loading script approvals…", &palette))
-                    })
-                    .when(self.snapshot.is_some() && pending_count == 0, |el| {
-                        el.child(empty_box(
-                            "No pending script execution or dependency prepare requests.",
-                            &palette,
-                        ))
-                    })
-                    .children(online_cards)
-                    .children(exec_cards),
-            )
-            // Approved Scripts Section
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_xs()
-                            .font_semibold()
-                            .text_color(palette.fg2)
-                            .child(format!("Approved Scripts ({approved_count})")),
-                    )
-                    .when(self.snapshot.is_some() && approved_count == 0, |el| {
-                        el.child(empty_box(
-                            "No approved script digests saved for this project.",
-                            &palette,
-                        ))
-                    })
-                    .children(approved_cards),
+                ),
             )
     }
 }
@@ -361,61 +401,79 @@ impl ScriptsPanel {
         let rt = self.runtime_env.as_ref();
 
         div()
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_4()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair)
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
-            .flex_col()
-            .gap_1p5()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap_4()
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap_1p5()
-                    .text_xs()
-                    .font_semibold()
-                    .child(Icon::new(IconName::Shield).size(px(14.)))
-                    .child("Sandbox & Interpreter"),
-            )
-            .child(match snap {
-                Some(s) => div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
+                    .gap_3()
                     .child(
                         div()
-                            .text_color(if s.sandbox_enforced {
-                                palette.ok
-                            } else {
-                                palette.warn
+                            .w(px(36.))
+                            .h(px(36.))
+                            .rounded(px(10.))
+                            .bg(palette.tile)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(match snap {
+                                Some(s) if s.sandbox_enforced => palette.ok,
+                                Some(_) => palette.warn,
+                                None => palette.fg3,
                             })
                             .child(
-                                Icon::new(if s.sandbox_enforced {
-                                    IconName::ShieldCheck
-                                } else {
-                                    IconName::ShieldAlert
+                                Icon::new(match snap {
+                                    Some(s) if s.sandbox_enforced => IconName::ShieldCheck,
+                                    Some(_) => IconName::ShieldAlert,
+                                    None => IconName::Shield,
                                 })
-                                .size(px(13.)),
+                                .size(px(16.)),
                             ),
                     )
-                    .child(div().text_xs().text_color(palette.fg2).child(format!(
-                        "ScriptStep: {} ({})",
-                        s.sandbox_backend,
-                        if s.sandbox_enforced {
-                            "enforced"
-                        } else {
-                            "fallback"
-                        }
-                    )))
-                    .into_any_element(),
-                None => div()
-                    .text_xs()
-                    .text_color(palette.fg3)
-                    .child("Checking sandbox backend…")
-                    .into_any_element(),
-            })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_semibold()
+                                    .text_color(palette.fg)
+                                    .child("ScriptStep OS Sandbox & uv Runtime"),
+                            )
+                            .child(match snap {
+                                Some(s) => div()
+                                    .text_xs()
+                                    .text_color(palette.fg2)
+                                    .child(format!(
+                                        "Backend: {} ({})",
+                                        s.sandbox_backend,
+                                        if s.sandbox_enforced {
+                                            "enforced"
+                                        } else {
+                                            "fallback"
+                                        }
+                                    ))
+                                    .into_any_element(),
+                                None => div()
+                                    .text_xs()
+                                    .text_color(palette.fg3)
+                                    .child("Checking sandbox backend…")
+                                    .into_any_element(),
+                            }),
+                    ),
+            )
             .when_some(rt, |el, runtime| {
                 let uv_label = match runtime.uv.source {
                     UvSource::EnvOverride => "uv: env override",
@@ -426,10 +484,10 @@ impl ScriptsPanel {
                 el.child(
                     div()
                         .flex()
-                        .flex_wrap()
-                        .items_center()
+                        .flex_col()
+                        .items_end()
                         .gap_1()
-                        .child(pill(
+                        .child(render_pill(
                             uv_label,
                             if runtime.uv.available {
                                 palette.ok
@@ -445,6 +503,7 @@ impl ScriptsPanel {
                         .when_some(runtime.uv.path.clone(), |el, path| {
                             el.child(
                                 div()
+                                    .max_w(px(320.))
                                     .truncate()
                                     .text_xs()
                                     .text_color(palette.fg3)
@@ -473,43 +532,99 @@ impl ScriptsPanel {
 
         div()
             .id(SharedString::from(format!("script-online-{env_hash}")))
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_4()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.warn.opacity(0.5))
+            .border_color(palette.warn.opacity(0.45))
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
             .flex_col()
-            .gap_1p5()
+            .gap_3()
             .child(
                 div()
                     .flex()
-                    .flex_wrap()
                     .items_center()
-                    .gap_1()
+                    .justify_between()
+                    .gap_4()
                     .child(
                         div()
-                            .text_color(palette.warn)
-                            .child(Icon::new(IconName::Globe).size(px(13.))),
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_color(palette.warn)
+                                            .child(Icon::new(IconName::Globe).size(px(14.))),
+                                    )
+                                    .child(div().text_sm().font_semibold().child("Online Prepare"))
+                                    .child(render_pill(
+                                        short_digest(&env_hash),
+                                        palette.fg2,
+                                        palette.tile,
+                                    ))
+                                    .when(review.allow_source_build, |el| {
+                                        el.child(render_pill(
+                                            "source build",
+                                            palette.warn,
+                                            palette.warn.opacity(0.14),
+                                        ))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(palette.fg2).child(format!(
+                                "Python {python_label}{}",
+                                if review.no_build {
+                                    " · wheel-only"
+                                } else {
+                                    ""
+                                }
+                            ))),
                     )
-                    .child(div().text_xs().font_semibold().child("Online Prepare"))
-                    .child(pill(short_digest(&env_hash), palette.fg2, palette.tile))
-                    .when(review.allow_source_build, |el| {
-                        el.child(pill(
-                            "source build",
-                            palette.warn,
-                            palette.warn.opacity(0.14),
-                        ))
-                    }),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "online-dismiss-{env_hash}"
+                                )))
+                                .small()
+                                .ghost()
+                                .label("Dismiss")
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.dismiss_online_prepare(hash_dismiss.clone(), cx);
+                                    },
+                                )),
+                            )
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "online-approve-{env_hash}"
+                                )))
+                                .small()
+                                .primary()
+                                .icon(Icon::new(IconName::Check))
+                                .label("Approve Once")
+                                .disabled(busy)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.approve_online_prepare(hash_approve.clone(), cx);
+                                    },
+                                )),
+                            ),
+                    ),
             )
-            .child(div().text_xs().text_color(palette.fg2).child(format!(
-                "Python {python_label}{}",
-                if review.no_build {
-                    " · wheel-only"
-                } else {
-                    ""
-                }
-            )))
             .child(render_deps_row(&review.dependencies, palette))
             .when(review.missing_uv || review.missing_managed_python, |el| {
                 let mut notices = Vec::new();
@@ -526,33 +641,6 @@ impl ScriptsPanel {
                         .child(format!("Will bootstrap: {}", notices.join(", "))),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_1p5()
-                    .child(
-                        Button::new(SharedString::from(format!("online-dismiss-{env_hash}")))
-                            .xsmall()
-                            .ghost()
-                            .label("Dismiss")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dismiss_online_prepare(hash_dismiss.clone(), cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("online-approve-{env_hash}")))
-                            .xsmall()
-                            .primary()
-                            .icon(Icon::new(IconName::Check))
-                            .label("Approve Once")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.approve_online_prepare(hash_approve.clone(), cx);
-                            })),
-                    ),
-            )
     }
 
     fn render_exec_review_card(
@@ -575,83 +663,93 @@ impl ScriptsPanel {
 
         div()
             .id(SharedString::from(format!("script-exec-{digest}")))
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_4()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.warn.opacity(0.5))
+            .border_color(palette.warn.opacity(0.45))
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
             .flex_col()
-            .gap_1p5()
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        div()
-                            .text_color(palette.warn)
-                            .child(Icon::new(IconName::Terminal).size(px(13.))),
-                    )
-                    .child(div().text_xs().font_semibold().child("Execution"))
-                    .child(pill(short_digest(&digest), palette.fg2, palette.tile))
-                    .when(review.allow_source_build, |el| {
-                        el.child(pill(
-                            "source build",
-                            palette.warn,
-                            palette.warn.opacity(0.14),
-                        ))
-                    }),
-            )
-            .child(div().text_xs().text_color(palette.fg2).child(format!(
-                "Python {python_label} · {}",
-                if review.offline_sandbox {
-                    "offline sandbox"
-                } else {
-                    "unsandboxed"
-                }
-            )))
-            .child(render_deps_row(&review.dependencies, palette))
-            .when_some(review.lock_sha256.clone(), |el, lock| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(palette.fg3)
-                        .child(format!("Lock: {}", short_digest(&lock))),
-                )
-            })
+            .gap_3()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap_1p5()
+                    .gap_4()
                     .child(
-                        Button::new(SharedString::from(format!("exec-code-toggle-{digest}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::Code))
-                            .label(if show_code {
-                                "Hide Code"
-                            } else {
-                                "Inspect Code"
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !this.expanded_code_digests.remove(&digest_toggle) {
-                                    this.expanded_code_digests.insert(digest_toggle.clone());
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_color(palette.warn)
+                                            .child(Icon::new(IconName::Terminal).size(px(14.))),
+                                    )
+                                    .child(div().text_sm().font_semibold().child("Execution"))
+                                    .child(render_pill(
+                                        short_digest(&digest),
+                                        palette.fg2,
+                                        palette.tile,
+                                    ))
+                                    .when(review.allow_source_build, |el| {
+                                        el.child(render_pill(
+                                            "source build",
+                                            palette.warn,
+                                            palette.warn.opacity(0.14),
+                                        ))
+                                    }),
+                            )
+                            .child(div().text_xs().text_color(palette.fg2).child(format!(
+                                "Python {python_label} · {}",
+                                if review.offline_sandbox {
+                                    "offline sandbox"
+                                } else {
+                                    "unsandboxed"
                                 }
-                                cx.notify();
-                            })),
+                            ))),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_1()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new(SharedString::from(format!(
+                                    "exec-code-toggle-{digest}"
+                                )))
+                                .small()
+                                .ghost()
+                                .icon(Icon::new(IconName::Code))
+                                .label(if show_code {
+                                    "Hide Code"
+                                } else {
+                                    "Inspect Code"
+                                })
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        if !this.expanded_code_digests.remove(&digest_toggle) {
+                                            this.expanded_code_digests
+                                                .insert(digest_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
                             .child(
                                 Button::new(SharedString::from(format!("exec-dismiss-{digest}")))
-                                    .xsmall()
+                                    .small()
                                     .ghost()
                                     .label("Dismiss")
                                     .disabled(busy)
@@ -661,7 +759,7 @@ impl ScriptsPanel {
                             )
                             .child(
                                 Button::new(SharedString::from(format!("exec-approve-{digest}")))
-                                    .xsmall()
+                                    .small()
                                     .primary()
                                     .icon(Icon::new(IconName::Check))
                                     .label("Approve")
@@ -672,17 +770,26 @@ impl ScriptsPanel {
                             ),
                     ),
             )
+            .child(render_deps_row(&review.dependencies, palette))
+            .when_some(review.lock_sha256.clone(), |el, lock| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(palette.fg3)
+                        .child(format!("Lock: {}", short_digest(&lock))),
+                )
+            })
             .when(show_code, |el| {
                 el.child(
                     div()
                         .id(SharedString::from(format!("exec-code-body-{digest}")))
-                        .max_h(px(180.))
+                        .max_h(px(220.))
                         .overflow_y_scrollbar()
-                        .p_2()
+                        .p_3()
                         .rounded(px(RADIUS_XS))
                         .bg(palette.ground)
                         .border_1()
-                        .border_color(palette.hair_strong)
+                        .border_color(palette.hair)
                         .text_xs()
                         .text_color(palette.fg)
                         .child(review.code),
@@ -702,93 +809,82 @@ impl ScriptsPanel {
 
         div()
             .id(SharedString::from(format!("script-approved-{digest}")))
-            .p_2p5()
-            .rounded(px(RADIUS_SM))
+            .p_4()
+            .rounded(px(RADIUS_LG))
             .border_1()
-            .border_color(palette.hair_strong)
+            .border_color(palette.hair)
             .bg(palette.surface)
+            .shadow_xs()
             .flex()
-            .flex_col()
-            .gap_1p5()
+            .items_center()
+            .justify_between()
+            .gap_4()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
                     .gap_2()
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap_1()
-                            .child(pill(
+                            .gap_1p5()
+                            .child(render_pill(
                                 short_digest(&digest),
                                 palette.ok,
                                 palette.ok.opacity(0.14),
                             ))
                             .when(!record.python.is_empty(), |el| {
-                                el.child(pill(
+                                el.child(render_pill(
                                     format!("Python {}", record.python),
                                     palette.fg2,
                                     palette.tile,
                                 ))
                             })
                             .when(record.allow_source_build, |el| {
-                                el.child(pill(
+                                el.child(render_pill(
                                     "source build",
                                     palette.warn,
                                     palette.warn.opacity(0.14),
                                 ))
                             }),
                     )
+                    .child(render_deps_row(&record.dependencies, palette))
                     .child(
-                        Button::new(SharedString::from(format!("script-revoke-{digest}")))
-                            .xsmall()
-                            .ghost()
-                            .icon(Icon::new(IconName::Trash))
-                            .label("Revoke")
-                            .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.revoke_execution(digest_revoke.clone(), cx);
-                            })),
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg3)
+                            .child(format!("Approved: {}", record.approved_at)),
                     ),
             )
-            .child(render_deps_row(&record.dependencies, palette))
             .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.fg3)
-                    .child(format!("Approved: {}", record.approved_at)),
+                Button::new(SharedString::from(format!("script-revoke-{digest}")))
+                    .small()
+                    .ghost()
+                    .icon(Icon::new(IconName::Trash))
+                    .label("Revoke")
+                    .disabled(busy)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.revoke_execution(digest_revoke.clone(), cx);
+                    })),
             )
     }
 }
 
 fn empty_box(text: &'static str, palette: &MeraPalette) -> impl IntoElement {
     div()
-        .p_2p5()
-        .rounded(px(RADIUS_SM))
+        .p_4()
+        .rounded(px(RADIUS_LG))
         .border_1()
-        .border_color(palette.hair_strong)
+        .border_color(palette.hair)
         .bg(palette.surface)
+        .shadow_xs()
         .text_xs()
-        .text_color(palette.fg3)
+        .text_color(palette.fg2)
         .child(text)
-}
-
-fn pill(
-    label: impl Into<SharedString>,
-    fg: gpui_kit::Hsla,
-    bg: gpui_kit::Hsla,
-) -> impl IntoElement {
-    div()
-        .px_1p5()
-        .py(px(1.))
-        .rounded(px(4.))
-        .bg(bg)
-        .text_xs()
-        .text_color(fg)
-        .child(label.into())
 }
 
 fn render_deps_row(deps: &[String], palette: &MeraPalette) -> impl IntoElement {
@@ -802,10 +898,10 @@ fn render_deps_row(deps: &[String], palette: &MeraPalette) -> impl IntoElement {
     div()
         .flex()
         .flex_wrap()
-        .gap_1()
+        .gap_1p5()
         .children(
             deps.iter()
-                .map(|dep| pill(dep.clone(), palette.fg2, palette.tile)),
+                .map(|dep| render_pill(dep.clone(), palette.fg2, palette.tile)),
         )
         .into_any_element()
 }

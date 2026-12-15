@@ -5,7 +5,7 @@ use std::sync::Arc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::Scrollbar;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
     ActiveTheme as _, Icon, Sizable as _, StyledExt as _, VirtualListScrollHandle, v_virtual_list,
 };
@@ -19,34 +19,20 @@ use mera_core::model::AssetId;
 
 use crate::bridge::ProjectAssetItem;
 use crate::canvas::BoardCanvasPanel;
-use crate::panels::{canvas_place_coords, format_bytes, media_icon_for_type};
+use crate::panels::{
+    MediaFilter, canvas_place_coords, format_bytes, friendly_media_label, media_icon_for_type,
+    render_filter_pill, render_pill, render_status_banner,
+};
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum AssetMediaFilter {
-    All,
-    Images,
-    Text,
-    Other,
+enum AssetsViewMode {
+    Grid,
+    List,
 }
 
-impl AssetMediaFilter {
-    fn matches(self, media_type: &str) -> bool {
-        match self {
-            Self::All => true,
-            Self::Images => media_type.starts_with("image/"),
-            Self::Text => media_type.starts_with("text/") || media_type == "application/json",
-            Self::Other => {
-                !media_type.starts_with("image/")
-                    && !media_type.starts_with("text/")
-                    && media_type != "application/json"
-            }
-        }
-    }
-}
-
-/// Left dock panel for browsing, importing, and placing project assets onto the Board.
+/// Full-page panel for browsing, importing, and placing project assets onto the Board.
 pub struct AssetsPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
@@ -54,7 +40,9 @@ pub struct AssetsPanel {
     search_input: Entity<InputState>,
     path_input: Entity<InputState>,
     scroll_handle: VirtualListScrollHandle,
-    filter: AssetMediaFilter,
+    filter: MediaFilter,
+    view_mode: AssetsViewMode,
+    show_path_bar: bool,
     assets: Vec<ProjectAssetItem>,
     last_asset_epoch: u64,
     last_project_epoch: u64,
@@ -110,7 +98,9 @@ impl AssetsPanel {
             search_input,
             path_input,
             scroll_handle: VirtualListScrollHandle::new(),
-            filter: AssetMediaFilter::All,
+            filter: MediaFilter::All,
+            view_mode: AssetsViewMode::Grid,
+            show_path_bar: false,
             assets: Vec::new(),
             last_asset_epoch: 0,
             last_project_epoch: 0,
@@ -236,6 +226,13 @@ impl AssetsPanel {
             .collect()
     }
 
+    fn count_for_filter(&self, filter: MediaFilter) -> usize {
+        self.assets
+            .iter()
+            .filter(|item| filter.matches(&item.media_type))
+            .count()
+    }
+
     fn place_asset(&self, asset_id_str: &str, cx: &mut Context<Self>) {
         let Ok(asset_id) = AssetId::try_new(asset_id_str) else {
             return;
@@ -257,124 +254,446 @@ impl Render for AssetsPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
         let filtered = self.filtered_assets(cx);
-        let item_sizes = Rc::new(vec![size(px(260.), px(64.)); filtered.len()]);
         let total = self.assets.len();
-        let shown = filtered.len();
 
-        let filter_chip = |id: &'static str, label: &'static str, target: AssetMediaFilter| {
-            let active = self.filter == target;
-            Button::new(id)
-                .xsmall()
-                .when_else(active, |b| b.primary(), |b| b.ghost())
-                .label(label)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.filter = target;
-                    cx.notify();
-                }))
-        };
+        let filter_pills: Vec<_> = MediaFilter::ALL
+            .into_iter()
+            .map(|f| {
+                let count = self.count_for_filter(f);
+                let selected = self.filter == f;
+                render_filter_pill(
+                    SharedString::from(format!("asset-f-{}", f.label())),
+                    f.label(),
+                    count,
+                    selected,
+                    &palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.filter = f;
+                        cx.notify();
+                    }),
+                )
+            })
+            .collect();
+
+        let is_grid = self.view_mode == AssetsViewMode::Grid;
 
         div()
             .size_full()
             .bg(palette.ground)
+            .px(px(28.))
+            .py(px(20.))
             .flex()
             .flex_col()
-            .gap_2p5()
-            .p_3()
+            .gap_4()
             .text_color(palette.fg)
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap_2()
-                    .child(
-                        Button::new("assets-import-btn")
-                            .small()
-                            .primary()
-                            .icon(Icon::new(IconName::Upload))
-                            .label("Import Files…")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_via_picker(cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("assets-refresh-btn")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .tooltip("Refresh project assets")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload_assets(cx);
-                            })),
-                    ),
-            )
-            .child(Input::new(&self.path_input))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().flex_1().child(Input::new(&self.search_input))),
-            )
+            // Top horizontal toolbar
             .child(
                 div()
                     .flex()
                     .flex_wrap()
-                    .gap_1()
-                    .child(filter_chip("asset-f-all", "All", AssetMediaFilter::All))
-                    .child(filter_chip(
-                        "asset-f-img",
-                        "Images",
-                        AssetMediaFilter::Images,
-                    ))
-                    .child(filter_chip("asset-f-txt", "Text", AssetMediaFilter::Text))
-                    .child(filter_chip(
-                        "asset-f-other",
-                        "Other",
-                        AssetMediaFilter::Other,
-                    )),
+                    .items_center()
+                    .gap_3()
+                    // Rounded search pill
+                    .child(
+                        div()
+                            .w(px(240.))
+                            .h(px(32.))
+                            .px_3()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(palette.hair_strong)
+                            .bg(palette.surface)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Icon::new(IconName::Search)
+                                    .size(px(14.))
+                                    .text_color(palette.fg3),
+                            )
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&self.search_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .cleanable(true)
+                                        .small(),
+                                ),
+                            ),
+                    )
+                    // Media filter pills
+                    .child(div().flex().items_center().gap_1p5().children(filter_pills))
+                    // Right-aligned view toggle & import actions
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            // Grid / List view toggle
+                            .child(
+                                div()
+                                    .p(px(2.))
+                                    .rounded(px(RADIUS_SM))
+                                    .border_1()
+                                    .border_color(palette.hair)
+                                    .bg(palette.tile)
+                                    .flex()
+                                    .items_center()
+                                    .gap_0p5()
+                                    .child(
+                                        div()
+                                            .id("assets-view-grid-btn")
+                                            .w(px(26.))
+                                            .h(px(24.))
+                                            .rounded(px(RADIUS_XS))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(is_grid, |el| {
+                                                el.bg(palette.surface)
+                                                    .text_color(palette.fg)
+                                                    .shadow_xs()
+                                            })
+                                            .when(!is_grid, |el| {
+                                                el.text_color(palette.fg3)
+                                                    .hover(|s| s.text_color(palette.fg))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = AssetsViewMode::Grid;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::LayoutGrid).size(px(14.))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("assets-view-list-btn")
+                                            .w(px(26.))
+                                            .h(px(24.))
+                                            .rounded(px(RADIUS_XS))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .when(!is_grid, |el| {
+                                                el.bg(palette.surface)
+                                                    .text_color(palette.fg)
+                                                    .shadow_xs()
+                                            })
+                                            .when(is_grid, |el| {
+                                                el.text_color(palette.fg3)
+                                                    .hover(|s| s.text_color(palette.fg))
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.view_mode = AssetsViewMode::List;
+                                                cx.notify();
+                                            }))
+                                            .child(Icon::new(IconName::List).size(px(14.))),
+                                    ),
+                            )
+                            .child(
+                                Button::new("assets-import-btn")
+                                    .small()
+                                    .secondary()
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::Upload))
+                                    .label("Import Files")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_via_picker(cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("assets-toggle-path-btn")
+                                    .small()
+                                    .when_else(self.show_path_bar, |b| b.secondary(), |b| b.ghost())
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::ExternalLink))
+                                    .tooltip("Paste file path to import")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_path_bar = !this.show_path_bar;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("assets-refresh-btn")
+                                    .small()
+                                    .ghost()
+                                    .rounded(px(9999.))
+                                    .icon(Icon::new(IconName::RefreshCw))
+                                    .tooltip("Refresh project assets")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.reload_assets(cx);
+                                    })),
+                            ),
+                    ),
             )
-            .when_some(self.status_msg.clone(), |el, msg| {
+            // Optional inline path-paste bar
+            .when(self.show_path_bar, |el| {
                 el.child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.tile)
-                        .text_xs()
-                        .text_color(palette.fg2)
-                        .child(msg),
+                        .p_2()
+                        .rounded(px(RADIUS_SM))
+                        .border_1()
+                        .border_color(palette.hair)
+                        .bg(palette.surface)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(div().flex_1().min_w_0().child(Input::new(&self.path_input)))
+                        .child(
+                            Button::new("assets-import-path-submit")
+                                .small()
+                                .secondary()
+                                .label("Import Path")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.import_from_path_input(window, cx);
+                                })),
+                        ),
                 )
             })
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.fg2)
-                    .border_b_1()
-                    .border_color(palette.hair_strong)
-                    .pb_1()
-                    .child(if self.loading {
-                        "Loading project assets…".to_owned()
-                    } else {
-                        format!("Project Assets ({shown}/{total}) · drag or click Place")
+            // Status banner
+            .when_some(self.status_msg.clone(), |el, msg| {
+                el.child(render_status_banner(
+                    "assets-dismiss-status",
+                    msg,
+                    &palette,
+                    cx.listener(|this, _, _, cx| {
+                        this.status_msg = None;
+                        cx.notify();
                     }),
-            )
-            .child(if filtered.is_empty() {
+                ))
+            })
+            // Main content
+            .child(if self.loading && total == 0 {
                 div()
                     .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
                     .text_xs()
-                    .text_color(palette.fg3)
-                    .child(if total == 0 {
-                        "No project assets yet. Import files above."
-                    } else {
-                        "No assets match the current filter."
-                    })
+                    .text_color(palette.fg2)
+                    .child("Loading project assets…")
                     .into_any_element()
+            } else if filtered.is_empty() {
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .w(px(40.))
+                            .h(px(40.))
+                            .rounded(px(12.))
+                            .bg(palette.tile)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.fg3)
+                            .child(Icon::new(IconName::Images).size(px(18.))),
+                    )
+                    .child(div().text_sm().font_medium().text_color(palette.fg).child(
+                        if total == 0 {
+                            "No project assets yet"
+                        } else {
+                            "No matching assets"
+                        },
+                    ))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(palette.fg2)
+                            .child(if total == 0 {
+                                "Import files above to add media and documents to this project."
+                            } else {
+                                "Try clearing your search or selecting a different media filter."
+                            }),
+                    )
+                    .into_any_element()
+            } else if is_grid {
+                self.render_grid(filtered, &palette, cx).into_any_element()
             } else {
-                let rows = Rc::new(filtered);
+                self.render_list(filtered, &palette, cx).into_any_element()
+            })
+    }
+}
+
+impl AssetsPanel {
+    fn render_grid(
+        &self,
+        filtered: Vec<ProjectAssetItem>,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .id("assets-grid-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_4()
+                    .pb_4()
+                    .children(filtered.into_iter().map(|asset| {
+                        let id_for_place = asset.id.clone();
+                        let media_label = friendly_media_label(&asset.media_type);
+                        let drag_payload =
+                            AssetId::try_new(&asset.id)
+                                .ok()
+                                .map(|aid| DraggedWorkbenchItem {
+                                    kind: DraggedItemKind::ProjectAsset(aid),
+                                    label: asset.name.clone(),
+                                });
+
+                        let card = div()
+                            .id(SharedString::from(format!("asset-card-{}", asset.id)))
+                            .w(px(248.))
+                            .rounded(px(RADIUS_LG))
+                            .border_1()
+                            .border_color(palette.hair)
+                            .bg(palette.surface)
+                            .shadow_xs()
+                            .overflow_hidden()
+                            .hover(|s| s.border_color(palette.accent_line))
+                            .flex()
+                            .flex_col()
+                            // Preview tile
+                            .child(
+                                div()
+                                    .relative()
+                                    .h(px(120.))
+                                    .w_full()
+                                    .bg(palette.tile)
+                                    .border_b_1()
+                                    .border_color(palette.hair_soft)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .h(px(44.))
+                                            .rounded(px(10.))
+                                            .bg(palette.surface)
+                                            .border_1()
+                                            .border_color(palette.hair)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(palette.fg2)
+                                            .child(
+                                                Icon::new(media_icon_for_type(&asset.media_type))
+                                                    .size(px(20.)),
+                                            ),
+                                    )
+                                    .child(div().absolute().top(px(8.)).right(px(8.)).child(
+                                        render_pill(
+                                            media_label.clone(),
+                                            palette.fg2,
+                                            palette.surface,
+                                        ),
+                                    )),
+                            )
+                            // Card footer info
+                            .child(
+                                div()
+                                    .p_3()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_semibold()
+                                            .text_color(palette.fg)
+                                            .child(asset.name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.fg3)
+                                                    .child(format_bytes(asset.size)),
+                                            )
+                                            .child(
+                                                Button::new(SharedString::from(format!(
+                                                    "asset-grid-place-{}",
+                                                    asset.id
+                                                )))
+                                                .xsmall()
+                                                .secondary()
+                                                .rounded(px(9999.))
+                                                .icon(Icon::new(IconName::Plus))
+                                                .label("Place")
+                                                .on_click(this_place_listener(cx, id_for_place)),
+                                            ),
+                                    ),
+                            );
+
+                        if let Some(payload) = drag_payload {
+                            let label = payload.label.clone();
+                            card.on_drag(payload, move |_, _, _, cx| {
+                                cx.new(|_| DragItemPreview::new(label.clone()))
+                            })
+                            .into_any_element()
+                        } else {
+                            card.into_any_element()
+                        }
+                    })),
+            )
+    }
+
+    fn render_list(
+        &self,
+        filtered: Vec<ProjectAssetItem>,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let item_sizes = Rc::new(vec![size(px(800.), px(46.)); filtered.len()]);
+        let rows = Rc::new(filtered);
+
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .h(px(34.))
+                    .px_3()
+                    .border_b_1()
+                    .border_color(palette.hair)
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .text_xs()
+                    .text_color(palette.fg2)
+                    .child(div().flex_1().min_w_0().child("Name"))
+                    .child(div().w(px(140.)).flex_shrink_0().child("Type"))
+                    .child(div().w(px(100.)).flex_shrink_0().child("Size"))
+                    .child(div().w(px(140.)).flex_shrink_0().child("Origin"))
+                    .child(
+                        div()
+                            .w(px(140.))
+                            .flex_shrink_0()
+                            .text_right()
+                            .child("Actions"),
+                    ),
+            )
+            .child(
                 div()
                     .relative()
                     .flex_1()
@@ -397,69 +716,82 @@ impl Render for AssetsPanel {
                                                     label: asset.name.clone(),
                                                 }
                                             });
+                                        let origin_label = if asset.origin.is_empty() {
+                                            "—".to_owned()
+                                        } else {
+                                            asset.origin.clone()
+                                        };
                                         let base = div()
                                             .id(SharedString::from(format!(
                                                 "asset-row-{}",
                                                 asset.id
                                             )))
                                             .w_full()
-                                            .pb_1p5()
+                                            .h(px(46.))
+                                            .px_3()
+                                            .border_b_1()
+                                            .border_color(palette.hair_soft)
+                                            .hover(|s| s.bg(palette.hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap_3()
                                             .child(
                                                 div()
-                                                    .w_full()
-                                                    .p_2()
-                                                    .rounded(px(RADIUS_SM))
-                                                    .border_1()
-                                                    .border_color(palette.hair_strong)
-                                                    .bg(palette.surface)
-                                                    .hover(|s| s.border_color(palette.accent_line))
+                                                    .flex_1()
+                                                    .min_w_0()
                                                     .flex()
                                                     .items_center()
-                                                    .gap_2()
+                                                    .gap_2p5()
                                                     .child(
-                                                        div()
-                                                            .w(px(30.))
-                                                            .h(px(30.))
-                                                            .flex_shrink_0()
-                                                            .rounded(px(RADIUS_XS))
-                                                            .bg(palette.tile)
-                                                            .text_color(palette.fg2)
-                                                            .flex()
-                                                            .items_center()
-                                                            .justify_center()
-                                                            .child(
-                                                                Icon::new(media_icon_for_type(
-                                                                    &asset.media_type,
-                                                                ))
-                                                                .size(px(15.)),
-                                                            ),
+                                                        Icon::new(media_icon_for_type(
+                                                            &asset.media_type,
+                                                        ))
+                                                        .size(px(15.))
+                                                        .text_color(palette.fg3),
                                                     )
                                                     .child(
                                                         div()
-                                                            .flex_1()
-                                                            .min_w_0()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .font_semibold()
-                                                                    .text_color(palette.fg)
-                                                                    .child(asset.name.clone()),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .truncate()
-                                                                    .text_xs()
-                                                                    .text_color(palette.fg3)
-                                                                    .child(format!(
-                                                                        "{} · {}",
-                                                                        asset.media_type,
-                                                                        format_bytes(asset.size)
-                                                                    )),
-                                                            ),
-                                                    )
+                                                            .truncate()
+                                                            .text_xs()
+                                                            .font_medium()
+                                                            .text_color(palette.fg)
+                                                            .child(asset.name.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(140.))
+                                                    .flex_shrink_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.fg2)
+                                                    .child(friendly_media_label(&asset.media_type)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(100.))
+                                                    .flex_shrink_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.fg2)
+                                                    .child(format_bytes(asset.size)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(140.))
+                                                    .flex_shrink_0()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(palette.fg3)
+                                                    .child(origin_label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .w(px(140.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_end()
                                                     .child(
                                                         Button::new(SharedString::from(format!(
                                                             "asset-place-{}",
@@ -467,7 +799,9 @@ impl Render for AssetsPanel {
                                                         )))
                                                         .xsmall()
                                                         .secondary()
-                                                        .label("Place")
+                                                        .rounded(px(9999.))
+                                                        .icon(Icon::new(IconName::Plus))
+                                                        .label("Place on Canvas")
                                                         .on_click(
                                                             this.store_place_listener(
                                                                 id_for_place,
@@ -493,13 +827,10 @@ impl Render for AssetsPanel {
                         .track_scroll(&self.scroll_handle)
                         .size_full(),
                     )
-                    .child(Scrollbar::vertical(&self.scroll_handle))
-                    .into_any_element()
-            })
+                    .child(Scrollbar::vertical(&self.scroll_handle)),
+            )
     }
-}
 
-impl AssetsPanel {
     fn store_place_listener(
         &self,
         asset_id: String,
@@ -509,4 +840,13 @@ impl AssetsPanel {
             this.place_asset(&asset_id, cx);
         })
     }
+}
+
+fn this_place_listener(
+    cx: &mut Context<AssetsPanel>,
+    asset_id: String,
+) -> impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static {
+    cx.listener(move |this, _, _, cx| {
+        this.place_asset(&asset_id, cx);
+    })
 }

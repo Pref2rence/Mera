@@ -18,11 +18,11 @@ use mera_core::model::CollectionId;
 
 use crate::bridge::{CollectionDetail, ProjectAssetItem};
 use crate::canvas::BoardCanvasPanel;
-use crate::panels::{WhenBg as _, canvas_place_coords};
+use crate::panels::{WhenBg as _, canvas_place_coords, render_pill, render_status_banner};
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
 
-/// Left dock panel for creating, inspecting, and placing Collections onto the Board.
+/// Full-page panel for creating, inspecting, and placing Collections onto the Board.
 pub struct CollectionsPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
@@ -245,295 +245,511 @@ impl Render for CollectionsPanel {
             .cloned()
             .collect();
 
+        let total_count = self.collections.len();
         let inspected = self.inspected_detail.clone();
 
         div()
+            .id("collections-panel-scroll")
             .size_full()
             .bg(palette.ground)
-            .flex()
-            .flex_col()
-            .gap_2p5()
-            .p_3()
+            .overflow_y_scrollbar()
             .text_color(palette.fg)
             .child(
-                div()
-                    .p_2p5()
-                    .rounded(px(RADIUS_SM))
-                    .border_1()
-                    .border_color(palette.hair_strong)
-                    .bg(palette.surface)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1p5()
-                                    .text_xs()
-                                    .font_semibold()
-                                    .child(Icon::new(IconName::Layers).size(px(14.)))
-                                    .child("Create Collection"),
-                            )
-                            .child(div().text_xs().text_color(palette.fg3).child(format!(
-                                "{} asset(s) picked",
-                                self.selected_asset_ids.len()
-                            ))),
-                    )
-                    .child(Input::new(&self.name_input))
-                    .when(!self.project_assets.is_empty(), |el| {
-                        el.child(
-                            div()
-                                .id("col-asset-picker")
-                                .max_h(px(108.))
-                                .overflow_y_scrollbar()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .children(self.project_assets.iter().map(|asset| {
-                                    let aid = asset.id.clone();
-                                    let picked = self.selected_asset_ids.contains(&aid);
-                                    let aid_click = aid.clone();
-                                    div()
-                                        .id(SharedString::from(format!("col-pick-{aid}")))
-                                        .px_2()
-                                        .py_1()
-                                        .rounded(px(RADIUS_XS))
-                                        .border_1()
-                                        .border_color(if picked {
-                                            palette.accent
-                                        } else {
-                                            palette.hair_strong
-                                        })
-                                        .when_bg(picked, palette.accent_tint)
-                                        .when(!picked, |d| d.bg(palette.tile))
-                                        .text_xs()
-                                        .text_color(if picked { palette.fg } else { palette.fg2 })
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if this.selected_asset_ids.contains(&aid_click) {
-                                                this.selected_asset_ids.remove(&aid_click);
-                                            } else {
-                                                this.selected_asset_ids.insert(aid_click.clone());
-                                            }
-                                            cx.notify();
-                                        }))
-                                        .child(asset.name.clone())
-                                })),
-                        )
-                    })
-                    .child(
-                        div().flex().justify_end().child(
-                            Button::new("col-create-btn")
-                                .small()
-                                .primary()
-                                .icon(Icon::new(IconName::Plus))
-                                .label("Create & Place")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.submit_create(window, cx);
-                                })),
-                        ),
-                    ),
-            )
-            .when_some(self.status_msg.clone(), |el, msg| {
-                el.child(
+                div().w_full().flex().justify_center().child(
                     div()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(RADIUS_XS))
-                        .bg(palette.tile)
-                        .text_xs()
-                        .text_color(palette.fg2)
-                        .child(msg),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1p5()
-                    .child(div().flex_1().child(Input::new(&self.search_input)))
-                    .child(
-                        Button::new("col-refresh-btn")
-                            .small()
-                            .ghost()
-                            .icon(Icon::new(IconName::RefreshCw))
-                            .tooltip("Refresh collections")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.reload(cx);
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(palette.fg2)
-                    .border_b_1()
-                    .border_color(palette.hair_strong)
-                    .pb_1()
-                    .child(format!("Collections ({})", filtered.len())),
-            )
-            .child(
-                div()
-                    .id("collections-list")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scrollbar()
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .when(filtered.is_empty(), |el| {
-                        el.child(
+                        .w_full()
+                        .max_w(px(896.))
+                        .px(px(32.))
+                        .py(px(28.))
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        // Page header
+                        .child(
                             div()
-                                .py_4()
-                                .text_xs()
-                                .text_color(palette.fg3)
-                                .child("No collections in this project yet."),
+                                .flex()
+                                .items_start()
+                                .justify_between()
+                                .gap_4()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_1()
+                                        .child(
+                                            div()
+                                                .text_xl()
+                                                .font_semibold()
+                                                .text_color(palette.fg)
+                                                .child("Collections"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(palette.fg2)
+                                                .child("Group project assets into multi-slot collections, inspect slots, and place them onto the canvas."),
+                                        ),
+                                )
+                                .child(
+                                    Button::new("col-refresh-btn")
+                                        .small()
+                                        .ghost()
+                                        .icon(Icon::new(IconName::RefreshCw))
+                                        .label("Refresh")
+                                        .tooltip("Refresh collections")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.reload(cx);
+                                        })),
+                                ),
                         )
-                    })
-                    .children(filtered.into_iter().map(|col| {
-                        let cid = col.id.as_str().to_owned();
-                        let is_inspected = self.inspected_id.as_deref() == Some(&cid);
-                        let cid_inspect = cid.clone();
-                        let cid_place = cid.clone();
-                        let drag_payload = DraggedWorkbenchItem {
-                            kind: DraggedItemKind::Collection(col.id.clone()),
-                            label: col.name.clone(),
-                        };
-                        let drag_label = col.name.clone();
-
-                        div()
-                            .id(SharedString::from(format!("col-row-{cid}")))
-                            .on_drag(drag_payload, move |_, _, _, cx| {
-                                cx.new(|_| DragItemPreview::new(drag_label.clone()))
-                            })
-                            .p_2()
-                            .rounded(px(RADIUS_SM))
-                            .border_1()
-                            .border_color(if is_inspected {
-                                palette.accent_line
-                            } else {
-                                palette.hair_strong
-                            })
-                            .when_bg(is_inspected, palette.accent_tint)
-                            .when(!is_inspected, |d| d.bg(palette.surface))
-                            .flex()
-                            .flex_col()
-                            .gap_1p5()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id(SharedString::from(format!("col-inspect-{cid}")))
-                                            .flex_1()
-                                            .min_w_0()
-                                            .flex()
-                                            .items_center()
-                                            .gap_1p5()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.inspect_collection(cid_inspect.clone(), cx);
-                                            }))
-                                            .child(
-                                                div().text_color(palette.accent).child(
-                                                    Icon::new(IconName::Layers).size(px(14.)),
-                                                ),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .child(
-                                                        div()
-                                                            .truncate()
-                                                            .text_xs()
-                                                            .font_semibold()
-                                                            .child(col.name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(palette.fg3)
-                                                            .child(format!(
-                                                                "{} slot(s) · v{}",
-                                                                col.slot_count, col.version
-                                                            )),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(
-                                        Button::new(SharedString::from(format!("col-place-{cid}")))
-                                            .xsmall()
-                                            .secondary()
-                                            .label("Place")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.place_collection(&cid_place, cx);
-                                            })),
-                                    ),
-                            )
-                            .when(is_inspected, |el| {
-                                if let Some(ref detail) = inspected
-                                    && detail.id == cid
-                                {
-                                    el.child(
-                                        div()
-                                            .pt_1()
-                                            .border_t_1()
-                                            .border_color(palette.hair_strong)
-                                            .flex()
-                                            .flex_col()
-                                            .gap_1()
-                                            .when(detail.slots.is_empty(), |s| {
-                                                s.child(
+                        // Status banner
+                        .when_some(self.status_msg.clone(), |el, msg| {
+                            el.child(render_status_banner(
+                                "col-dismiss-status",
+                                msg,
+                                &palette,
+                                cx.listener(|this, _, _, cx| {
+                                    this.status_msg = None;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
+                        // Two-column editorial workspace
+                        .child(
+                            div()
+                                .flex()
+                                .items_start()
+                                .gap_6()
+                                // Left column: Search + Collections List & Slot Inspection
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .h(px(32.))
+                                                        .px_3()
+                                                        .rounded_full()
+                                                        .border_1()
+                                                        .border_color(palette.hair_strong)
+                                                        .bg(palette.surface)
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_2()
+                                                        .child(
+                                                            Icon::new(IconName::Search)
+                                                                .size(px(14.))
+                                                                .text_color(palette.fg3),
+                                                        )
+                                                        .child(
+                                                            div().flex_1().min_w_0().child(
+                                                                Input::new(&self.search_input)
+                                                                    .appearance(false)
+                                                                    .bordered(false)
+                                                                    .focus_bordered(false)
+                                                                    .cleanable(true)
+                                                                    .small(),
+                                                            ),
+                                                        ),
+                                                )
+                                                .child(
                                                     div()
                                                         .text_xs()
                                                         .text_color(palette.fg3)
-                                                        .child("No slots"),
-                                                )
-                                            })
-                                            .children(detail.slots.iter().map(|slot| {
+                                                        .child(format!(
+                                                            "{}/{} collections",
+                                                            filtered.len(),
+                                                            total_count
+                                                        )),
+                                                ),
+                                        )
+                                        .when(filtered.is_empty(), |el| {
+                                            el.child(
                                                 div()
-                                                    .px_1p5()
-                                                    .py_1()
-                                                    .rounded(px(4.))
-                                                    .bg(palette.tile)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_between()
-                                                    .gap_1()
+                                                    .p_5()
+                                                    .rounded(px(RADIUS_LG))
+                                                    .border_1()
+                                                    .border_color(palette.hair)
+                                                    .bg(palette.surface)
+                                                    .shadow_xs()
                                                     .text_xs()
+                                                    .text_color(palette.fg2)
+                                                    .child(if total_count == 0 {
+                                                        "No collections in this project yet. Create one using the form on the right."
+                                                    } else {
+                                                        "No collections match your filter."
+                                                    }),
+                                            )
+                                        })
+                                        .children(filtered.into_iter().map(|col| {
+                                            let cid = col.id.as_str().to_owned();
+                                            let is_inspected =
+                                                self.inspected_id.as_deref() == Some(&cid);
+                                            let cid_inspect = cid.clone();
+                                            let cid_place = cid.clone();
+                                            let drag_payload = DraggedWorkbenchItem {
+                                                kind: DraggedItemKind::Collection(col.id.clone()),
+                                                label: col.name.clone(),
+                                            };
+                                            let drag_label = col.name.clone();
+
+                                            div()
+                                                .id(SharedString::from(format!("col-row-{cid}")))
+                                                .on_drag(drag_payload, move |_, _, _, cx| {
+                                                    cx.new(|_| {
+                                                        DragItemPreview::new(drag_label.clone())
+                                                    })
+                                                })
+                                                .p_4()
+                                                .rounded(px(RADIUS_LG))
+                                                .border_1()
+                                                .border_color(if is_inspected {
+                                                    palette.accent_line
+                                                } else {
+                                                    palette.hair
+                                                })
+                                                .when_bg(is_inspected, palette.accent_tint)
+                                                .when(!is_inspected, |d| d.bg(palette.surface))
+                                                .shadow_xs()
+                                                .flex()
+                                                .flex_col()
+                                                .gap_3()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_between()
+                                                        .gap_3()
+                                                        .child(
+                                                            div()
+                                                                .id(SharedString::from(format!(
+                                                                    "col-inspect-{cid}"
+                                                                )))
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .cursor_pointer()
+                                                                .flex()
+                                                                .items_center()
+                                                                .gap_2p5()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.inspect_collection(
+                                                                            cid_inspect.clone(),
+                                                                            cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(32.))
+                                                                        .h(px(32.))
+                                                                        .rounded(px(RADIUS_SM))
+                                                                        .bg(palette.tile)
+                                                                        .text_color(palette.accent)
+                                                                        .flex()
+                                                                        .items_center()
+                                                                        .justify_center()
+                                                                        .flex_shrink_0()
+                                                                        .child(
+                                                                            Icon::new(
+                                                                                IconName::Layers,
+                                                                            )
+                                                                            .size(px(15.)),
+                                                                        ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .flex_1()
+                                                                        .min_w_0()
+                                                                        .flex()
+                                                                        .flex_col()
+                                                                        .gap_0p5()
+                                                                        .child(
+                                                                            div()
+                                                                                .truncate()
+                                                                                .text_sm()
+                                                                                .font_semibold()
+                                                                                .text_color(
+                                                                                    palette.fg,
+                                                                                )
+                                                                                .child(
+                                                                                    col.name
+                                                                                        .clone(),
+                                                                                ),
+                                                                        )
+                                                                        .child(
+                                                                            div()
+                                                                                .flex()
+                                                                                .items_center()
+                                                                                .gap_1p5()
+                                                                                .child(render_pill(
+                                                                                    format!(
+                                                                                        "{} slot(s)",
+                                                                                        col.slot_count
+                                                                                    ),
+                                                                                    palette.fg2,
+                                                                                    palette.tile,
+                                                                                ))
+                                                                                .child(
+                                                                                    div()
+                                                                                        .text_xs()
+                                                                                        .text_color(
+                                                                                            palette
+                                                                                                .fg3,
+                                                                                        )
+                                                                                        .child(format!(
+                                                                                            "v{}",
+                                                                                            col.version
+                                                                                        )),
+                                                                                ),
+                                                                        ),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            Button::new(SharedString::from(
+                                                                format!("col-place-{cid}"),
+                                                            ))
+                                                            .small()
+                                                            .secondary()
+                                                            .rounded(px(9999.))
+                                                            .icon(Icon::new(IconName::Plus))
+                                                            .label("Place")
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    this.place_collection(
+                                                                        &cid_place, cx,
+                                                                    );
+                                                                },
+                                                            )),
+                                                        ),
+                                                )
+                                                .when(is_inspected, |el| {
+                                                    if let Some(ref detail) = inspected
+                                                        && detail.id == cid
+                                                    {
+                                                        el.child(
+                                                            div()
+                                                                .pt_3()
+                                                                .border_t_1()
+                                                                .border_color(palette.hair_soft)
+                                                                .flex()
+                                                                .flex_col()
+                                                                .gap_1p5()
+                                                                .when(
+                                                                    detail.slots.is_empty(),
+                                                                    |s| {
+                                                                        s.child(
+                                                                            div()
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    palette.fg3,
+                                                                                )
+                                                                                .child("No slots"),
+                                                                        )
+                                                                    },
+                                                                )
+                                                                .children(detail.slots.iter().map(
+                                                                    |slot| {
+                                                                        div()
+                                                                            .px_2p5()
+                                                                            .py_1p5()
+                                                                            .rounded(px(RADIUS_XS))
+                                                                            .bg(palette.ground)
+                                                                            .border_1()
+                                                                            .border_color(
+                                                                                palette.hair_soft,
+                                                                            )
+                                                                            .flex()
+                                                                            .items_center()
+                                                                            .justify_between()
+                                                                            .gap_2()
+                                                                            .text_xs()
+                                                                            .child(
+                                                                                div()
+                                                                                    .truncate()
+                                                                                    .text_color(
+                                                                                        palette.fg2,
+                                                                                    )
+                                                                                    .child(format!(
+                                                                                        "{}: {}",
+                                                                                        slot.slot_id,
+                                                                                        slot.asset_id
+                                                                                    )),
+                                                                            )
+                                                                            .when(
+                                                                                slot.stale_count
+                                                                                    > 0,
+                                                                                |s| {
+                                                                                    s.child(
+                                                                                        render_pill(
+                                                                                            "stale",
+                                                                                            palette
+                                                                                                .warn,
+                                                                                            palette
+                                                                                                .warn
+                                                                                                .opacity(
+                                                                                                    0.14,
+                                                                                                ),
+                                                                                        ),
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                    },
+                                                                )),
+                                                        )
+                                                    } else {
+                                                        el
+                                                    }
+                                                })
+                                        })),
+                                )
+                                // Right column: Create Collection Form Card
+                                .child(
+                                    div()
+                                        .w(px(312.))
+                                        .flex_shrink_0()
+                                        .p_4()
+                                        .rounded(px(RADIUS_LG))
+                                        .border_1()
+                                        .border_color(palette.hair)
+                                        .bg(palette.surface)
+                                        .shadow_xs()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_3()
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .text_sm()
+                                                        .font_semibold()
+                                                        .child(
+                                                            Icon::new(IconName::Layers)
+                                                                .size(px(15.)),
+                                                        )
+                                                        .child("Create Collection"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(palette.fg3)
+                                                        .child(format!(
+                                                            "{} picked",
+                                                            self.selected_asset_ids.len()
+                                                        )),
+                                                ),
+                                        )
+                                        .child(Input::new(&self.name_input))
+                                        .when(!self.project_assets.is_empty(), |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap_1p5()
                                                     .child(
                                                         div()
-                                                            .truncate()
+                                                            .text_xs()
                                                             .text_color(palette.fg2)
-                                                            .child(format!(
-                                                                "{}: {}",
-                                                                slot.slot_id, slot.asset_id
-                                                            )),
+                                                            .child("Include project assets (optional)"),
                                                     )
-                                                    .when(slot.stale_count > 0, |s| {
-                                                        s.child(
-                                                            div()
-                                                                .text_color(palette.warn)
-                                                                .child("stale"),
-                                                        )
-                                                    })
-                                            })),
-                                    )
-                                } else {
-                                    el
-                                }
-                            })
-                    })),
+                                                    .child(
+                                                        div()
+                                                            .id("col-asset-picker")
+                                                            .max_h(px(160.))
+                                                            .overflow_y_scrollbar()
+                                                            .flex()
+                                                            .flex_wrap()
+                                                            .gap_1p5()
+                                                            .children(self.project_assets.iter().map(
+                                                                |asset| {
+                                                                    let aid = asset.id.clone();
+                                                                    let picked = self
+                                                                        .selected_asset_ids
+                                                                        .contains(&aid);
+                                                                    let aid_click = aid.clone();
+                                                                    div()
+                                                                        .id(SharedString::from(
+                                                                            format!(
+                                                                                "col-pick-{aid}"
+                                                                            ),
+                                                                        ))
+                                                                        .px_2()
+                                                                        .py_1()
+                                                                        .rounded(px(9999.))
+                                                                        .cursor_pointer()
+                                                                        .border_1()
+                                                                        .border_color(if picked {
+                                                                            palette.accent_line
+                                                                        } else {
+                                                                            palette.hair
+                                                                        })
+                                                                        .when_bg(
+                                                                            picked,
+                                                                            palette.accent_tint,
+                                                                        )
+                                                                        .when(!picked, |d| {
+                                                                            d.bg(palette.ground)
+                                                                        })
+                                                                        .text_xs()
+                                                                        .text_color(if picked {
+                                                                            palette.accent
+                                                                        } else {
+                                                                            palette.fg2
+                                                                        })
+                                                                        .on_click(cx.listener(
+                                                                            move |this, _, _, cx| {
+                                                                                if this
+                                                                                    .selected_asset_ids
+                                                                                    .contains(&aid_click)
+                                                                                {
+                                                                                    this.selected_asset_ids
+                                                                                        .remove(&aid_click);
+                                                                                } else {
+                                                                                    this.selected_asset_ids
+                                                                                        .insert(aid_click.clone());
+                                                                                }
+                                                                                cx.notify();
+                                                                            },
+                                                                        ))
+                                                                        .child(asset.name.clone())
+                                                                },
+                                                            )),
+                                                    ),
+                                            )
+                                        })
+                                        .child(
+                                            div().flex().justify_end().child(
+                                                Button::new("col-create-btn")
+                                                    .small()
+                                                    .primary()
+                                                    .rounded(px(9999.))
+                                                    .icon(Icon::new(IconName::Plus))
+                                                    .label("Create & Place")
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.submit_create(window, cx);
+                                                    })),
+                                            ),
+                                        ),
+                                ),
+                        ),
+                ),
             )
     }
 }
