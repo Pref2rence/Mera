@@ -72,6 +72,7 @@ pub enum PaletteAction {
     Undo,
     Redo,
     ToggleTheme,
+    ToggleFpsMonitor,
     InvokeOperation {
         name: String,
         has_required_args: bool,
@@ -322,6 +323,13 @@ pub fn build_palette_entries(
             "Switch appearance and save preference",
             None,
             PaletteAction::ToggleTheme,
+        ),
+        (
+            "canvas:fps",
+            "Toggle FPS Monitor",
+            "Show or hide the frame-rate overlay",
+            None,
+            PaletteAction::ToggleFpsMonitor,
         ),
     ];
     for (id, title, subtitle, shortcut, action) in canvas_cmds {
@@ -995,6 +1003,12 @@ mod tests {
 
         // Non-matching query yields empty result.
         assert!(filter_and_rank_entries(&entries, "zzzz-nonexistent").is_empty());
+
+        // FPS monitor toggle command is registered and discoverable.
+        let fps_matches = filter_and_rank_entries(&entries, "fps monitor");
+        assert!(!fps_matches.is_empty());
+        assert_eq!(fps_matches[0].entry.action, PaletteAction::ToggleFpsMonitor);
+        assert_eq!(fps_matches[0].entry.title, "Toggle FPS Monitor");
 
         bridge.shutdown();
     }

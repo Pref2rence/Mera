@@ -90,7 +90,7 @@ impl MeraWorkbench {
                 window,
                 cx,
             );
-            area.set_dock_size(DockPlacement::Left, px(320.), window, cx);
+            area.set_dock_size(DockPlacement::Left, px(376.), window, cx);
             area.set_dock(
                 DockPlacement::Right,
                 DockLayout::tabs()
@@ -254,6 +254,9 @@ impl MeraWorkbench {
                 let next = toggle_theme(Some(window), cx);
                 self.store
                     .update(cx, |store, cx| store.persist_theme_mode(next, cx));
+            }
+            PaletteAction::ToggleFpsMonitor => {
+                self.canvas.update(cx, |canvas, cx| canvas.toggle_fps(cx));
             }
             PaletteAction::InvokeOperation { name, .. } => {
                 let op_name = name.clone();

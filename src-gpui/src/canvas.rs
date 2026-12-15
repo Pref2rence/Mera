@@ -152,6 +152,32 @@ impl Viewport {
     }
 }
 
+fn try_apply_initial_fit(
+    pending_initial_fit: &mut bool,
+    viewport: &mut Viewport,
+    items: &[BoardItem],
+    view_w: f32,
+    view_h: f32,
+) -> bool {
+    if !*pending_initial_fit || view_w <= 1.0 || view_h <= 1.0 || items.is_empty() {
+        return false;
+    }
+    viewport.fit_items(items, view_w, view_h);
+    *pending_initial_fit = false;
+    true
+}
+
+fn parse_show_fps_env(value: Option<&str>) -> bool {
+    value.is_some_and(|raw| {
+        let trimmed = raw.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+fn initial_show_fps() -> bool {
+    parse_show_fps_env(std::env::var("MERA_GPUI_SHOW_FPS").ok().as_deref())
+}
+
 /// Normalize two corner points into `(min_x, min_y, max_x, max_y)`.
 pub fn normalize_rect(a: (f32, f32), b: (f32, f32)) -> (f32, f32, f32, f32) {
     (a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1))
@@ -230,6 +256,8 @@ pub struct BoardCanvasPanel {
     last_project_epoch: u64,
     last_collection_epoch: u64,
     bounds_cell: Rc<Cell<Bounds<Pixels>>>,
+    pending_initial_fit: bool,
+    show_fps: bool,
     drag: Option<DragState>,
     editing: Option<InlineNoteEditor>,
     _subs: Vec<Subscription>,
@@ -278,6 +306,8 @@ impl BoardCanvasPanel {
             last_project_epoch: 0,
             last_collection_epoch: 0,
             bounds_cell: Rc::new(Cell::new(Bounds::default())),
+            pending_initial_fit: true,
+            show_fps: initial_show_fps(),
             drag: None,
             editing: None,
             _subs: vec![store_sub, assets_sub],
@@ -325,12 +355,19 @@ impl BoardCanvasPanel {
         }
     }
 
+    pub fn toggle_fps(&mut self, cx: &mut Context<Self>) {
+        self.show_fps = !self.show_fps;
+        cx.notify();
+    }
+
     pub fn reset_view(&mut self, cx: &mut Context<Self>) {
+        self.pending_initial_fit = false;
         self.viewport.reset();
         cx.notify();
     }
 
     pub fn fit_to_view(&mut self, cx: &mut Context<Self>) {
+        self.pending_initial_fit = false;
         let b = self.bounds_cell.get();
         let view_w = f32::from(b.size.width);
         let view_h = f32::from(b.size.height);
@@ -340,6 +377,7 @@ impl BoardCanvasPanel {
     }
 
     pub fn zoom_by_step(&mut self, factor: f32, cx: &mut Context<Self>) {
+        self.pending_initial_fit = false;
         let b = self.bounds_cell.get();
         let center_x = f32::from(b.size.width) * 0.5;
         let center_y = f32::from(b.size.height) * 0.5;
@@ -435,6 +473,7 @@ impl BoardCanvasPanel {
     }
 
     fn on_scroll(&mut self, event: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_initial_fit = false;
         let delta = event.delta.pixel_delta(window.line_height());
         let dx = f32::from(delta.x);
         let dy = f32::from(delta.y);
@@ -468,6 +507,7 @@ impl BoardCanvasPanel {
             || event.modifiers.alt;
 
         if pan_requested {
+            self.pending_initial_fit = false;
             self.drag = Some(DragState::Pan {
                 last_window_pos: event.position,
             });
@@ -1797,17 +1837,36 @@ impl Render for BoardCanvasPanel {
         let view_w = f32::from(last_bounds.size.width);
         let view_h = f32::from(last_bounds.size.height);
 
+        try_apply_initial_fit(
+            &mut self.pending_initial_fit,
+            &mut self.viewport,
+            &items_snap,
+            view_w,
+            view_h,
+        );
+
         let visible_items: Vec<BoardItem> = items_snap
-            .into_iter()
+            .iter()
             .filter(|item| self.is_item_visible(item, view_w, view_h))
+            .cloned()
             .collect();
         let visible_count = visible_items.len();
 
         let viewport = self.viewport;
         let bounds_cell = Rc::clone(&self.bounds_cell);
+        let pending_fit_retrigger = self.pending_initial_fit && !items_snap.is_empty();
+        let view_id = cx.entity_id();
         let grid_canvas = canvas(
-            move |bounds, _, _| {
+            move |bounds, window, _| {
+                let prev = bounds_cell.get();
                 bounds_cell.set(bounds);
+                if pending_fit_retrigger
+                    && f32::from(bounds.size.width) > 1.0
+                    && f32::from(bounds.size.height) > 1.0
+                    && (f32::from(prev.size.width) <= 1.0 || f32::from(prev.size.height) <= 1.0)
+                {
+                    window.on_next_frame(move |_, cx| cx.notify(view_id));
+                }
             },
             move |bounds, _, window, _| {
                 let mut world_step = CANVAS_GRID_SPACING;
@@ -1914,7 +1973,9 @@ impl Render for BoardCanvasPanel {
             .children(cards)
             .when_some(marquee, |el, rect| el.child(rect))
             .child(hud)
-            .child(gpui_fps::fps_monitor(window, cx))
+            .when(self.show_fps, |el| {
+                el.child(gpui_fps::fps_monitor(window, cx))
+            })
     }
 }
 
@@ -1981,6 +2042,91 @@ mod tests {
         assert!((MIN_ZOOM..=1.0).contains(&vp.zoom));
         assert!(vp.is_rect_visible(0.0, 0.0, 200.0, 100.0, 1200.0, 800.0));
         assert!(vp.is_rect_visible(2000.0, 2000.0, 200.0, 100.0, 1200.0, 800.0));
+    }
+
+    #[test]
+    fn show_fps_env_defaults_false_and_parses_truthy_values() {
+        assert!(!parse_show_fps_env(None));
+        assert!(!parse_show_fps_env(Some("")));
+        assert!(!parse_show_fps_env(Some("0")));
+        assert!(!parse_show_fps_env(Some("false")));
+        assert!(parse_show_fps_env(Some("1")));
+        assert!(parse_show_fps_env(Some("true")));
+        assert!(parse_show_fps_env(Some(" TRUE ")));
+    }
+
+    #[test]
+    fn initial_fit_defers_until_bounds_and_items_ready_and_respects_manual_cancel() {
+        let seed_items = vec![
+            BoardItem::new(
+                BoardItemId::new("n1"),
+                BoardItemKind::Note {
+                    content: "Note 1".to_string(),
+                },
+                BoardItemPosition::new(80, 80),
+                BoardItemSize::new(300, 150),
+            ),
+            BoardItem::new(
+                BoardItemId::new("n2"),
+                BoardItemKind::Note {
+                    content: "Note 2".to_string(),
+                },
+                BoardItemPosition::new(430, 110),
+                BoardItemSize::new(300, 150),
+            ),
+        ];
+
+        // Unknown bounds keep pending_initial_fit armed.
+        let mut pending = true;
+        let mut vp = Viewport::default();
+        assert!(!try_apply_initial_fit(
+            &mut pending,
+            &mut vp,
+            &seed_items,
+            0.0,
+            0.0
+        ));
+        assert!(pending);
+
+        // Empty board keeps pending_initial_fit armed.
+        assert!(!try_apply_initial_fit(
+            &mut pending,
+            &mut vp,
+            &[],
+            704.0,
+            820.0
+        ));
+        assert!(pending);
+
+        // Manual pan/zoom clears pending_initial_fit so auto-fit does not override user intent.
+        let mut canceled = false;
+        let mut vp_manual = Viewport {
+            offset_x: 120.0,
+            offset_y: 90.0,
+            zoom: 1.5,
+        };
+        assert!(!try_apply_initial_fit(
+            &mut canceled,
+            &mut vp_manual,
+            &seed_items,
+            704.0,
+            820.0
+        ));
+        assert!((vp_manual.zoom - 1.5).abs() < f32::EPSILON);
+
+        // First layout pass with known bounds and items fits both seed notes inside 704x820 and clears flag.
+        assert!(try_apply_initial_fit(
+            &mut pending,
+            &mut vp,
+            &seed_items,
+            704.0,
+            820.0
+        ));
+        assert!(!pending);
+        let (x1, y1) = vp.world_to_screen(80.0, 80.0);
+        let (x2, y2) = vp.world_to_screen(730.0, 260.0);
+        assert!(x1 >= 0.0 && y1 >= 0.0);
+        assert!(x2 <= 704.0 && y2 <= 820.0);
     }
 
     #[test]
