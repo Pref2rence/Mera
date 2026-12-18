@@ -562,3 +562,43 @@ fn detect_sandbox_backend_for_returns_expected_profile_backend() {
         let _ = (mod_backend, script_backend, agent_backend);
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn seatbelt_agent_can_traverse_to_workspace_but_not_read_siblings_or_write_outside() {
+    let temp = tempfile::tempdir().unwrap();
+    let parent = temp.path().canonicalize().unwrap().join("parent");
+    let root = parent.join("workspace");
+    std::fs::create_dir_all(root.join(".git")).unwrap();
+    std::fs::write(parent.join("private"), "hidden").unwrap();
+    let policy =
+        SandboxPolicy::for_agent_workspace(vec![root.clone()], vec![root.join(".git")], vec![])
+            .with_allow_host_paths(false);
+    let script = r#"
+        exec 3< "$1" || exit 10
+        echo ok > "$1/workspace/allowed" || exit 11
+        if cat "$1/private"; then exit 12; fi
+        if touch "$1/forbidden"; then exit 13; fi
+        if touch "$1/workspace/.git/forbidden"; then exit 14; fi
+        exit 0
+    "#;
+    let launch = resolve_sandbox_launch(
+        Path::new("/bin/sh"),
+        &[
+            "-c".into(),
+            script.into(),
+            "test".into(),
+            parent.as_os_str().into(),
+        ],
+        &policy,
+    )
+    .unwrap();
+    let output = std::process::Command::new(launch.program)
+        .args(launch.args)
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(root.join("allowed").exists());
+}

@@ -209,6 +209,25 @@ pub(crate) fn build_seatbelt_spec(
         sbpl.push_str(
             "(allow file-read* (literal \"/\") (literal \"/private\") (literal \"/private/tmp\") (literal \"/tmp\")",
         );
+        // A pinned workspace descriptor is opened component by component
+        // with openat(O_DIRECTORY | O_NOFOLLOW). Permit opening just the
+        // ancestor directories, never their other descendants.
+        if policy.profile == SandboxProfileKind::AgentWorkspace {
+            let ancestors: std::collections::BTreeSet<_> = write_paths
+                .iter()
+                .flat_map(|root| root.ancestors().skip(1))
+                .collect();
+            for (idx, path) in ancestors.iter().enumerate() {
+                let key = push_param(
+                    &mut params,
+                    format!("TRAVERSE_{idx}"),
+                    validate_param_value(path)?,
+                );
+                sbpl.push_str(&format!(
+                    " (require-all (vnode-type DIRECTORY) (literal (param \"{key}\")))"
+                ));
+            }
+        }
         for (idx, path) in read_paths.iter().enumerate() {
             let key = push_param(
                 &mut params,
