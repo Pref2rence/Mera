@@ -1,4 +1,4 @@
-use super::{Result, Settings};
+use super::{Access, Result, Settings};
 use mera_app_host::build_agent_workspace_sandbox_policy;
 use mera_core::{model::ProjectId, project::WorkspaceFolder};
 use mera_sandbox::{SandboxLaunch, resolve_sandbox_launch};
@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 
 pub(super) struct Launch {
     wrapper: SandboxLaunch,
+    pub access: Access,
     pub cwd: PathBuf,
     pub folders: Vec<WorkspaceFolder>,
     proxy: super::model::Proxy,
@@ -58,12 +59,24 @@ pub(super) async fn prepare(
     mcp: u16,
     stop: super::CancellationToken,
 ) -> Result<Launch> {
-    let cwd = PathBuf::from(
-        folders
-            .first()
-            .ok_or("Add a workspace folder before chatting")?
-            .path(),
-    );
+    let first = folders
+        .first()
+        .ok_or("Add a workspace folder before chatting")?;
+    let selected = s.folder.as_ref().unwrap_or(first);
+    if !folders.contains(selected) {
+        return Err("Select an authorized folder again");
+    }
+    let cwd = PathBuf::from(selected.path());
+    if folders.iter().any(|other| {
+        other != selected
+            && (cwd.starts_with(other.path()) || Path::new(other.path()).starts_with(&cwd))
+    }) {
+        return Err("Choose a folder without overlapping authorized roots");
+    }
+    let tools = match s.access {
+        Access::Read => "read_file",
+        Access::Edit => "read_file,write_file,edit_file",
+    };
     if !unchanged(folders) {
         return Err("Workspace folder moved or missing");
     }
@@ -117,6 +130,12 @@ pub(super) async fn prepare(
         return Err("Keep TARS settings outside Mera app data");
     }
     let stores = home.join("stores");
+    // Preserve existing read-only sessions for the first folder.
+    if selected != first || s.access != Access::Read {
+        digest.update(tools.as_bytes());
+        digest.update([0]);
+        digest.update(cwd.as_os_str().as_encoded_bytes());
+    }
     let id = hex::encode(digest.finalize());
     let store = stores.join(&id);
     let port_file = home.join(format!("{id}.port"));
@@ -146,14 +165,19 @@ pub(super) async fn prepare(
         }
     }
     let proxy = model.start(&store, &port_file, stop).await?;
-    let mut policy =
-        build_agent_workspace_sandbox_policy(folders, &app).with_allow_host_paths(false);
+    let mut policy = build_agent_workspace_sandbox_policy(std::slice::from_ref(selected), &app)
+        .with_allow_host_paths(false);
     if !data.starts_with(&app) {
         policy.deny_paths.push(data);
     }
     policy.network = mera_sandbox::NetworkPolicy::AgentPorts([mcp, proxy.port]);
     policy.deny_paths.push(profile);
-    policy.read_only_paths.append(&mut policy.read_write_paths);
+    for other in folders.iter().filter(|f| *f != selected) {
+        policy.deny_paths.push(other.path().into());
+    }
+    if s.access == Access::Read {
+        policy.read_only_paths.append(&mut policy.read_write_paths);
+    }
     let profile = proxy
         .dir
         .path()
@@ -169,11 +193,12 @@ pub(super) async fn prepare(
         "--store".into(),
         store.clone().into(),
         "--tools".into(),
-        "read_file".into(),
+        tools.into(),
     ];
     let wrapper = resolve_sandbox_launch(&binary, &args, &policy)
         .map_err(|_| "Agent workspace sandbox unavailable")?;
     Ok(Launch {
+        access: s.access,
         wrapper,
         folders: folders.to_vec(),
         cwd,

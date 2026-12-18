@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mera_agent_adapter::acp::{CancellationToken, Settings, Turn};
+use mera_agent_adapter::acp::{Access, CancellationToken, Settings, Turn};
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
 use mera_app_host::dto::{
     ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto,
@@ -29,7 +29,7 @@ use mera_core::event::{EventReceiver, Timestamp};
 use mera_core::model::{
     ArtifactId, AssetId, BoardItemId, CollectionId, DiagnosticId, ProjectId, SlotId,
 };
-use mera_core::project::ProjectMetadata;
+use mera_core::project::{ProjectMetadata, WorkspaceFolder};
 use tokio::io::AsyncReadExt as _;
 use tokio::runtime::Runtime;
 
@@ -1031,8 +1031,16 @@ impl HostBridge {
         Ok(res.is_some())
     }
 
-    pub fn start_agent(&self, project: ProjectId, prompt: String) -> Result<Turn, &'static str> {
-        let settings = Settings::desktop(self.app_data_dir.clone())?;
+    pub fn start_agent(
+        &self,
+        project: ProjectId,
+        prompt: String,
+        folder: WorkspaceFolder,
+        access: Access,
+    ) -> Result<Turn, &'static str> {
+        let mut settings = Settings::desktop(self.app_data_dir.clone())?;
+        settings.folder = Some(folder);
+        settings.access = access;
         let mut active = self.agent_turn.lock().expect("agent turn");
         if let Some((_, done)) = active.as_ref()
             && !done.is_cancelled()

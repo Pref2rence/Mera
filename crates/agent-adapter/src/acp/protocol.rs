@@ -130,6 +130,29 @@ impl Client<'_> {
         }
         let preview = match tool {
             Some(name) if args.is_object() => format!("{name}\n{args:#}"),
+            None if self.launch.access != super::Access::Read
+                && call["kind"] == "edit"
+                && matches!(call["name"].as_str(), Some("write_file" | "edit_file")) =>
+            {
+                let path = call["locations"][0]["path"].as_str().ok_or(INVALID)?;
+                let diff = call["content"][0]["content"]["text"]
+                    .as_str()
+                    .ok_or(INVALID)?;
+                if std::path::Path::new(path)
+                    .strip_prefix(&self.launch.cwd)
+                    .map_or(true, |rel| {
+                        rel.as_os_str().is_empty()
+                            || rel
+                                .components()
+                                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    })
+                    || diff.is_empty()
+                    || diff.len() > 65536
+                {
+                    return Ok(cancelled);
+                }
+                format!("File change · {path:?}\n{diff}")
+            }
             None if yes == "repair"
                 && no == "keep"
                 && title.starts_with("Repair interrupted turn:") =>

@@ -28,8 +28,17 @@ pub enum Event {
     Finished(Result<&'static str>),
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Access {
+    #[default]
+    Read,
+    Edit,
+}
+
 #[derive(Clone)]
 pub struct Settings {
+    pub folder: Option<WorkspaceFolder>,
+    pub access: Access,
     pub binary: PathBuf,
     pub home: PathBuf,
     pub app_data: PathBuf,
@@ -39,6 +48,8 @@ impl Settings {
     pub fn desktop(app_data: PathBuf) -> Result<Self> {
         let home = std::env::home_dir().ok_or("Home directory unavailable")?;
         Ok(Self {
+            folder: None,
+            access: Access::Read,
             binary: std::env::var_os("MERA_TARS_BIN")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".local/bin/tars")),

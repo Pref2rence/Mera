@@ -45,8 +45,9 @@ Manual editing remains available without an agent.
    The child uses a cleared environment. It cannot use keys from your shell.
    Set `MERA_TARS_HOME` to change the absolute parent of `profile/` and `stores/`.
 3. Run `cargo run -p mera-gpui`, open **Canvas → TARS**, and use **Add folder**
-   to authorize a trusted project folder if needed. The first folder is the
-   working directory. Keep workspace folders separate from the executable,
+   to authorize a trusted project folder if needed. **Next folder** cycles
+   through authorized folders and resets file access to read-only. The panel
+   shows the current root. Keep roots disjoint and separate from the executable,
    agent home and Mera data. Ask TARS to add three notes in one batch.
 4. Review the proposed tool and arguments. **Allow once** grants one matching
    call. **Reject** denies it. Incomplete MCP argument previews are denied.
@@ -61,14 +62,20 @@ key itself and refuses redirects. Requests are limited to 16 MiB. Model
 requests can include file contents and tool results. Trust the provider
 and the host profile directory.
 
-Workspace folders are read-only. TARS can use `read_file` in the first
-folder, write its private store and request board changes via MCP. The
-sandbox denies access to Mera data and the host model profile.
+Each turn uses one selected folder. **Read only** allows `read_file`.
+**Enable edits** grants the trusted TARS process OS write access to that
+folder and enables `write_file` and `edit_file` in ask mode. Review the
+target and diff before approving each change. Diffs over 64 KiB are refused.
+File changes are outside canvas undo. Shell execution stays disabled because
+the nested sandbox probe needs listener permissions denied by the host.
+Canvas operations still require MCP approval in either file mode. TARS
+can write its private store. Mera data and the host model profile remain
+inaccessible to the agent.
 
-TARS resumes a session for the same project, folder set and model endpoint,
-provider and model name. The first launch after this upgrade starts a new
-store and leaves older sessions on disk. Keep the matching `.port` file
-under the agent home. Saved sessions require that local port to be free.
+Switch folders and file access only between turns. Each selection uses a
+separate session, also scoped by project, authorized folder set, provider,
+model and endpoint. Switching back resumes that session. Keep the matching
+`.port` file under the agent home. Saved sessions require that port to be free.
 The panel shows messages from this visit only.
 If a request fails, inspect the canvas before retrying.
 

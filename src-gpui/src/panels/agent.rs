@@ -10,7 +10,8 @@ use gpui_kit::{
     PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, px,
 };
-use mera_agent_adapter::acp::Event;
+use mera_agent_adapter::acp::{Access, Event};
+use mera_core::project::WorkspaceFolder;
 
 use tokio::sync::oneshot;
 
@@ -18,6 +19,9 @@ pub struct AgentPanel {
     store: Entity<BoardStore>,
     input: Entity<InputState>,
     epoch: u64,
+    selected: Option<WorkspaceFolder>,
+    loading: bool,
+    access: Access,
     running: bool,
     status: String,
     history: String,
@@ -46,10 +50,15 @@ impl AgentPanel {
                 this.status = "Ready".into();
                 this.approval = None;
                 this.running = false;
+                this.selected = None;
+                this.next_folder(cx);
                 cx.notify();
             }
         });
-        Self {
+        let mut panel = Self {
+            selected: None,
+            loading: false,
+            access: Access::Read,
             store,
             input,
             epoch,
@@ -59,7 +68,48 @@ impl AgentPanel {
             scroll: ScrollHandle::new(),
             approval: None,
             _subs: vec![enter, projects],
-        }
+        };
+        panel.next_folder(cx);
+        panel
+    }
+
+    fn next_folder(&mut self, cx: &mut Context<Self>) {
+        let epoch = self.epoch;
+        let store = self.store.read(cx);
+        let bridge = store.bridge().clone();
+        let project = store.active_project_id().clone();
+        self.loading = true;
+        self.access = Access::Read;
+        let workspace = bridge.desktop_host().workspace_arc();
+        let task = bridge
+            .runtime()
+            .spawn(async move { workspace.project_service().folders(&project).await });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch {
+                    return;
+                }
+                panel.loading = false;
+                let previous = panel.selected.take();
+                panel.status = match result {
+                    Ok(Ok(folders)) if !folders.is_empty() => {
+                        let next = folders
+                            .iter()
+                            .position(|f| Some(f) == previous.as_ref())
+                            .map_or(0, |i| (i + 1) % folders.len());
+                        panel.selected = Some(folders[next].clone());
+                        format!("Folder {} of {}", next + 1, folders.len())
+                    }
+                    Ok(Ok(_)) => "Add a trusted workspace folder".into(),
+                    _ => "Could not load folders".into(),
+                };
+                panel.history.clear();
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn folder(&mut self, cx: &mut Context<Self>) {
@@ -91,13 +141,15 @@ impl AgentPanel {
                 })
                 .await;
             _ = this.update(cx, |panel, cx| {
-                if panel.epoch != epoch {
+                if panel.epoch != epoch || panel.running || panel.loading {
                     return;
                 }
                 panel.status = match result {
                     Ok(Ok(folder)) => {
                         panel.history.clear();
-                        format!("New session · Added {}", folder.path())
+                        panel.selected = Some(folder);
+                        panel.access = Access::Read;
+                        "Folder added · Read only".into()
                     }
                     _ => "Folder unavailable or already authorized".into(),
                 };
@@ -109,13 +161,18 @@ impl AgentPanel {
 
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.input.read(cx).value().to_string();
-        if self.running || prompt.trim().is_empty() {
+        if self.running || self.loading || prompt.trim().is_empty() {
             return;
         }
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
-        let mut turn = match bridge.start_agent(project, prompt.clone()) {
+        let Some(folder) = self.selected.clone() else {
+            self.status = "Add a workspace folder first".into();
+            cx.notify();
+            return;
+        };
+        let mut turn = match bridge.start_agent(project, prompt.clone(), folder, self.access) {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.into();
@@ -208,11 +265,62 @@ impl Render for AgentPanel {
             .track_scroll(&self.scroll)
             .when(self.history.is_empty(), |el| el.child(intro))
             .child(self.history.clone());
+        let controls = div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div().text_xs().text_color(p.fg2).child(
+                    self.selected
+                        .as_ref()
+                        .map(|f| f.path().to_owned())
+                        .unwrap_or_else(|| "No folder selected".into()),
+                ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(if self.access == Access::Read {
+                        "Files · Read only"
+                    } else {
+                        "Files · Ask to edit"
+                    })
+                    .when(!self.running && !self.loading, |row| {
+                        row.child(
+                            Button::new("tars-next")
+                                .small()
+                                .label("Next folder")
+                                .on_click(cx.listener(|panel, _, _, cx| panel.next_folder(cx))),
+                        )
+                        .when(self.selected.is_some(), |row| {
+                            row.child(
+                                Button::new("tars-mode")
+                                    .small()
+                                    .label(if self.access == Access::Read {
+                                        "Enable edits"
+                                    } else {
+                                        "Read only"
+                                    })
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.access = match panel.access {
+                                            Access::Read => Access::Edit,
+                                            Access::Edit => Access::Read,
+                                        };
+                                        panel.history.clear();
+                                        panel.status = "Switched conversation".into();
+                                        cx.notify();
+                                    })),
+                            )
+                        })
+                    }),
+            );
         let actions =
             div()
                 .flex()
                 .justify_between()
-                .when(!self.running, |el| {
+                .when(!self.running && !self.loading, |el| {
                     el.child(
                         Button::new("tars-folder")
                             .small()
@@ -246,6 +354,7 @@ impl Render for AgentPanel {
             .text_sm()
             .text_color(p.fg)
             .child(header)
+            .child(controls)
             .child(transcript)
             .child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
             .when_some(self.approval.as_ref(), |el, (preview, _)| {

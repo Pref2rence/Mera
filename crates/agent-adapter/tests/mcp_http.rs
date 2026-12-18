@@ -878,7 +878,7 @@ async fn mod_visibility_changes_push_tool_list_changed_notification() {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "set MERA_TARS_BIN to an ACP-capable TARS executable"]
 async fn hosted_tars() {
-    use mera_agent_adapter::acp::{Event, Settings, Turn};
+    use mera_agent_adapter::acp::{Access, Event, Settings, Turn};
     let project = ProjectId::new("default");
     let (h, _) = Harness::start(ConnectionScope::Project(project.clone())).await;
     let folder = tempfile::tempdir().unwrap();
@@ -903,15 +903,23 @@ async fn hosted_tars() {
             async move {
                 let msgs = req["messages"].as_array().unwrap();
                 let last = msgs.last().unwrap();
-                let (delta, reason) = if last["role"] == "tool" {
+                let edit = msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="edit probe";
+                let (delta, reason) = if edit && last["role"]=="tool" && msgs[msgs.len()-2]["tool_calls"][0]["function"]["name"]=="read_file" {
+                    let args=json!({"path":"created.txt","edits":[{"old_text":"accepted","new_text":"updated"}]});
+                    (json!({"tool_calls":[{"index":0,"type":"function","id":format!("edit_{}",msgs.len()),"function":{"name":"edit_file","arguments":args.to_string()}}]}),"tool_calls")
+                } else if last["role"] == "tool" {
                     (json!({"content":"done"}), "stop")
                 } else if last["content"] == "cancel probe" {
                     signal.notify_one();
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
                     (json!({"content":"too late"}), "stop")
                 } else {
+                    let tools=req["tools"].as_array().unwrap();
+                    let has=|name:&str|tools.iter().any(|t|t["function"]["name"]==name);
+                    assert!(!has("run_command"));
+                    for tool in ["write_file","edit_file"] {assert_eq!(has(tool),edit || last["content"]=="file probe");}
                     let remove = last["content"].as_str().unwrap().strip_prefix("Remove ");
-                    let name = if remove.is_some() {
+                    let name = if edit {"read_file"} else if last["content"]=="file probe" {"write_file"} else if remove.is_some() {
                         "mcp_mera_board__remove_items"
                     } else {
                         "mcp_mera_board__add_notes"
@@ -919,6 +927,8 @@ async fn hosted_tars() {
                     let tools = req["tools"].as_array().unwrap();
                     assert!(tools.iter().any(|t| t["function"]["name"] == name));
                     let args = match remove {
+                        _ if name=="read_file"=>json!({"path":"created.txt"}),
+                        _ if name=="write_file"=>json!({"path":"created.txt","content":"accepted"}),
                         Some(id) => json!({"item_ids":[id]}),
                         None => json!({"notes":[{"content":"A"},{"content":"B"},{"content":"C"}]}),
                     };
@@ -968,6 +978,8 @@ endpoint="http://{addr}/chat"
         .write_all(b"version=1\n[credentials.test]\napi_key='fake-test-only'\n")
         .unwrap();
     let settings = Settings {
+        folder: None,
+        access: Access::Read,
         app_data: h.base.clone(),
         binary: std::env::var_os("MERA_TARS_BIN").unwrap().into(),
         home: home.path().into(),
@@ -1077,6 +1089,96 @@ endpoint="http://{addr}/chat"
         );
     }
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    h.host.set_active(project.clone());
+    let mut selected = settings.clone();
+    selected.folder = Some(
+        host.project_service()
+            .folders(&project)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|f| Path::new(f.path()) == extra.path().canonicalize().unwrap())
+            .unwrap(),
+    );
+    let (prompt, filename, expected) = ("file probe", "created.txt", "accepted");
+    selected.access = Access::Edit;
+    for allow in [false, true] {
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            selected.clone(),
+            prompt.into(),
+            Default::default(),
+        );
+        let mut asked = false;
+        while let Some(event) = turn.events.recv().await {
+            match event {
+                Event::Approval { preview, decision } => {
+                    assert!(preview.contains(filename), "{preview}");
+                    assert!(preview.contains(expected), "{preview}");
+                    asked = true;
+                    decision.send(allow).unwrap();
+                }
+                Event::Finished(result) => {
+                    assert_eq!(result, Ok("Ready"));
+                    break;
+                }
+                Event::Tool(t) => println!("{t}"),
+                _ => {}
+            }
+        }
+        assert!(asked, "{prompt}");
+        assert!(!folder.path().join(filename).exists());
+        assert_eq!(extra.path().join(filename).exists(), allow, "{prompt}");
+    }
+    assert_eq!(
+        fs::read_to_string(extra.path().join(filename)).unwrap(),
+        expected
+    );
+    let mut edit = Turn::start(
+        h.host.clone(),
+        project.clone(),
+        selected.clone(),
+        "edit probe".into(),
+        Default::default(),
+    );
+    loop {
+        match edit.events.recv().await.unwrap() {
+            Event::Approval { preview, decision } => {
+                assert!(
+                    preview.contains("-accepted") && preview.contains("+updated"),
+                    "{preview}"
+                );
+                decision.send(true).unwrap();
+            }
+            Event::Finished(result) => {
+                assert_eq!(result, Ok("Ready"));
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        fs::read_to_string(extra.path().join(filename)).unwrap(),
+        "updated"
+    );
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
+    let stale = selected.folder.take().unwrap();
+    selected.folder = Some(mera_core::project::WorkspaceFolder::new(
+        stale.id().clone(),
+        folder.path().to_string_lossy(),
+    ));
+    let mut denied = Turn::start(
+        h.host.clone(),
+        project.clone(),
+        selected,
+        prompt.into(),
+        Default::default(),
+    );
+    assert!(matches!(
+        denied.events.recv().await,
+        Some(Event::Finished(Err("Select an authorized folder again")))
+    ));
     model.abort();
     h.stop().await;
 }
