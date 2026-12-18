@@ -4,6 +4,8 @@ pub(crate) mod command;
 pub use command::Scope as CommandScope;
 mod launch;
 mod model;
+mod preferences;
+pub use preferences::ModelFields;
 mod protocol;
 
 use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};

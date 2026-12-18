@@ -15,7 +15,11 @@ use mera_core::project::WorkspaceFolder;
 
 use tokio::sync::oneshot;
 
+pub struct OpenAgentSettings;
+impl gpui_kit::EventEmitter<OpenAgentSettings> for AgentPanel {}
+
 pub struct AgentPanel {
+    model: String,
     store: Entity<BoardStore>,
     input: Entity<InputState>,
     epoch: u64,
@@ -60,6 +64,7 @@ impl AgentPanel {
             }
         });
         let mut panel = Self {
+            model: Self::model_label(&store, cx),
             selected: None,
             loading: false,
             access: Access::Read,
@@ -79,6 +84,41 @@ impl AgentPanel {
         };
         panel.next_folder(cx);
         panel
+    }
+
+    fn model_label(store: &Entity<BoardStore>, cx: &Context<Self>) -> String {
+        mera_agent_adapter::acp::Settings::desktop(
+            store.read(cx).bridge().app_data_dir().to_owned(),
+        )
+        .and_then(|s| s.current())
+        .map(|(_, m)| m.model)
+        .unwrap_or_else(|_| "Set up a model".into())
+    }
+
+    pub fn check_connection(
+        &self,
+        cx: &gpui_kit::App,
+    ) -> Result<mera_agent_adapter::acp::Turn, &'static str> {
+        let store = self.store.read(cx);
+        let folder = self
+            .selected
+            .clone()
+            .ok_or("Add a workspace folder on the canvas first.")?;
+        store.bridge().start_agent(
+            store.active_project_id().clone(),
+            Action::List,
+            folder,
+            Access::Read,
+        )
+    }
+
+    pub fn busy(&self) -> bool {
+        self.running
+    }
+    pub fn settings_saved(&mut self, cx: &mut Context<Self>) {
+        self.model = Self::model_label(&self.store, cx);
+        self.access = Access::Read;
+        self.changed_scope(cx);
     }
 
     pub fn deactivate(&mut self) {
@@ -470,6 +510,27 @@ impl Render for AgentPanel {
             .text_sm()
             .text_color(p.fg)
             .child(header)
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(p.fg2)
+                            .child(self.model.clone()),
+                    )
+                    .child(
+                        Button::new("agent-settings")
+                            .small()
+                            .label("Settings")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAgentSettings))),
+                    ),
+            )
             .child(controls)
             .child(conversations)
             .when(self.picker, |el| {

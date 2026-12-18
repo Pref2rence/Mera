@@ -29,6 +29,21 @@ Manual editing remains available without an agent.
 
 ## TARS in GPUI (preview)
 
+Open **Settings → Agent** or **Canvas → TARS → Settings** in `mera-gpui`.
+Enter a trusted absolute path to TARS with ACP v1 and HTTP MCP support.
+Choose **Import TARS default** to preview the default model from `~/.tars`,
+or enter the model, protocol, full endpoint and API key manually.
+**Save settings** copies the selection to Mera for all projects and returns
+file access to read-only. It leaves CLI files untouched. Import is a snapshot.
+A blank key reuses the stored credential only for the same protocol and endpoint.
+Mera writes `desktop.toml` and a separate private `desktop-key-*` file (0600)
+under `~/.mera-tars`. The saved settings take precedence over the manual profile.
+`MERA_TARS_BIN` overrides the saved executable.
+After adding a folder, **Check TARS** verifies the saved executable, sandbox,
+ACP handshake and session list without sending a model request.
+
+For manual setup or an existing profile, follow steps 1–2. Otherwise start at step 3.
+
 1. Choose a trusted, absolute path to a TARS executable supporting ACP v1,
    session list, load, resume and HTTP MCP. Set `MERA_TARS_BIN` if it is outside
    `~/.local/bin/tars`. TARS runs locally and is installed separately.

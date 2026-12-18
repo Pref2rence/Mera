@@ -56,6 +56,7 @@ struct MeraWorkbench {
     history_ix: usize,
     sidebar_collapsed: bool,
     inspector_open: bool,
+    agent_settings: Option<Entity<panels::AgentSettings>>,
     settings_open: bool,
     _subs: Vec<Subscription>,
 }
@@ -82,6 +83,15 @@ impl MeraWorkbench {
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+
+        let agent_sub = cx.subscribe_in(
+            &agent,
+            window,
+            |this, _, _: &panels::OpenAgentSettings, window, cx| {
+                this.open_settings(window, cx);
+                this.show_agent_settings(window, cx);
+            },
+        );
 
         let sidebar_sub = cx.subscribe_in(
             &sidebar,
@@ -151,9 +161,11 @@ impl MeraWorkbench {
             history_ix: 0,
             sidebar_collapsed: false,
             inspector_open: true,
+            agent_settings: None,
             settings_open: false,
             _subs: vec![
                 store_sub,
+                agent_sub,
                 sidebar_sub,
                 canvas_sub,
                 inspector_sub,
@@ -245,6 +257,15 @@ impl MeraWorkbench {
         }
     }
 
+    fn show_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.agent_settings.is_none() {
+            let data = self.store.read(cx).bridge().app_data_dir().to_owned();
+            self.agent_settings =
+                Some(cx.new(|cx| panels::AgentSettings::new(data, self.agent.clone(), window, cx)));
+            cx.notify();
+        }
+    }
+
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_overlay
             .update(cx, |overlay, cx| overlay.close(cx));
@@ -257,6 +278,7 @@ impl MeraWorkbench {
 
     fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings_open {
+            self.agent_settings = None;
             self.settings_open = false;
             self.focus_active_route(window, cx);
             cx.notify();
@@ -272,6 +294,7 @@ impl MeraWorkbench {
     }
 
     fn toggle_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.agent_settings = None;
         self.settings_open = false;
         let currently_open = self.palette_overlay.read(cx).is_open();
         self.palette_overlay.update(cx, |overlay, cx| {
@@ -651,7 +674,43 @@ impl MeraWorkbench {
                                             .size(px(15.))
                                             .text_color(palette.fg2),
                                     )
-                                    .child("Settings"),
+                                    .child("Settings")
+                                    .child(div().ml_4().flex().gap_1().children(
+                                        ["General", "Agent"].into_iter().enumerate().map(
+                                            |(ix, title)| {
+                                                let selected =
+                                                    self.agent_settings.is_some() == (ix == 1);
+                                                div()
+                                                    .id(("settings-tab", ix))
+                                                    .px_3()
+                                                    .py_1()
+                                                    .rounded(px(RADIUS_SM))
+                                                    .cursor_pointer()
+                                                    .bg(if selected {
+                                                        palette.agent_soft
+                                                    } else {
+                                                        palette.surface
+                                                    })
+                                                    .text_color(if selected {
+                                                        palette.agent
+                                                    } else {
+                                                        palette.fg2
+                                                    })
+                                                    .hover(|s| s.bg(palette.hover))
+                                                    .child(title)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            if ix == 1 {
+                                                                this.show_agent_settings(window, cx)
+                                                            } else {
+                                                                this.agent_settings = None;
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    ))
+                                            },
+                                        ),
+                                    )),
                             )
                             .child(
                                 div()
@@ -671,7 +730,10 @@ impl MeraWorkbench {
                                     .child(Icon::new(IconName::X).size(px(15.))),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().child(self.settings.clone())),
+                    .child(div().flex_1().min_h_0().child(match &self.agent_settings {
+                        Some(panel) => panel.clone().into_any_element(),
+                        None => self.settings.clone().into_any_element(),
+                    })),
             )
             .into_any_element()
     }

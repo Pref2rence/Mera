@@ -989,6 +989,11 @@ endpoint="http://{addr}/chat"
     };
     let mut saved = None;
     for i in 0..4 {
+        if i == 1 {
+            // Adopt the same model in desktop settings and resume the original store.
+            let (binary, fields) = settings.current().unwrap();
+            settings.save(&binary, &fields, "", false).unwrap();
+        }
         let cancel = tokio_util::sync::CancellationToken::new();
         let prompt = match i {
             2 => "cancel probe".to_owned(),

@@ -84,21 +84,15 @@ pub(super) async fn prepare(
     if !s.binary.is_absolute() || !s.home.is_absolute() {
         return Err("Use absolute TARS paths");
     }
-    let binary = s
-        .binary
+    let (executable, model) = s.effective()?;
+    let binary = executable
         .canonicalize()
         .map_err(|_| "Set MERA_TARS_BIN to a trusted TARS executable with ACP v1")?;
     let home = s
         .home
         .canonicalize()
-        .map_err(|_| "Set up ~/.mera-tars/profile/config.toml first")?;
+        .map_err(|_| "Open Settings → Agent to configure TARS")?;
     let profile = home.join("profile");
-    if profile.join("config.toml").is_symlink()
-        || !profile.join("config.toml").is_file()
-        || profile.is_symlink()
-    {
-        return Err("Missing TARS profile/config.toml");
-    }
     let app = s
         .app_data
         .canonicalize()
@@ -115,7 +109,7 @@ pub(super) async fn prepare(
             return Err("Choose a workspace separate from Mera data, TARS and its settings");
         }
     }
-    let model = super::model::Model::load(&profile)?;
+
     let mut digest = Sha256::new();
     digest.update(model.identity());
     digest.update([0]);

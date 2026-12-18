@@ -14,13 +14,13 @@ use std::{fs, path::Path, time::Duration};
 use tokio::net::TcpListener;
 
 pub(super) struct Model {
-    endpoint: Url,
-    name: String,
-    provider: String,
-    key: String,
+    pub(super) endpoint: Url,
+    pub(super) name: String,
+    pub(super) provider: String,
+    pub(super) key: String,
 }
 
-fn read(path: &Path) -> Result<toml::Value> {
+pub(super) fn read(path: &Path) -> Result<toml::Value> {
     fs::read_to_string(path)
         .ok()
         .and_then(|text| toml::from_str(&text).ok())
@@ -28,7 +28,12 @@ fn read(path: &Path) -> Result<toml::Value> {
 }
 impl Model {
     pub fn load(profile: &Path) -> Result<Self> {
-        let config = read(&profile.join("config.toml"))?;
+        Self::from_config(
+            &read(&profile.join("config.toml"))?,
+            &profile.join("credentials.toml"),
+        )
+    }
+    pub(super) fn from_config(config: &toml::Value, path: &Path) -> Result<Self> {
         let default = config
             .get("default_profile")
             .and_then(|v| v.as_str())
@@ -62,7 +67,7 @@ impl Model {
                 "Use HTTPS or HTTP on 127.0.0.1 without URL credentials, query or fragment",
             );
         }
-        let path = profile.join("credentials.toml");
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -73,7 +78,7 @@ impl Model {
                 return Err("Use a regular credentials.toml with permissions 0600");
             }
         }
-        let creds = read(&path)?;
+        let creds = read(path)?;
         let id = item
             .get("credential")
             .and_then(|v| v.as_str())

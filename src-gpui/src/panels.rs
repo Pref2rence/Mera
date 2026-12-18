@@ -1,5 +1,7 @@
 mod agent;
-pub use agent::AgentPanel;
+pub use agent::{AgentPanel, OpenAgentSettings};
+mod agent_settings;
+pub use agent_settings::AgentSettings;
 mod assets;
 mod collections;
 mod inspector;
