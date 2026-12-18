@@ -129,8 +129,19 @@ impl Client<'_> {
             return Ok(cancelled);
         }
         let preview = match tool {
+            Some(super::command::NAME) => {
+                if self.launch.access != super::Access::Commands
+                    || super::command::script(args).is_none()
+                {
+                    return Ok(cancelled);
+                }
+                format!(
+                    "Offline shell · {:?}\nRead-only files. Output goes to the model.\n{args:#}",
+                    self.launch.cwd
+                )
+            }
             Some(name) if args.is_object() => format!("{name}\n{args:#}"),
-            None if self.launch.access != super::Access::Read
+            None if self.launch.access == super::Access::Edit
                 && call["kind"] == "edit"
                 && matches!(call["name"].as_str(), Some("write_file" | "edit_file")) =>
             {

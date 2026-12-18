@@ -21,6 +21,7 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::acp::command;
 use crate::host::HostContext;
 use crate::projection::{self, Projection};
 use crate::registry::{ConnectionBinding, ConnectionScope};
@@ -96,6 +97,13 @@ impl OperationMcpServer {
         let infos: Vec<OperationInfo> = workspace.operation_service().list(&project).await;
         let projection = projection::project(&infos)
             .map_err(|error| ErrorData::internal_error(error.to_string(), None))?;
+        if self.host.command_scope().is_some() && projection.operation_for(command::NAME).is_some()
+        {
+            return Err(ErrorData::internal_error(
+                "Conflicting offline shell tool",
+                None,
+            ));
+        }
         Ok((binding, project, workspace, projection))
     }
 }
@@ -121,7 +129,11 @@ impl ServerHandler for OperationMcpServer {
         context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
         let (_, _, _, projection) = self.projection(&context).await?;
-        Ok(ListToolsResult::with_all_items(projection.tools().to_vec()))
+        let mut tools = projection.tools().to_vec();
+        if self.host.command_scope().is_some() {
+            tools.push(command::tool());
+        }
+        Ok(ListToolsResult::with_all_items(tools))
     }
 
     async fn call_tool(
@@ -131,12 +143,6 @@ impl ServerHandler for OperationMcpServer {
     ) -> Result<CallToolResponse, ErrorData> {
         let (binding, project, workspace, projection) = self.projection(&context).await?;
         let tool = request.name.as_ref();
-        let Some(operation) = projection.operation_for(tool) else {
-            return Ok(tool_error(format!(
-                "tool `{tool}` is not exposed by this server"
-            )));
-        };
-
         let input = match request.arguments {
             Some(arguments) => Value::Object(arguments),
             None => json!({}),
@@ -144,6 +150,25 @@ impl ServerHandler for OperationMcpServer {
         if !self.host.authorize_tool(tool, &input) {
             return Ok(tool_error("No matching approval for this operation".into()));
         }
+        if tool == command::NAME
+            && let Some(scope) = self.host.command_scope()
+        {
+            return Ok(
+                match scope
+                    .run(&input, context.ct.clone(), &workspace, &project)
+                    .await
+                {
+                    Ok(output) => CallToolResult::structured(output).into(),
+                    Err(error) => tool_error(error.into()),
+                },
+            );
+        }
+        let Some(operation) = projection.operation_for(tool) else {
+            return Ok(tool_error(format!(
+                "tool `{tool}` is not exposed by this server"
+            )));
+        };
+
         let actor = CommandActor::new(CommandActorKind::Agent)
             .with_id(binding.id.clone())
             .with_label(binding.label.clone());

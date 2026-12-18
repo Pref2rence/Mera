@@ -3,8 +3,8 @@
 //!
 //! The adapter is a layer above the host, not part of it. It reads the current
 //! workspace through [`HostContext`] on every request, authenticates each
-//! connection with a bearer token, and turns each tool call into one
-//! `OperationService::invoke` call whose actor is the connection's binding.
+//! connection with a bearer token, and invokes workspace operations as the
+//! bound actor. Hosted shell turns also expose an isolated command runner.
 //! It never depends on Tauri.
 
 pub mod acp;

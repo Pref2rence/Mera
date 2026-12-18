@@ -23,6 +23,11 @@ pub trait HostContext: Send + Sync {
     /// The project a connection that follows the active project resolves to.
     fn active_project(&self) -> ProjectId;
 
+    /// Only a hosted, explicitly enabled turn can supply an offline runner.
+    fn command_scope(&self) -> Option<&crate::acp::CommandScope> {
+        None
+    }
+
     /// A hosted session may require a matching single-use grant before dispatch.
     fn authorize_tool(&self, _tool: &str, _input: &serde_json::Value) -> bool {
         true

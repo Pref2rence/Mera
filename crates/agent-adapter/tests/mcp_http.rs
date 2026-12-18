@@ -903,12 +903,13 @@ async fn hosted_tars() {
             async move {
                 let msgs = req["messages"].as_array().unwrap();
                 let last = msgs.last().unwrap();
+                let shell=msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="shell probe";
                 let edit = msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="edit probe";
                 let (delta, reason) = if edit && last["role"]=="tool" && msgs[msgs.len()-2]["tool_calls"][0]["function"]["name"]=="read_file" {
                     let args=json!({"path":"created.txt","edits":[{"old_text":"accepted","new_text":"updated"}]});
                     (json!({"tool_calls":[{"index":0,"type":"function","id":format!("edit_{}",msgs.len()),"function":{"name":"edit_file","arguments":args.to_string()}}]}),"tool_calls")
                 } else if last["role"] == "tool" {
-                    (json!({"content":"done"}), "stop")
+                    if shell { (json!({"content":last["content"]}),"stop") }else{(json!({"content":"done"}), "stop")}
                 } else if last["content"] == "cancel probe" {
                     signal.notify_one();
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -917,9 +918,10 @@ async fn hosted_tars() {
                     let tools=req["tools"].as_array().unwrap();
                     let has=|name:&str|tools.iter().any(|t|t["function"]["name"]==name);
                     assert!(!has("run_command"));
+                    assert_eq!(has("mcp_mera_offline_shell"),shell);
                     for tool in ["write_file","edit_file"] {assert_eq!(has(tool),edit || last["content"]=="file probe");}
                     let remove = last["content"].as_str().unwrap().strip_prefix("Remove ");
-                    let name = if edit {"read_file"} else if last["content"]=="file probe" {"write_file"} else if remove.is_some() {
+                    let name = if shell {"mcp_mera_offline_shell"} else if edit {"read_file"} else if last["content"]=="file probe" {"write_file"} else if remove.is_some() {
                         "mcp_mera_board__remove_items"
                     } else {
                         "mcp_mera_board__add_notes"
@@ -927,6 +929,7 @@ async fn hosted_tars() {
                     let tools = req["tools"].as_array().unwrap();
                     assert!(tools.iter().any(|t| t["function"]["name"] == name));
                     let args = match remove {
+                        _ if shell=>json!({"command":"cat created.txt"}),
                         _ if name=="read_file"=>json!({"path":"created.txt"}),
                         _ if name=="write_file"=>json!({"path":"created.txt","content":"accepted"}),
                         Some(id) => json!({"item_ids":[id]}),
@@ -1163,6 +1166,40 @@ endpoint="http://{addr}/chat"
         "updated"
     );
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
+    selected.access = Access::Commands;
+    for allow in [false, true] {
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            selected.clone(),
+            "shell probe".into(),
+            Default::default(),
+        );
+        let mut reply = String::new();
+        let mut asked = false;
+        loop {
+            match turn.events.recv().await.unwrap() {
+                Event::Approval { preview, decision } => {
+                    assert!(
+                        !asked
+                            && preview.contains("Offline shell")
+                            && preview.contains("cat created.txt"),
+                        "{preview}"
+                    );
+                    asked = true;
+                    decision.send(allow).unwrap();
+                }
+                Event::Text(t) => reply.push_str(&t),
+                Event::Finished(result) => {
+                    assert_eq!(result, Ok("Ready"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(asked);
+        assert_eq!(reply.contains("updated"), allow, "{reply}");
+    }
     let stale = selected.folder.take().unwrap();
     selected.folder = Some(mera_core::project::WorkspaceFolder::new(
         stale.id().clone(),

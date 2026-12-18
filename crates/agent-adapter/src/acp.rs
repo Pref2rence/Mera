@@ -1,5 +1,7 @@
 //! One sandboxed TARS process per turn. The MCP credential and approvals
 //! expire with the turn. Only the project-scoped TARS store survives.
+pub(crate) mod command;
+pub use command::Scope as CommandScope;
 mod launch;
 mod model;
 mod protocol;
@@ -33,6 +35,7 @@ pub enum Access {
     #[default]
     Read,
     Edit,
+    Commands,
 }
 
 #[derive(Clone)]
@@ -88,6 +91,7 @@ impl Turn {
             host,
             project,
             stop: stop.clone(),
+            commands: Default::default(),
             grants: Mutex::default(),
         });
         let settled = CancellationToken::new();
@@ -109,6 +113,7 @@ struct Gate {
     host: Arc<dyn HostContext>,
     project: ProjectId,
     stop: CancellationToken,
+    commands: std::sync::OnceLock<command::Scope>,
     grants: Mutex<Vec<(String, Value)>>,
 }
 
@@ -118,6 +123,9 @@ impl HostContext for Gate {
     }
     fn active_project(&self) -> ProjectId {
         self.host.active_project()
+    }
+    fn command_scope(&self) -> Option<&command::Scope> {
+        self.commands.get()
     }
     fn authorize_tool(&self, tool: &str, input: &Value) -> bool {
         if self.stop.is_cancelled() || self.active_project() != self.project {
@@ -195,6 +203,9 @@ async fn run(
             return Err(error);
         }
     };
+    if let Some(scope) = launch.commands.clone() {
+        let _ = gate.commands.set(scope);
+    }
     let monitor = async {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;
@@ -235,6 +246,7 @@ mod tests {
             host: Arc::new(Stub),
             project: ProjectId::new("other"),
             stop: CancellationToken::new(),
+            commands: Default::default(),
             grants: Mutex::new(vec![grant.clone()]),
         };
         assert!(!gate.authorize_tool("remove", &args));

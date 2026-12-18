@@ -63,12 +63,22 @@ requests can include file contents and tool results. Trust the provider
 and the host profile directory.
 
 Each turn uses one selected folder. **Read only** allows `read_file`.
-**Enable edits** grants the trusted TARS process OS write access to that
+**Edit** grants the trusted TARS process OS write access to that
 folder and enables `write_file` and `edit_file` in ask mode. Review the
 target and diff before approving each change. Diffs over 64 KiB are refused.
-File changes are outside canvas undo. Shell execution stays disabled because
-the nested sandbox probe needs listener permissions denied by the host.
-Canvas operations still require MCP approval in either file mode. TARS
+File changes are outside canvas undo.
+
+**Shell** keeps the workspace read-only and adds the hosted `offline_shell`
+MCP tool. Review every command and its working directory before granting
+one run. Mera runs `/bin/sh -c` in a separate offline Seatbelt process with
+a cleared environment, system tools and a disposable writable `$TMPDIR`.
+The agent's own `run_command` remains disabled. Command output goes to the
+model and can include sensitive workspace files. Only run trusted commands.
+Use short foreground jobs. Limits are 768 command bytes, 15 seconds and
+16 KiB each for stdout and stderr. Background jobs are unsupported.
+The manual MCP server does not offer this tool.
+
+Canvas operations still require MCP approval in all modes. TARS
 can write its private store. Mera data and the host model profile remain
 inaccessible to the agent.
 

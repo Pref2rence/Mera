@@ -16,6 +16,8 @@ pub enum SandboxProfileKind {
     ScriptStep,
     /// Long-lived agent workspace child process with workspace write access and carve-outs.
     AgentWorkspace,
+    /// Approved offline command, separate from the agent process.
+    AgentCommand,
 }
 
 /// Network access policy enforced by the OS sandbox.

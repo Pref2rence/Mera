@@ -337,10 +337,18 @@ pub async fn run_sandboxed(request: SandboxExecRequest) -> Result<SandboxRunOutp
         }
     };
 
-    let (stdout_bytes, stdout_truncated) =
-        join_stream_task(stdout_task, termination_reason != TerminationReason::Exited).await;
-    let (stderr_bytes, stderr_truncated) =
-        join_stream_task(stderr_task, termination_reason != TerminationReason::Exited).await;
+    // A short-lived shell can exit before children holding its pipes.
+    let command = effective_policy.profile == crate::SandboxProfileKind::AgentCommand;
+    #[cfg(unix)]
+    if command
+        && termination_reason == TerminationReason::Exited
+        && let Some(pid) = child_pid
+    {
+        unix_sys::kill_process_group(pid);
+    }
+    let bounded = command || termination_reason != TerminationReason::Exited;
+    let (stdout_bytes, stdout_truncated) = join_stream_task(stdout_task, bounded).await;
+    let (stderr_bytes, stderr_truncated) = join_stream_task(stderr_task, bounded).await;
 
     Ok(SandboxRunOutput {
         backend: launch.backend,
@@ -356,9 +364,9 @@ pub async fn run_sandboxed(request: SandboxExecRequest) -> Result<SandboxRunOutp
 
 async fn join_stream_task(
     handle: tokio::task::JoinHandle<(Vec<u8>, bool)>,
-    was_killed: bool,
+    bounded: bool,
 ) -> (Vec<u8>, bool) {
-    if was_killed {
+    if bounded {
         let abort_handle = handle.abort_handle();
         match tokio::time::timeout(Duration::from_secs(2), handle).await {
             Ok(Ok(res)) => res,

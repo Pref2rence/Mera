@@ -282,10 +282,10 @@ impl Render for AgentPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(if self.access == Access::Read {
-                        "Files · Read only"
-                    } else {
-                        "Files · Ask to edit"
+                    .child(match self.access {
+                        Access::Read => "Read only",
+                        Access::Edit => "Ask to edit",
+                        Access::Commands => "Offline shell",
                     })
                     .when(!self.running && !self.loading, |row| {
                         row.child(
@@ -298,18 +298,42 @@ impl Render for AgentPanel {
                             row.child(
                                 Button::new("tars-mode")
                                     .small()
-                                    .label(if self.access == Access::Read {
-                                        "Enable edits"
-                                    } else {
+                                    .label(if self.access == Access::Edit {
                                         "Read only"
+                                    } else {
+                                        "Edit"
                                     })
                                     .on_click(cx.listener(|panel, _, _, cx| {
                                         panel.access = match panel.access {
-                                            Access::Read => Access::Edit,
+                                            Access::Read | Access::Commands => Access::Edit,
                                             Access::Edit => Access::Read,
                                         };
                                         panel.history.clear();
                                         panel.status = "Switched conversation".into();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("tars-shell")
+                                    .small()
+                                    .label(if self.access == Access::Commands {
+                                        "Read only"
+                                    } else {
+                                        "Shell"
+                                    })
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.access = if panel.access == Access::Commands {
+                                            Access::Read
+                                        } else {
+                                            Access::Commands
+                                        };
+                                        panel.history.clear();
+                                        panel.status = if panel.access == Access::Commands {
+                                            "Review each command · Files stay read-only"
+                                        } else {
+                                            "Switched conversation"
+                                        }
+                                        .into();
                                         cx.notify();
                                     })),
                             )

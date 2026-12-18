@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 
 pub(super) struct Launch {
     wrapper: SandboxLaunch,
+    pub commands: Option<super::CommandScope>,
     pub access: Access,
     pub cwd: PathBuf,
     pub folders: Vec<WorkspaceFolder>,
@@ -74,7 +75,7 @@ pub(super) async fn prepare(
         return Err("Choose a folder without overlapping authorized roots");
     }
     let tools = match s.access {
-        Access::Read => "read_file",
+        Access::Read | Access::Commands => "read_file",
         Access::Edit => "read_file,write_file,edit_file",
     };
     if !unchanged(folders) {
@@ -132,6 +133,9 @@ pub(super) async fn prepare(
     let stores = home.join("stores");
     // Preserve existing read-only sessions for the first folder.
     if selected != first || s.access != Access::Read {
+        if s.access == Access::Commands {
+            digest.update(b"offline-shell");
+        }
         digest.update(tools.as_bytes());
         digest.update([0]);
         digest.update(cwd.as_os_str().as_encoded_bytes());
@@ -164,7 +168,7 @@ pub(super) async fn prepare(
             }
         }
     }
-    let proxy = model.start(&store, &port_file, stop).await?;
+    let proxy = model.start(&store, &port_file, stop.clone()).await?;
     let mut policy = build_agent_workspace_sandbox_policy(std::slice::from_ref(selected), &app)
         .with_allow_host_paths(false);
     if !data.starts_with(&app) {
@@ -175,7 +179,10 @@ pub(super) async fn prepare(
     for other in folders.iter().filter(|f| *f != selected) {
         policy.deny_paths.push(other.path().into());
     }
-    if s.access == Access::Read {
+    let commands = (s.access == Access::Commands).then(|| {
+        super::CommandScope::new(cwd.clone(), folders, policy.deny_paths.clone(), home, stop)
+    });
+    if s.access != Access::Edit {
         policy.read_only_paths.append(&mut policy.read_write_paths);
     }
     let profile = proxy
@@ -198,6 +205,7 @@ pub(super) async fn prepare(
     let wrapper = resolve_sandbox_launch(&binary, &args, &policy)
         .map_err(|_| "Agent workspace sandbox unavailable")?;
     Ok(Launch {
+        commands,
         access: s.access,
         wrapper,
         folders: folders.to_vec(),

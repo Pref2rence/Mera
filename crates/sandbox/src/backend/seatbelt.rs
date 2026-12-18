@@ -114,6 +114,17 @@ pub(crate) fn build_seatbelt_spec(
         PathBuf::from("/private/etc"),
         PathBuf::from("/etc"),
     ];
+    if policy.profile == SandboxProfileKind::AgentCommand {
+        read_roots = vec![
+            "/System".into(),
+            "/bin".into(),
+            "/usr/bin".into(),
+            "/usr/lib".into(),
+            "/usr/share".into(),
+            "/dev/null".into(),
+            "/dev/urandom".into(),
+        ];
+    }
     if !matches!(policy.network, NetworkPolicy::AgentPorts(_))
         && let Some(parent) = program.parent()
         && !parent.as_os_str().is_empty()
@@ -127,8 +138,16 @@ pub(crate) fn build_seatbelt_spec(
         read_roots.push(projects_root.clone());
     }
 
-    let read_paths = expand_logical_and_canonical(read_roots);
-    let write_paths = expand_logical_and_canonical(policy.read_write_paths.iter().cloned());
+    // Command roots were canonical when authorized. Never add a new
+    // symlink target to the allowlist if a directory is replaced later.
+    let (read_paths, write_paths) = if policy.profile == SandboxProfileKind::AgentCommand {
+        (read_roots, policy.read_write_paths.clone())
+    } else {
+        (
+            expand_logical_and_canonical(read_roots),
+            expand_logical_and_canonical(policy.read_write_paths.iter().cloned()),
+        )
+    };
     let ro_carveouts = expand_logical_and_canonical(policy.read_only_carveouts.iter().cloned());
     let deny_paths = expand_logical_and_canonical(policy.deny_paths.iter().cloned());
 
@@ -181,6 +200,16 @@ pub(crate) fn build_seatbelt_spec(
     );
 
     match policy.profile {
+        SandboxProfileKind::AgentCommand => {
+            if policy.network != NetworkPolicy::Disabled || policy.allow_host_paths {
+                return Err(SandboxError::InvalidPolicy {
+                    reason: "Commands require offline isolation".into(),
+                });
+            }
+            sbpl.push_str(
+                "(deny sysctl-read (sysctl-name-prefix \"kern.proc\"))\n(deny process-info*)\n",
+            );
+        }
         SandboxProfileKind::ScriptStep => {
             sbpl.push_str(
                 "(allow ipc-posix-sem)\n\
