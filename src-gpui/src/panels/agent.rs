@@ -1,0 +1,283 @@
+use crate::state::BoardStore;
+use crate::theme::{MeraPalette, RADIUS_SM};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
+    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
+};
+use mera_agent_adapter::acp::Event;
+
+use tokio::sync::oneshot;
+
+pub struct AgentPanel {
+    store: Entity<BoardStore>,
+    input: Entity<InputState>,
+    epoch: u64,
+    running: bool,
+    status: String,
+    history: String,
+    scroll: ScrollHandle,
+    approval: Option<(String, oneshot::Sender<bool>)>,
+    _subs: Vec<Subscription>,
+}
+
+impl AgentPanel {
+    pub fn new(store: Entity<BoardStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Ask TARS about this canvas…"));
+        let epoch = store.read(cx).project_epoch();
+        let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                this.send(window, cx);
+            }
+        });
+        let projects = cx.observe_in(&store, window, |this, store, window, cx| {
+            let epoch = store.read(cx).project_epoch();
+            if epoch != this.epoch {
+                this.epoch = epoch;
+                this.history.clear();
+                this.input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+                this.status = "Ready".into();
+                this.approval = None;
+                this.running = false;
+                cx.notify();
+            }
+        });
+        Self {
+            store,
+            input,
+            epoch,
+            running: false,
+            status: "Ready".into(),
+            history: String::new(),
+            scroll: ScrollHandle::new(),
+            approval: None,
+            _subs: vec![enter, projects],
+        }
+    }
+
+    fn folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Authorize project workspace folder".into()),
+        });
+        let epoch = self.epoch;
+        let store = self.store.read(cx);
+        let bridge = store.bridge().clone();
+        let project = store.active_project_id().clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            if bridge.active_project_id() != project {
+                return;
+            }
+            let result = bridge
+                .runtime()
+                .spawn({
+                    let workspace = bridge.desktop_host().workspace_arc();
+                    async move { workspace.project_service().add_folder(&project, path).await }
+                })
+                .await;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch {
+                    return;
+                }
+                panel.status = match result {
+                    Ok(Ok(folder)) => {
+                        panel.history.clear();
+                        format!("New session · Added {}", folder.path())
+                    }
+                    _ => "Folder unavailable or already authorized".into(),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let prompt = self.input.read(cx).value().to_string();
+        if self.running || prompt.trim().is_empty() {
+            return;
+        }
+        let store = self.store.read(cx);
+        let bridge = store.bridge().clone();
+        let project = store.active_project_id().clone();
+        let mut turn = match bridge.start_agent(project, prompt.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                self.status = e.into();
+                cx.notify();
+                return;
+            }
+        };
+        let epoch = self.epoch;
+        self.scroll.scroll_to_bottom();
+        self.running = true;
+        self.status = "Working…".into();
+        self.history
+            .push_str(&format!("\nYou   {prompt}\n\nTARS   "));
+        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            while let Some(event) = turn.events.recv().await {
+                let finished = matches!(event, Event::Finished(_));
+                if this
+                    .update(cx, |panel, cx| {
+                        if panel.epoch != epoch {
+                            return false;
+                        }
+                        match event {
+                            Event::Text(text) => panel.history.push_str(&text),
+                            Event::Tool(title) => panel.history.push_str(&format!("\n› {title}\n")),
+                            Event::Approval { preview, decision } => {
+                                panel.status = "Approval required".into();
+                                panel.approval = Some((preview, decision));
+                            }
+                            Event::Finished(result) => {
+                                panel.status = result.unwrap_or_else(|e| e).into();
+                                panel.running = false;
+                                panel.approval = None;
+                                panel.history.push('\n');
+                            }
+                        }
+                        if panel.history.len() > 65536 {
+                            let start = panel
+                                .history
+                                .ceil_char_boundary(panel.history.len() - 49152);
+                            panel.history.drain(..start);
+                        }
+                        panel.scroll.scroll_to_bottom();
+                        cx.notify();
+                        true
+                    })
+                    .ok()
+                    != Some(true)
+                    || finished
+                {
+                    break;
+                }
+            }
+        })
+        .detach()
+    }
+
+    fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some((_, tx)) = self.approval.take() {
+            let _ = tx.send(allow);
+            self.status = "Working…".into();
+            cx.notify()
+        }
+    }
+}
+
+impl Render for AgentPanel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = MeraPalette::for_theme(cx.theme());
+        let project = self
+            .store
+            .read(cx)
+            .active_project()
+            .map(|p| p.name.clone())
+            .unwrap_or_default();
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().font_semibold().text_color(p.agent).child("TARS"))
+            .child(div().text_xs().text_color(p.fg3).child(project));
+        let intro=div().p_3().rounded(px(RADIUS_SM)).bg(p.agent_soft).text_color(p.fg)
+            .child("Ask TARS to arrange notes or inspect your canvas. Review each Mera tool call before it runs. Add a trusted workspace folder to get started.");
+        let transcript = div()
+            .flex_1()
+            .min_h_0()
+            .id("tars-history")
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .when(self.history.is_empty(), |el| el.child(intro))
+            .child(self.history.clone());
+        let actions =
+            div()
+                .flex()
+                .justify_between()
+                .when(!self.running, |el| {
+                    el.child(
+                        Button::new("tars-folder")
+                            .small()
+                            .label("Add folder")
+                            .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
+                    )
+                    .child(
+                        Button::new("tars-send")
+                            .small()
+                            .primary()
+                            .label("Send")
+                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
+                    )
+                })
+                .when(self.running, |el| {
+                    el.child(Button::new("tars-cancel").small().label("Stop").on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.store.read(cx).bridge().stop_agent();
+                            this.approval = None;
+                            this.status = "Stopping…".into();
+                            cx.notify()
+                        }),
+                    ))
+                });
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_3()
+            .text_sm()
+            .text_color(p.fg)
+            .child(header)
+            .child(transcript)
+            .child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
+            .when_some(self.approval.as_ref(), |el, (preview, _)| {
+                let reject = Button::new("tars-reject")
+                    .small()
+                    .label("Reject")
+                    .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx)));
+                let allow = Button::new("tars-allow")
+                    .small()
+                    .primary()
+                    .label("Allow once")
+                    .on_click(cx.listener(|this, _, _, cx| this.decide(true, cx)));
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_2()
+                        .rounded(px(RADIUS_SM))
+                        .bg(p.ground)
+                        .child(
+                            div()
+                                .id("tars-preview")
+                                .max_h(px(210.))
+                                .overflow_y_scrollbar()
+                                .text_xs()
+                                .child(preview.clone()),
+                        )
+                        .child(div().flex().gap_2().child(reject).child(allow)),
+                )
+            })
+            .child(Input::new(&self.input))
+            .child(actions)
+    }
+}

@@ -23,12 +23,47 @@ mods (`mod-sdk`).
 
 The goal is an agent as the main way to work: you describe what you want, and
 it gathers and organizes material, composes operations and recipes, runs them
-and iterates with you. Today agents reach that path through the operator adapter
-`mera-agent-adapter`, which serves the workspace operation table as MCP tools
-over a token-guarded loopback connection; the desktop app can start it in
-development from `MERA_MCP_PORT` and `MERA_MCP_TOKEN`. An ACP client that hosts
-an agent such as Tarz is still pending. Until then MCP clients can use the same
-operations, and the human path is complete without either.
+and iterates with you. The GPUI canvas hosts TARS as its default
+agent. The operator adapter exposes project operations to TARS as MCP tools.
+Manual editing remains available without an agent.
+
+## TARS in GPUI (preview)
+
+1. Choose a trusted, absolute path to a TARS executable supporting ACP v1,
+   session resume and HTTP MCP. Set `MERA_TARS_BIN` if it is outside
+   `~/.local/bin/tars`. TARS runs locally and is installed separately.
+2. Create a dedicated `~/.mera-tars/profile/config.toml` with your TARS model
+   profile. Use a private `credentials.toml` beside it (mode 0600). For example,
+   with a profile named `work`, run
+   `TARS_HOME="$HOME/.mera-tars/profile" "$MERA_TARS_BIN" auth set work` after
+   setting the executable path. Keep this profile free of extra MCP servers.
+   The child uses a cleared environment. It cannot use keys from your shell.
+   Set `MERA_TARS_HOME` to change the absolute parent of `profile/` and `stores/`.
+3. Run `cargo run -p mera-gpui`, open **Canvas → TARS**, and use **Add folder**
+   to authorize a trusted project folder if needed. The first folder is the
+   working directory. Keep workspace folders separate from the executable,
+   agent home and Mera data. Ask TARS to add three notes in one batch.
+4. Review the proposed tool and arguments. **Allow once** grants one matching
+   call. **Reject** denies it. Incomplete MCP argument previews are denied.
+   **Stop** cancels the turn. It cannot reverse a completed change. Use canvas
+   undo for board changes.
+
+Every turn starts a sandboxed subprocess with network access, the TARS
+`read_file` tool, and a fresh project-bound loopback MCP credential. The
+sandbox permits writes to authorized workspace folders and the project’s
+private TARS store. It protects Git metadata and Mera data. Model requests can
+include file contents and tool results. Use only trusted folders and providers.
+The launcher requires macOS Seatbelt or Linux Bubblewrap. It fails closed
+when the wrapper is unavailable. The Tauri shell has no TARS panel yet.
+
+TARS resumes the session for the same project and authorized folder set.
+Changing folders starts a separate conversation. The panel shows messages
+from this visit only. Saved sessions retain their original model settings.
+If a request fails, inspect the canvas before retrying.
+
+To exercise the complete Rust adapter with a local model fixture, set
+`MERA_TARS_BIN` and run
+`cargo test -p mera-agent-adapter --test mcp_http hosted_tars -- --ignored`.
 
 ## Architecture
 
@@ -41,9 +76,7 @@ change records who made it (`CommandActor`). The agent is a peer operator that
 shares the user's domain model and operation paths - not a chatbot bolted onto
 an editor, and not an external tool that only sees an API.
 
-Today humans drive the pipeline through the desktop app, while agents can reach
-the same operations through `mera-agent-adapter`'s development MCP
-connection. Editing, saving and undo/redo work fully without an agent.
+TARS reaches the same operations through a session-specific MCP connection. Editing, saving and undo/redo work fully without an agent.
 
 ### Project, Board and Mods
 
@@ -101,7 +134,7 @@ crates/mod-sdk/           mod-sdk - mod manifest, interface, JSON-RPC protocol, 
 crates/sandbox/           mera-sandbox - cross-platform OS sandbox drivers, resource limits, and process-group runner
 mods/text/                text-mod - first-party text mod: six deterministic document operations over the mod protocol
 crates/app-host/          mera-app-host - WorkspaceHost, Project/Board/Library/Collection/Recipe/DynamicWorkflow/ModManager/StorageBudget services
-crates/agent-adapter/     mera-agent-adapter - operator adapter: projects the operation table as an MCP tool server
+crates/agent-adapter/     mera-agent-adapter - operator adapter: MCP tools and TARS ACP client
 crates/package-installer/ mera-package-installer - shared TUF Ed25519 verification, safe archive extraction, atomic staging/promote
 crates/aigc/              sealed read-only archive of 10 AIGC/worker/runtime crates (excluded from workspace)
 ui/                       React 19 + Vite 7 frontend, Bun-managed
@@ -147,8 +180,8 @@ change. Where it stands today:
   future AIGC mod isolation.
 - `mera-agent-adapter` serves the operation table as MCP tools over a loopback
   connection; the desktop app starts it in development from `MERA_MCP_PORT` and
-  `MERA_MCP_TOKEN`. The ACP client that hosts an agent, and the in-app agent
-  panel, are pending.
+  `MERA_MCP_TOKEN`. GPUI starts its own private MCP connection for TARS
+  independently of these development settings.
 
 ## License
 

@@ -1,3 +1,5 @@
+mod agent;
+pub use agent::AgentPanel;
 mod assets;
 mod collections;
 mod inspector;

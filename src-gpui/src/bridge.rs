@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use mera_agent_adapter::acp::{CancellationToken, Settings, Turn};
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
 use mera_app_host::dto::{
     ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto,
@@ -41,6 +42,7 @@ pub struct HostBridge {
     host: DesktopHost,
     app_data_dir: PathBuf,
     mcp_adapter: AgentAdapterState,
+    agent_turn: std::sync::Mutex<Option<(CancellationToken, CancellationToken)>>,
     next_item_seq: AtomicU64,
 }
 
@@ -65,6 +67,7 @@ impl HostBridge {
             host,
             app_data_dir,
             mcp_adapter: AgentAdapterState::empty(),
+            agent_turn: Default::default(),
             next_item_seq: AtomicU64::new(1),
         });
 
@@ -114,6 +117,7 @@ impl HostBridge {
             host,
             app_data_dir: roots.app_data_dir,
             mcp_adapter,
+            agent_turn: Default::default(),
             next_item_seq: AtomicU64::new(1),
         });
 
@@ -271,6 +275,7 @@ impl HostBridge {
     }
 
     pub fn delete_project(&self, project_id: &str) -> Result<(), AppHostError> {
+        self.stop_agent();
         self.runtime.block_on(async {
             let projects = self.host.list_projects().await?;
             if projects.len() <= 1 && projects.iter().any(|p| p.id == project_id) {
@@ -284,6 +289,7 @@ impl HostBridge {
     }
 
     pub fn set_active_project(&self, project_id: &str) -> Result<ProjectDto, AppHostError> {
+        self.stop_agent();
         self.runtime
             .block_on(self.host.set_active_project(project_id))
     }
@@ -1025,9 +1031,42 @@ impl HostBridge {
         Ok(res.is_some())
     }
 
-    /// Gracefully stop the MCP adapter (if running) and registered mods.
+    pub fn start_agent(&self, project: ProjectId, prompt: String) -> Result<Turn, &'static str> {
+        let settings = Settings::desktop(self.app_data_dir.clone())?;
+        let mut active = self.agent_turn.lock().expect("agent turn");
+        if let Some((_, done)) = active.as_ref()
+            && !done.is_cancelled()
+        {
+            return Err("Wait for the previous turn to finish closing.");
+        }
+        let stop = CancellationToken::new();
+        let _runtime = self.runtime.enter();
+        let turn = Turn::start(
+            Arc::new(self.host.clone()),
+            project,
+            settings,
+            prompt,
+            stop.clone(),
+        );
+        *active = Some((stop, turn.settled.clone()));
+        Ok(turn)
+    }
+
+    pub fn stop_agent(&self) {
+        if let Some((stop, _)) = self.agent_turn.lock().expect("agent turn").as_ref() {
+            stop.cancel();
+        }
+    }
+
+    /// Stop the agent before the MCP adapter and registered mods.
     pub fn shutdown(&self) {
+        let current = self.agent_turn.lock().expect("agent turn").take();
         self.runtime.block_on(async {
+            if let Some((stop, done)) = current {
+                stop.cancel();
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(22), done.cancelled())
+                    .await;
+            }
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.mcp_adapter.shutdown()).await;
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.host.shutdown()).await;
         });

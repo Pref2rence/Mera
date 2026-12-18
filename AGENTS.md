@@ -6,8 +6,8 @@
 **Mera** is a Tauri + React desktop app for creative projects, built so
 that humans and an AI agent drive the same project canvas and operation
 pipeline. Agents reach it through the operator adapter
-`mera-agent-adapter`, which serves the operation table as MCP tools today
-(an ACP client is pending); the human path is complete without it.
+`mera-agent-adapter`, which serves the operation table as MCP tools and
+hosts sandboxed TARS turns via ACP v1 in GPUI. Manual editing works independently.
 GPL-3.0-or-later; a desktop application, not a published library.
 
 ## Layout
@@ -22,7 +22,7 @@ in [`README.md`](README.md#workspace-layout).
 src-tauri/      Tauri 2 shell and IPC; the only crate that uses Tauri
 src-gpui/       parallel GPUI + gpui-kit desktop shell (`mera-gpui`); drives app-host in-process
 crates/         7 active workspace crates (members: Cargo.toml; one line each: README)
-  agent-adapter/  operator adapter above app-host: the operation table as MCP tools; only desktop entries depend on it
+  agent-adapter/  operator adapter above app-host: MCP tools and the ACP client for TARS
   sandbox/        mera-sandbox: cross-platform OS sandbox drivers, resource limits, and process-group runner
   aigc/         sealed read-only archive of 10 AIGC/worker/runtime crates (excluded from workspace)
 mods/           first-party mods (mods/text); normal deps only mod-sdk and general libraries
@@ -36,7 +36,7 @@ The sibling `../agent-stack-oss` is **Causa**, the open-source publish set
 (`causa` + `causa-{kernel,protocol,runtime,provider,extension}`). Nothing in
 this workspace depends on it. `crates/agent-adapter/` (`mera-agent-adapter`)
 is the operator adapter above `app-host`: it projects the operation table as an
-MCP tool server, and only `src-tauri/` depends on it.
+MCP tool server and hosts the ACP client. Only desktop entries depend on it.
 
 ## Commands
 

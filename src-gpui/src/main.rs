@@ -44,6 +44,8 @@ struct MeraWorkbench {
     library: Entity<LibraryPanel>,
     collections: Entity<CollectionsPanel>,
     projects: Entity<ProjectsPanel>,
+    agent: Entity<panels::AgentPanel>,
+    agent_open: bool,
     inspector: Entity<InspectorPanel>,
     mods: Entity<ModsPanel>,
     scripts: Entity<ScriptsPanel>,
@@ -72,6 +74,7 @@ impl MeraWorkbench {
         let collections =
             cx.new(|cx| CollectionsPanel::new(store.clone(), canvas.downgrade(), window, cx));
         let projects = cx.new(|cx| ProjectsPanel::new(store.clone(), window, cx));
+        let agent = cx.new(|cx| panels::AgentPanel::new(store.clone(), window, cx));
         let inspector = cx.new(|cx| InspectorPanel::new(store.clone(), window, cx));
         let mods = cx.new(|cx| ModsPanel::new(store.clone(), window, cx));
         let scripts = cx.new(|cx| ScriptsPanel::new(store.clone(), cx));
@@ -136,6 +139,8 @@ impl MeraWorkbench {
             library,
             collections,
             projects,
+            agent,
+            agent_open: false,
             inspector,
             mods,
             scripts,
@@ -228,6 +233,9 @@ impl MeraWorkbench {
 
     fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.inspector_open != open {
+            if open {
+                self.agent_open = false;
+            }
             self.inspector_open = open;
             self.canvas.update(cx, |canvas, cx| {
                 canvas.set_inspector_open(open, cx);
@@ -507,16 +515,41 @@ impl MeraWorkbench {
                             .text_xs()
                             .font_medium()
                             .text_color(palette.accent)
-                            .child(format!("MCP :{}", addr.port())),
+                            .child(format!("Dev MCP :{}", addr.port())),
                         None => div()
                             .px_1p5()
                             .py(px(3.))
                             .text_xs()
                             .text_color(palette.fg4)
-                            .child("MCP off"),
+                            .child("Dev MCP off"),
                     })
                     .when(is_canvas, |el| {
-                        el.child(Self::render_topbar_icon_btn(
+                        el.child(
+                            div()
+                                .id("tars-toggle")
+                                .px_2()
+                                .py_1()
+                                .rounded(px(RADIUS_SM))
+                                .bg(if self.agent_open {
+                                    palette.agent_soft
+                                } else {
+                                    palette.ground
+                                })
+                                .text_color(palette.agent)
+                                .text_sm()
+                                .font_semibold()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(palette.agent_soft))
+                                .child("TARS")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.agent_open = !this.agent_open;
+                                    if this.agent_open {
+                                        this.set_inspector_open(false, cx);
+                                    }
+                                    cx.notify()
+                                })),
+                        )
+                        .child(Self::render_topbar_icon_btn(
                             "topbar-inspector-toggle",
                             IconName::PanelRight,
                             true,
@@ -643,7 +676,8 @@ impl MeraWorkbench {
 impl Render for MeraWorkbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
-        let show_inspector = self.active_route == ShellRoute::Canvas && self.inspector_open;
+        let show_inspector =
+            self.active_route == ShellRoute::Canvas && (self.inspector_open || self.agent_open);
 
         div()
             .id("mera-workbench-root")
@@ -722,7 +756,12 @@ impl Render for MeraWorkbench {
                                                 .on_mouse_up(MouseButton::Left, |_, _, cx| {
                                                     cx.stop_propagation()
                                                 })
-                                                .child(self.inspector.clone()),
+                                                .when(self.agent_open, |el| {
+                                                    el.child(self.agent.clone())
+                                                })
+                                                .when(!self.agent_open, |el| {
+                                                    el.child(self.inspector.clone())
+                                                }),
                                         )
                                     }),
                             ),
