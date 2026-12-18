@@ -1,0 +1,218 @@
+//! One sandboxed TARS process per turn. The MCP credential and approvals
+//! expire with the turn. Only the project-scoped TARS store survives.
+mod launch;
+mod protocol;
+
+use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};
+use mera_app_host::WorkspaceHost;
+use mera_core::{model::ProjectId, project::WorkspaceFolder};
+use serde_json::Value;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::sync::{mpsc, oneshot};
+pub use tokio_util::sync::CancellationToken;
+
+type Result<T> = std::result::Result<T, &'static str>;
+
+pub enum Event {
+    Text(String),
+    Tool(String),
+    Approval {
+        preview: String,
+        decision: oneshot::Sender<bool>,
+    },
+    Finished(Result<&'static str>),
+}
+
+#[derive(Clone)]
+pub struct Settings {
+    pub binary: PathBuf,
+    pub home: PathBuf,
+    pub app_data: PathBuf,
+}
+
+impl Settings {
+    pub fn desktop(app_data: PathBuf) -> Result<Self> {
+        let home = std::env::home_dir().ok_or("Home directory unavailable")?;
+        Ok(Self {
+            binary: std::env::var_os("MERA_TARS_BIN")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".local/bin/tars")),
+            home: std::env::var_os("MERA_TARS_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".mera-tars")),
+            app_data,
+        })
+    }
+}
+
+pub struct Turn {
+    pub events: mpsc::Receiver<Event>,
+    pub settled: CancellationToken,
+    stop: CancellationToken,
+}
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
+}
+impl Turn {
+    pub fn cancel(&self) {
+        self.stop.cancel();
+    }
+    /// Call within the desktop's Tokio runtime.
+    pub fn start(
+        host: Arc<dyn HostContext>,
+        project: ProjectId,
+        settings: Settings,
+        prompt: String,
+        stop: CancellationToken,
+    ) -> Self {
+        let (tx, events) = mpsc::channel(128);
+        let gate = Arc::new(Gate {
+            host,
+            project,
+            stop: stop.clone(),
+            grants: Mutex::default(),
+        });
+        let settled = CancellationToken::new();
+        let done = settled.clone();
+        tokio::spawn(async move {
+            let result = run(gate, settings, prompt, &tx).await;
+            done.cancel();
+            let _ = tx.send(Event::Finished(result)).await;
+        });
+        Self {
+            events,
+            stop,
+            settled,
+        }
+    }
+}
+
+struct Gate {
+    host: Arc<dyn HostContext>,
+    project: ProjectId,
+    stop: CancellationToken,
+    grants: Mutex<Vec<(String, Value)>>,
+}
+
+impl HostContext for Gate {
+    fn workspace(&self) -> Arc<WorkspaceHost> {
+        self.host.workspace()
+    }
+    fn active_project(&self) -> ProjectId {
+        self.host.active_project()
+    }
+    fn authorize_tool(&self, tool: &str, input: &Value) -> bool {
+        if self.stop.is_cancelled() || self.active_project() != self.project {
+            return false;
+        }
+        let Ok(mut grants) = self.grants.lock() else {
+            return false;
+        };
+        let Some(index) = grants
+            .iter()
+            .position(|(name, args)| name == tool && args == input)
+        else {
+            return false;
+        };
+        grants.swap_remove(index);
+        true
+    }
+}
+
+impl Gate {
+    async fn folders(&self) -> Result<Vec<WorkspaceFolder>> {
+        if self.active_project() != self.project {
+            return Err("Project changed");
+        }
+        self.workspace()
+            .project_service()
+            .folders(&self.project)
+            .await
+            .map_err(|_| "Cannot load project folders")
+    }
+}
+
+async fn run(
+    gate: Arc<Gate>,
+    settings: Settings,
+    prompt: String,
+    tx: &mpsc::Sender<Event>,
+) -> Result<&'static str> {
+    if prompt.trim().is_empty() || prompt.len() > 65536 {
+        return Err("Enter a prompt up to 64 KiB");
+    }
+    let folders = gate.folders().await?;
+    let data = gate.workspace().config().paths().base_path().to_path_buf();
+    let launch = launch::prepare(&settings, &gate.project, &folders, &data)?;
+    if gate.stop.is_cancelled() {
+        return Ok("Cancelled");
+    }
+    let registry = Arc::new(ConnectionRegistry::new());
+    let token = registry.issue(ConnectionBinding {
+        id: "tars".into(),
+        label: "TARS".into(),
+        scope: ConnectionScope::Project(gate.project.clone()),
+    });
+    let adapter = AgentAdapter::start(([127, 0, 0, 1], 0).into(), gate.clone(), registry.clone())
+        .await
+        .map_err(|_| "Cannot start local Mera tools")?;
+    let url = format!("http://{}/mcp", adapter.local_addr());
+    let monitor = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if gate.folders().await.as_ref() != Ok(&folders) || !launch::unchanged(&folders) {
+                gate.stop.cancel();
+                break;
+            }
+        }
+    };
+    let result = tokio::select! {
+        result = protocol::execute(&launch, &gate, tx, &token, &url, prompt) => result,
+        _ = monitor => Err("Workspace changed. Start a new turn."),
+    };
+    gate.stop.cancel();
+    registry.revoke(&token);
+    let _ = tokio::time::timeout(Duration::from_secs(2), adapter.shutdown()).await;
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    struct Stub;
+    impl HostContext for Stub {
+        fn workspace(&self) -> Arc<WorkspaceHost> {
+            unreachable!()
+        }
+        fn active_project(&self) -> ProjectId {
+            ProjectId::new("test")
+        }
+    }
+    #[test]
+    fn grant_is_exact_single_use_and_bound_to_the_live_project() {
+        let args = json!({"ids":["a"]});
+        let grant = ("remove".to_owned(), args.clone());
+        let mut gate = Gate {
+            host: Arc::new(Stub),
+            project: ProjectId::new("other"),
+            stop: CancellationToken::new(),
+            grants: Mutex::new(vec![grant.clone()]),
+        };
+        assert!(!gate.authorize_tool("remove", &args));
+        gate.project = ProjectId::new("test");
+        assert!(!gate.authorize_tool("other", &args));
+        assert!(!gate.authorize_tool("remove", &json!({"ids":["b"]})));
+        assert!(gate.authorize_tool("remove", &args));
+        assert!(!gate.authorize_tool("remove", &args));
+        gate.grants.lock().unwrap().push(grant);
+        gate.stop.cancel();
+        assert!(!gate.authorize_tool("remove", &args));
+    }
+}

@@ -14,11 +14,12 @@ hex = { workspace = true }
 rand = { workspace = true }
 mera-app-host = { path = "../app-host" }
 mera-core = { path = "../core" }
+mera-sandbox = { path = "../sandbox" }
 rmcp = { workspace = true, features = ["server", "transport-streamable-http-server"] }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 thiserror = { workspace = true }
-tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["net", "rt", "sync", "time", "process", "io-util", "macros"] }
 tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 

@@ -7,6 +7,7 @@
 //! `OperationService::invoke` call whose actor is the connection's binding.
 //! It never depends on Tauri.
 
+pub mod acp;
 mod adapter;
 mod auth;
 mod dev_mcp;

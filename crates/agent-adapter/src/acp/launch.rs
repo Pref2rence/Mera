@@ -1,0 +1,163 @@
+use super::{Result, Settings};
+use mera_app_host::build_agent_workspace_sandbox_policy;
+use mera_core::{model::ProjectId, project::WorkspaceFolder};
+use mera_sandbox::{SandboxLaunch, resolve_sandbox_launch};
+use sha2::{Digest, Sha256};
+use std::{
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+    process::Stdio,
+};
+use tokio::process::{Child, Command};
+
+pub(super) struct Launch {
+    wrapper: SandboxLaunch,
+    pub cwd: PathBuf,
+    pub folders: Vec<WorkspaceFolder>,
+    profile: PathBuf,
+    pub store: PathBuf,
+}
+impl Drop for Launch {
+    fn drop(&mut self) {
+        self.wrapper.cleanup_synthetic_paths();
+    }
+}
+impl Launch {
+    pub fn spawn(&self) -> Result<Child> {
+        Command::new(&self.wrapper.program)
+            .args(&self.wrapper.args)
+            .current_dir(&self.cwd)
+            .env_clear()
+            .envs(self.wrapper.env.iter().cloned())
+            .env("HOME", &self.store)
+            .env("TARS_HOME", &self.profile)
+            .env("PATH", "/usr/bin:/bin")
+            .env("TMPDIR", &self.store)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|_| "Cannot launch sandboxed TARS")
+    }
+}
+pub fn unchanged(folders: &[WorkspaceFolder]) -> bool {
+    folders.iter().all(|f| {
+        let path = Path::new(f.path());
+        path.is_absolute() && path.is_dir() && path.canonicalize().is_ok_and(|p| p == path)
+    })
+}
+
+pub(super) fn prepare(
+    s: &Settings,
+    project: &ProjectId,
+    folders: &[WorkspaceFolder],
+    data: &Path,
+) -> Result<Launch> {
+    let cwd = PathBuf::from(
+        folders
+            .first()
+            .ok_or("Add a workspace folder before chatting")?
+            .path(),
+    );
+    if !unchanged(folders) {
+        return Err("Workspace folder moved or missing");
+    }
+    if !s.binary.is_absolute() || !s.home.is_absolute() {
+        return Err("Use absolute TARS paths");
+    }
+    let binary = s
+        .binary
+        .canonicalize()
+        .map_err(|_| "Set MERA_TARS_BIN to a trusted TARS executable with ACP v1")?;
+    let home = s
+        .home
+        .canonicalize()
+        .map_err(|_| "Set up ~/.mera-tars/profile/config.toml first")?;
+    let profile = home.join("profile");
+    if !profile.join("config.toml").is_file() || profile.is_symlink() {
+        return Err("Missing TARS profile/config.toml");
+    }
+    let app = s
+        .app_data
+        .canonicalize()
+        .map_err(|_| "Cannot resolve app data")?;
+    let data = data
+        .canonicalize()
+        .map_err(|_| "Cannot resolve project data")?;
+    for folder in folders {
+        let root = Path::new(folder.path());
+        if [&home, &app, &data, &binary]
+            .iter()
+            .any(|p| p.starts_with(root) || root.starts_with(p))
+        {
+            return Err("Choose a workspace separate from Mera data, TARS and its settings");
+        }
+    }
+    let mut digest = Sha256::new();
+    for part in [
+        data.as_os_str().as_encoded_bytes(),
+        project.as_str().as_bytes(),
+        &serde_json::to_vec(folders).map_err(|_| "Invalid folders")?,
+    ] {
+        digest.update(part);
+        digest.update([0]);
+    }
+    if home.starts_with(&app) || home.starts_with(&data) {
+        return Err("Keep TARS settings outside Mera app data");
+    }
+    let stores = home.join("stores");
+    let store = stores.join(hex::encode(digest.finalize()));
+    for dir in [&stores, &store] {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        if builder.create(dir).is_err() && !dir.is_dir() || dir.is_symlink() {
+            return Err("Cannot open private TARS store");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if fs::metadata(dir)
+                .map_err(|_| "Cannot inspect TARS store")?
+                .permissions()
+                .mode()
+                & 0o077
+                != 0
+            {
+                return Err("TARS store must be private (0700)");
+            }
+        }
+    }
+    let mut policy =
+        build_agent_workspace_sandbox_policy(folders, &app).with_allow_host_paths(false);
+    if !data.starts_with(&app) {
+        policy.deny_paths.push(data);
+    }
+    policy.read_only_paths.push(profile.clone());
+    policy.read_write_paths.push(store.clone());
+    let args: Vec<OsString> = vec![
+        "acp".into(),
+        "--allow-client-http-mcp".into(),
+        "--config".into(),
+        profile.join("config.toml").into(),
+        "--store".into(),
+        store.clone().into(),
+        "--tools".into(),
+        "read_file".into(),
+    ];
+    let wrapper = resolve_sandbox_launch(&binary, &args, &policy)
+        .map_err(|_| "Agent workspace sandbox unavailable")?;
+    Ok(Launch {
+        wrapper,
+        folders: folders.to_vec(),
+        cwd,
+        profile,
+        store,
+    })
+}

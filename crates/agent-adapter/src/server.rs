@@ -141,6 +141,9 @@ impl ServerHandler for OperationMcpServer {
             Some(arguments) => Value::Object(arguments),
             None => json!({}),
         };
+        if !self.host.authorize_tool(tool, &input) {
+            return Ok(tool_error("No matching approval for this operation".into()));
+        }
         let actor = CommandActor::new(CommandActorKind::Agent)
             .with_id(binding.id.clone())
             .with_label(binding.label.clone());

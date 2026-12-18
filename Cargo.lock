@@ -5410,6 +5410,7 @@ dependencies = [
  "hex",
  "mera-app-host",
  "mera-core",
+ "mera-sandbox",
  "mod-sdk",
  "rand 0.10.2",
  "reqwest 0.13.4",

@@ -873,3 +873,209 @@ async fn mod_visibility_changes_push_tool_list_changed_notification() {
     client.cancel().await.expect("close client");
     harness.stop().await;
 }
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "set MERA_TARS_BIN to an ACP-capable TARS executable"]
+async fn hosted_tars() {
+    use mera_agent_adapter::acp::{Event, Settings, Turn};
+    let project = ProjectId::new("default");
+    let (h, _) = Harness::start(ConnectionScope::Project(project.clone())).await;
+    let folder = tempfile::tempdir().unwrap();
+    let host = h.host.workspace();
+    host.project_service()
+        .add_folder(&project, folder.path())
+        .await
+        .unwrap();
+    use axum::{Json, Router, routing::post};
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    // Mock only the model. Keep both protocol transports and the real board.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let signal = waiting.clone();
+    let app = Router::new().route(
+        "/chat",
+        post(move |Json(req): Json<Value>| {
+            let signal = signal.clone();
+            async move {
+                let msgs = req["messages"].as_array().unwrap();
+                let last = msgs.last().unwrap();
+                let (delta, reason) = if last["role"] == "tool" {
+                    (json!({"content":"done"}), "stop")
+                } else if last["content"] == "cancel probe" {
+                    signal.notify_one();
+                    tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                    (json!({"content":"too late"}), "stop")
+                } else {
+                    let remove = last["content"].as_str().unwrap().strip_prefix("Remove ");
+                    let name = if remove.is_some() {
+                        "mcp_mera_board__remove_items"
+                    } else {
+                        "mcp_mera_board__add_notes"
+                    };
+                    let tools = req["tools"].as_array().unwrap();
+                    assert!(tools.iter().any(|t| t["function"]["name"] == name));
+                    let args = match remove {
+                        Some(id) => json!({"item_ids":[id]}),
+                        None => json!({"notes":[{"content":"A"},{"content":"B"},{"content":"C"}]}),
+                    };
+                    let call = json!({
+                        "index":0,"type":"function","id":format!("call_{}",msgs.len()),
+                        "function":{"name":name,"arguments":args.to_string()}
+                    });
+                    (json!({"tool_calls":[call]}), "tool_calls")
+                };
+                let frame = |delta: Value, reason: Value| {
+                    json!({
+                        "id":"local","choices":[{"index":0,"delta":delta,"finish_reason":reason}]
+                    })
+                };
+                let text = frame(delta, Value::Null);
+                let end = frame(json!({}), json!(reason));
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {text}\n\ndata: {end}\n\ndata: [DONE]\n\n"),
+                )
+            }
+        }),
+    );
+    let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let home = tempfile::tempdir().unwrap();
+    let profile = home.path().join("profile");
+    fs::create_dir(&profile).unwrap();
+    fs::write(
+        profile.join("config.toml"),
+        format!(
+            r#"version=1
+default_profile="test"
+[profiles.test]
+provider="openai-chat"
+model="fixture"
+endpoint="http://{addr}/chat"
+"#
+        ),
+    )
+    .unwrap();
+    fs::OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(profile.join("credentials.toml"))
+        .unwrap()
+        .write_all(b"version=1\n[credentials.test]\napi_key='fake-test-only'\n")
+        .unwrap();
+    let settings = Settings {
+        app_data: h.base.clone(),
+        binary: std::env::var_os("MERA_TARS_BIN").unwrap().into(),
+        home: home.path().into(),
+    };
+    let mut saved = None;
+    for i in 0..4 {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let prompt = match i {
+            2 => "cancel probe".to_owned(),
+            3 => {
+                let board = read_board(&h.board_path("default"));
+                let id = board["items"].as_object().unwrap().keys().next().unwrap();
+                format!("Remove {id}")
+            }
+            _ => "Add three notes".to_owned(),
+        };
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            prompt,
+            cancel,
+        );
+        if i == 2 {
+            tokio::time::timeout(std::time::Duration::from_secs(15), waiting.notified())
+                .await
+                .unwrap();
+            turn.cancel();
+        }
+        let mut asked = false;
+        loop {
+            match turn.events.recv().await.unwrap() {
+                Event::Text(text) => assert_eq!(text, "done"),
+                Event::Tool(s) => println!("tool {s}"),
+                Event::Approval { preview, decision } => {
+                    let expected = if i == 3 {
+                        "board__remove_items"
+                    } else {
+                        "board__add_notes"
+                    };
+                    assert!(preview.starts_with(expected));
+                    assert!(!asked);
+                    asked = true;
+                    decision.send(i == 1).unwrap();
+                }
+                Event::Finished(result) => {
+                    assert_eq!(result, Ok(if i == 2 { "Cancelled" } else { "Ready" }));
+                    break;
+                }
+            }
+        }
+        let stores: Vec<_> = fs::read_dir(home.path().join("stores")).unwrap().collect();
+        assert_eq!(stores.len(), 1);
+        let id =
+            fs::read_to_string(stores[0].as_ref().unwrap().path().join("mera-session")).unwrap();
+        assert_eq!(saved.get_or_insert(id.clone()), &id);
+        assert_eq!(asked, i != 2);
+        assert_eq!(
+            activity_records(&host, &project)
+                .await
+                .iter()
+                .filter(|r| r["actor"]["id"] == "tars")
+                .count(),
+            usize::from(i > 0)
+        );
+    }
+    assert_eq!(
+        note_contents(&read_board(&h.board_path("default"))).len(),
+        3
+    );
+    let extra = tempfile::tempdir().unwrap();
+    for change_project in [false, true] {
+        let mut pending = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            "Add three notes".into(),
+            Default::default(),
+        );
+        let mut asked = false;
+        loop {
+            match pending.events.recv().await.unwrap() {
+                Event::Approval { decision, .. } => {
+                    assert!(!asked);
+                    asked = true;
+                    if change_project {
+                        h.host.set_active(ProjectId::new("other"));
+                    } else {
+                        host.project_service()
+                            .add_folder(&project, extra.path())
+                            .await
+                            .unwrap();
+                    }
+                    let _ = decision.send(true);
+                }
+                Event::Finished(result) => {
+                    assert!(result.is_err());
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(asked);
+        assert_eq!(
+            note_contents(&read_board(&h.board_path("default"))).len(),
+            3
+        );
+    }
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    model.abort();
+    h.stop().await;
+}

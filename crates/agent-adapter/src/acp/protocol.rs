@@ -1,0 +1,272 @@
+use super::{Event, Gate, Result, launch::Launch};
+use serde_json::{Value, json};
+use std::{fs, io::Write, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{ChildStdin, ChildStdout},
+    sync::{mpsc, oneshot},
+    time::timeout,
+};
+
+const IO_ERROR: &str = "TARS disconnected. Check MERA_TARS_BIN, profile and credentials.";
+const INVALID: &str = "Invalid ACP response";
+const LIMIT: u64 = 2 * 1024 * 1024;
+
+struct Client<'a> {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    tx: &'a mpsc::Sender<Event>,
+    gate: &'a Gate,
+    launch: &'a Launch,
+    secret: &'a str,
+    session: Option<String>,
+}
+
+impl Client<'_> {
+    async fn write(&mut self, msg: Value) -> Result<()> {
+        let mut bytes = serde_json::to_vec(&msg).map_err(|_| INVALID)?;
+        bytes.push(b'\n');
+        timeout(Duration::from_secs(5), self.input.write_all(&bytes))
+            .await
+            .map_err(|_| IO_ERROR)?
+            .map_err(|_| IO_ERROR)
+    }
+
+    async fn rpc(&mut self, id: u32, method: &str, params: Value) -> Result<Value> {
+        self.write(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .await?;
+        let mut bytes = Vec::new();
+        loop {
+            bytes.clear();
+            let n = (&mut self.output)
+                .take(LIMIT)
+                .read_until(b'\n', &mut bytes)
+                .await
+                .map_err(|_| IO_ERROR)?;
+            if n == 0 {
+                return Err(IO_ERROR);
+            }
+            if bytes.last() != Some(&b'\n') {
+                return Err("ACP message too large");
+            }
+            let line = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
+            if line.contains(self.secret) {
+                return Err("Refused sensitive ACP output");
+            }
+            let msg: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
+            if msg["jsonrpc"] != "2.0" {
+                return Err(INVALID);
+            }
+            let Some(name) = msg["method"].as_str() else {
+                if msg["id"] != id {
+                    return Err(INVALID);
+                }
+                return msg.get("result").cloned().ok_or(match method {
+                    "initialize" => "TARS must support ACP v1",
+                    "session/new" => {
+                        "Could not create session. Check TARS profile, model and credentials."
+                    }
+                    "session/resume" => "Could not resume saved TARS session",
+                    _ => "Turn failed. Check saved state before retrying.",
+                });
+            };
+            let params = &msg["params"];
+            let matching = self
+                .session
+                .as_deref()
+                .is_some_and(|sid| params["sessionId"] == sid);
+            if msg.get("id").is_some() {
+                let reply = if matching
+                    && name == "session/request_permission"
+                    && method == "session/prompt"
+                {
+                    let outcome = self.permission(params).await?;
+                    json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}})
+                } else {
+                    json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
+                };
+                self.write(reply).await?;
+            } else if matching && name == "session/update" {
+                let u = &params["update"];
+                let event = match u["sessionUpdate"].as_str() {
+                    Some("agent_message_chunk") => u["content"]["text"]
+                        .as_str()
+                        .map(|s| Event::Text(s.to_owned())),
+                    Some("tool_call") => Some(Event::Tool(
+                        u["title"].as_str().unwrap_or("Tool").to_owned(),
+                    )),
+                    Some("tool_call_update") => {
+                        u["status"].as_str().map(|s| Event::Tool(s.to_owned()))
+                    }
+                    _ => None,
+                };
+                if let Some(event) = event {
+                    self.tx.send(event).await.map_err(|_| "Panel closed")?;
+                }
+            }
+        }
+    }
+
+    async fn permission(&self, p: &Value) -> Result<Value> {
+        let cancelled = json!({"outcome":"cancelled"});
+        let call = &p["toolCall"];
+        let title = call["title"].as_str().unwrap_or_default();
+        let tool = title
+            .strip_prefix("MCP mera/")
+            .filter(|name| !name.is_empty());
+        let args = &call["rawInput"];
+        let options = p["options"].as_array().ok_or(INVALID)?;
+        let choice = |kind: &str| {
+            options
+                .iter()
+                .find(|v| v["kind"] == kind)
+                .and_then(|v| v["optionId"].as_str())
+        };
+        let (Some(yes), Some(no)) = (choice("allow_once"), choice("reject_once")) else {
+            return Ok(cancelled);
+        };
+        if yes == no {
+            return Ok(cancelled);
+        }
+        let preview = match tool {
+            Some(name) if args.is_object() => format!("{name}\n{args:#}"),
+            None if yes == "repair"
+                && no == "keep"
+                && title.starts_with("Repair interrupted turn:") =>
+            {
+                format!(
+                    "{title}\nOnly conversation history will be repaired. Previous side effects may remain. Continue?"
+                )
+            }
+            _ => {
+                self.tx
+                    .send(Event::Tool(
+                        "Denied unsupported or incomplete approval".into(),
+                    ))
+                    .await
+                    .map_err(|_| IO_ERROR)?;
+                return Ok(cancelled);
+            }
+        };
+        let (decision, rx) = oneshot::channel();
+        self.tx
+            .send(Event::Approval { preview, decision })
+            .await
+            .map_err(|_| IO_ERROR)?;
+        let approved = rx.await.unwrap_or(false) && !self.gate.stop.is_cancelled();
+        if approved
+            && (self.gate.folders().await? != self.launch.folders
+                || !super::launch::unchanged(&self.launch.folders))
+        {
+            return Err("Workspace changed. Start a new turn.");
+        }
+        if approved && let Some(tool) = tool {
+            self.gate
+                .grants
+                .lock()
+                .map_err(|_| INVALID)?
+                .push((tool.to_owned(), args.clone()));
+        }
+        Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
+    }
+
+    async fn open(&mut self, launch: &Launch, url: &str) -> Result<()> {
+        let init = self
+            .rpc(
+                1,
+                "initialize",
+                json!({"protocolVersion":1,"clientCapabilities":{}}),
+            )
+            .await?;
+        if init["protocolVersion"] != 1
+            || init["agentCapabilities"]["mcpCapabilities"]["http"] != true
+        {
+            return Err("Need TARS ACP v1 with HTTP MCP support");
+        }
+        let mut params = json!({"cwd":launch.cwd,"mcpServers":[{"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]}]});
+        let path = launch.store.join("mera-session");
+        if let Ok(meta) = fs::symlink_metadata(&path)
+            && (!meta.is_file() || meta.len() > 256)
+        {
+            return Err("Invalid saved session file");
+        }
+        match fs::read_to_string(&path) {
+            Ok(id) => {
+                if id.is_empty() || id.len() > 256 {
+                    return Err("Invalid saved session ID");
+                }
+                params["sessionId"] = json!(id);
+                self.rpc(2, "session/resume", params).await?;
+                self.session = Some(id);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let msg = self.rpc(2, "session/new", params).await?;
+                let id = msg["sessionId"]
+                    .as_str()
+                    .filter(|id| !id.is_empty() && id.len() <= 256)
+                    .ok_or(INVALID)?;
+                fs::File::create_new(path)
+                    .and_then(|mut f| f.write_all(id.as_bytes()))
+                    .map_err(|_| "Cannot save TARS session ID")?;
+                self.session = Some(id.into());
+            }
+            Err(_) => return Err("Cannot read saved session ID"),
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn execute(
+    launch: &Launch,
+    gate: &Gate,
+    tx: &mpsc::Sender<Event>,
+    secret: &str,
+    url: &str,
+    prompt: String,
+) -> Result<&'static str> {
+    let mut child = launch.spawn()?;
+    let mut client = Client {
+        input: child.stdin.take().ok_or(IO_ERROR)?,
+        output: BufReader::new(child.stdout.take().ok_or(IO_ERROR)?),
+        gate,
+        launch,
+        tx,
+        secret,
+        session: None,
+    };
+    let request = async {
+        timeout(Duration::from_secs(30), client.open(launch, url))
+            .await
+            .map_err(|_| "TARS startup timed out")??;
+        let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
+        let msg = client.rpc(3, "session/prompt", params).await?;
+        match msg["stopReason"].as_str() {
+            Some("end_turn") => Ok("Ready"),
+            Some("cancelled") => Ok("Cancelled"),
+            Some("refusal") => Ok("Declined"),
+            Some("max_tokens" | "max_turn_requests") => Ok("Turn limit reached"),
+            _ => Err(INVALID),
+        }
+    };
+    let result = tokio::select! {
+        biased;
+        _=gate.stop.cancelled()=>Ok("Cancelled"),
+        r=timeout(Duration::from_secs(900),request)=>r.unwrap_or(Err("Turn timed out")),
+    };
+    let cancelled = gate.stop.is_cancelled();
+    // No new MCP dispatches once the prompt has settled or timed out.
+    gate.stop.cancel();
+    if cancelled && client.session.is_some() {
+        let _=client.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":client.session}})).await;
+    }
+    drop(client.input);
+    let exit = timeout(Duration::from_secs(16), async {
+        let _ = tokio::io::copy(&mut client.output, &mut tokio::io::sink()).await;
+        child.wait().await
+    })
+    .await;
+    if result.is_ok() && !matches!(exit,Ok(Ok(status)) if status.success()) {
+        return Err("TARS shutdown failed. Verify saved state.");
+    }
+    result
+}
