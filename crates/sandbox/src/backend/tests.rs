@@ -602,3 +602,49 @@ fn seatbelt_agent_can_traverse_to_workspace_but_not_read_siblings_or_write_outsi
     assert!(output.status.success(), "{output:?}");
     assert!(root.join("allowed").exists());
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn agent_only_reaches_selected_tcp_ports_and_cannot_write_workspace_or_read_profile() {
+    let listeners = [(); 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+    let [a, b, c] = listeners.each_ref().map(|l| l.local_addr().unwrap().port());
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let profile = root.join("profile");
+    std::fs::create_dir(&profile).unwrap();
+    std::fs::write(profile.join("key"), "fake").unwrap();
+    std::fs::write(root.join("public"), "visible").unwrap();
+    let mut policy = SandboxPolicy::for_agent_workspace(vec![], vec![], vec![profile])
+        .with_allow_host_paths(false)
+        .with_network(NetworkPolicy::AgentPorts([a, b]));
+    policy.read_only_paths.push(root.clone());
+    let script = format!(
+        r#"
+        cat "$1/public" || exit 1
+        if cat "$1/profile/key"; then exit 2; fi
+        if touch "$1/change"; then exit 3; fi
+        nc -z -w 1 127.0.0.1 {a} || exit 4
+        nc -z -w 1 127.0.0.1 {b} || exit 5
+        if nc -z -w 1 127.0.0.1 {c}; then exit 6; fi
+        exit 0
+    "#
+    );
+    let launch = resolve_sandbox_launch(
+        Path::new("/bin/sh"),
+        &[
+            "-c".into(),
+            script.into(),
+            "test".into(),
+            root.into_os_string(),
+        ],
+        &policy,
+    )
+    .unwrap();
+    let output = std::process::Command::new(launch.program)
+        .args(launch.args)
+        .env_clear()
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+}

@@ -897,7 +897,8 @@ async fn hosted_tars() {
     let signal = waiting.clone();
     let app = Router::new().route(
         "/chat",
-        post(move |Json(req): Json<Value>| {
+        post(move |headers:axum::http::HeaderMap,Json(req): Json<Value>| {
+            assert_eq!(headers["authorization"],"Bearer fake-test-only");
             let signal = signal.clone();
             async move {
                 let msgs = req["messages"].as_array().unwrap();

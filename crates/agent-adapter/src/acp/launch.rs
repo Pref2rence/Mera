@@ -15,7 +15,7 @@ pub(super) struct Launch {
     wrapper: SandboxLaunch,
     pub cwd: PathBuf,
     pub folders: Vec<WorkspaceFolder>,
-    profile: PathBuf,
+    proxy: super::model::Proxy,
     pub store: PathBuf,
 }
 impl Drop for Launch {
@@ -31,7 +31,8 @@ impl Launch {
             .env_clear()
             .envs(self.wrapper.env.iter().cloned())
             .env("HOME", &self.store)
-            .env("TARS_HOME", &self.profile)
+            .env("TARS_HOME", self.proxy.dir.path())
+            .env("MERA_MODEL_TOKEN", &self.proxy.token)
             .env("PATH", "/usr/bin:/bin")
             .env("TMPDIR", &self.store)
             .stdin(Stdio::piped())
@@ -49,11 +50,13 @@ pub fn unchanged(folders: &[WorkspaceFolder]) -> bool {
     })
 }
 
-pub(super) fn prepare(
+pub(super) async fn prepare(
     s: &Settings,
     project: &ProjectId,
     folders: &[WorkspaceFolder],
     data: &Path,
+    mcp: u16,
+    stop: super::CancellationToken,
 ) -> Result<Launch> {
     let cwd = PathBuf::from(
         folders
@@ -76,7 +79,10 @@ pub(super) fn prepare(
         .canonicalize()
         .map_err(|_| "Set up ~/.mera-tars/profile/config.toml first")?;
     let profile = home.join("profile");
-    if !profile.join("config.toml").is_file() || profile.is_symlink() {
+    if profile.join("config.toml").is_symlink()
+        || !profile.join("config.toml").is_file()
+        || profile.is_symlink()
+    {
         return Err("Missing TARS profile/config.toml");
     }
     let app = s
@@ -95,7 +101,10 @@ pub(super) fn prepare(
             return Err("Choose a workspace separate from Mera data, TARS and its settings");
         }
     }
+    let model = super::model::Model::load(&profile)?;
     let mut digest = Sha256::new();
+    digest.update(model.identity());
+    digest.update([0]);
     for part in [
         data.as_os_str().as_encoded_bytes(),
         project.as_str().as_bytes(),
@@ -108,7 +117,9 @@ pub(super) fn prepare(
         return Err("Keep TARS settings outside Mera app data");
     }
     let stores = home.join("stores");
-    let store = stores.join(hex::encode(digest.finalize()));
+    let id = hex::encode(digest.finalize());
+    let store = stores.join(&id);
+    let port_file = home.join(format!("{id}.port"));
     for dir in [&stores, &store] {
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
@@ -134,11 +145,20 @@ pub(super) fn prepare(
             }
         }
     }
+    let proxy = model.start(&store, &port_file, stop).await?;
     let mut policy =
         build_agent_workspace_sandbox_policy(folders, &app).with_allow_host_paths(false);
     if !data.starts_with(&app) {
         policy.deny_paths.push(data);
     }
+    policy.network = mera_sandbox::NetworkPolicy::AgentPorts([mcp, proxy.port]);
+    policy.deny_paths.push(profile);
+    policy.read_only_paths.append(&mut policy.read_write_paths);
+    let profile = proxy
+        .dir
+        .path()
+        .canonicalize()
+        .map_err(|_| "Cannot resolve agent profile")?;
     policy.read_only_paths.push(profile.clone());
     policy.read_write_paths.push(store.clone());
     let args: Vec<OsString> = vec![
@@ -157,7 +177,7 @@ pub(super) fn prepare(
         wrapper,
         folders: folders.to_vec(),
         cwd,
-        profile,
+        proxy,
         store,
     })
 }

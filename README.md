@@ -33,10 +33,15 @@ Manual editing remains available without an agent.
    session resume and HTTP MCP. Set `MERA_TARS_BIN` if it is outside
    `~/.local/bin/tars`. TARS runs locally and is installed separately.
 2. Create a dedicated `~/.mera-tars/profile/config.toml` with your TARS model
-   profile. Use a private `credentials.toml` beside it (mode 0600). For example,
+   profile. Set `default_profile` and give that profile an explicit `model`,
+   `provider` (`openai-chat` or `openai-responses`) and full POST `endpoint`
+   (HTTPS, no credentials, query or fragment). HTTP on 127.0.0.1 is for
+   trusted local fixtures with disposable keys only. Use a private `credentials.toml` beside it (mode 0600). For example,
    with a profile named `work`, run
    `TARS_HOME="$HOME/.mera-tars/profile" "$MERA_TARS_BIN" auth set work` after
-   setting the executable path. Keep this profile free of extra MCP servers.
+   setting the executable path. Mera reads the stored key by profile name or
+   `credential`. It rejects `api_key_env` and projects only the model name,
+   protocol and local proxy settings into the agent profile.
    The child uses a cleared environment. It cannot use keys from your shell.
    Set `MERA_TARS_HOME` to change the absolute parent of `profile/` and `stores/`.
 3. Run `cargo run -p mera-gpui`, open **Canvas → TARS**, and use **Add folder**
@@ -48,17 +53,23 @@ Manual editing remains available without an agent.
    **Stop** cancels the turn. It cannot reverse a completed change. Use canvas
    undo for board changes.
 
-Every turn starts a sandboxed subprocess with network access, the TARS
-`read_file` tool, and a fresh project-bound loopback MCP credential. The
-sandbox permits writes to authorized workspace folders and the project’s
-private TARS store. It protects Git metadata and Mera data. Model requests can
-include file contents and tool results. Use only trusted folders and providers.
-The launcher requires macOS Seatbelt or Linux Bubblewrap. It fails closed
-when the wrapper is unavailable. The Tauri shell has no TARS panel yet.
+The hosted preview requires macOS Seatbelt. Linux and Windows launches fail
+closed until equivalent network restrictions are available. Tauri has no
+TARS panel yet. Each turn restricts outbound TCP to the local MCP and model
+proxy ports. Mera issues separate temporary tokens, attaches the upstream
+key itself and refuses redirects. Requests are limited to 16 MiB. Model
+requests can include file contents and tool results. Trust the provider
+and the host profile directory.
 
-TARS resumes the session for the same project and authorized folder set.
-Changing folders starts a separate conversation. The panel shows messages
-from this visit only. Saved sessions retain their original model settings.
+Workspace folders are read-only. TARS can use `read_file` in the first
+folder, write its private store and request board changes via MCP. The
+sandbox denies access to Mera data and the host model profile.
+
+TARS resumes a session for the same project, folder set and model endpoint,
+provider and model name. The first launch after this upgrade starts a new
+store and leaves older sessions on disk. Keep the matching `.port` file
+under the agent home. Saved sessions require that local port to be free.
+The panel shows messages from this visit only.
 If a request fails, inspect the canvas before retrying.
 
 To exercise the complete Rust adapter with a local model fixture, set

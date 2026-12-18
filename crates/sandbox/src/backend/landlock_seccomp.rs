@@ -57,7 +57,10 @@ pub(crate) fn check_landlock_eligibility(policy: &SandboxPolicy) -> Result<(), S
                     .to_owned(),
         });
     }
-    if policy.network == NetworkPolicy::LoopbackOnly {
+    if matches!(
+        policy.network,
+        NetworkPolicy::LoopbackOnly | NetworkPolicy::AgentPorts(_)
+    ) {
         return Err(SandboxError::BackendUnavailable {
             profile: policy.profile,
             reason:

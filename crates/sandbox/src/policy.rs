@@ -27,6 +27,8 @@ pub enum NetworkPolicy {
     Disabled,
     /// Only host/namespace loopback communication is permitted.
     LoopbackOnly,
+    /// Outbound TCP to two host services only (Seatbelt).
+    AgentPorts([u16; 2]),
     /// Unfiltered network access is permitted.
     FullAccess,
 }

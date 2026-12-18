@@ -1,6 +1,7 @@
 //! One sandboxed TARS process per turn. The MCP credential and approvals
 //! expire with the turn. Only the project-scoped TARS store survives.
 mod launch;
+mod model;
 mod protocol;
 
 use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};
@@ -149,7 +150,9 @@ async fn run(
     }
     let folders = gate.folders().await?;
     let data = gate.workspace().config().paths().base_path().to_path_buf();
-    let launch = launch::prepare(&settings, &gate.project, &folders, &data)?;
+    if !cfg!(target_os = "macos") {
+        return Err("Hosted TARS requires macOS Seatbelt port isolation");
+    }
     if gate.stop.is_cancelled() {
         return Ok("Cancelled");
     }
@@ -163,6 +166,24 @@ async fn run(
         .await
         .map_err(|_| "Cannot start local Mera tools")?;
     let url = format!("http://{}/mcp", adapter.local_addr());
+    let launch = match launch::prepare(
+        &settings,
+        &gate.project,
+        &folders,
+        &data,
+        adapter.local_addr().port(),
+        gate.stop.clone(),
+    )
+    .await
+    {
+        Ok(launch) => launch,
+        Err(error) => {
+            gate.stop.cancel();
+            registry.revoke(&token);
+            let _ = adapter.shutdown().await;
+            return Err(error);
+        }
+    };
     let monitor = async {
         loop {
             tokio::time::sleep(Duration::from_millis(500)).await;

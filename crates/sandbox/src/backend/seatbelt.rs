@@ -114,7 +114,8 @@ pub(crate) fn build_seatbelt_spec(
         PathBuf::from("/private/etc"),
         PathBuf::from("/etc"),
     ];
-    if let Some(parent) = program.parent()
+    if !matches!(policy.network, NetworkPolicy::AgentPorts(_))
+        && let Some(parent) = program.parent()
         && !parent.as_os_str().is_empty()
     {
         read_roots.push(parent.to_path_buf());
@@ -194,6 +195,18 @@ pub(crate) fn build_seatbelt_spec(
     }
 
     match policy.network {
+        NetworkPolicy::AgentPorts(ports) => {
+            for port in ports {
+                if port == 0 {
+                    return Err(SandboxError::InvalidPolicy {
+                        reason: "Expected a bound agent port".into(),
+                    });
+                }
+                sbpl.push_str(&format!(
+                    "(allow network-outbound (remote tcp \"localhost:{port}\"))\n"
+                ));
+            }
+        }
         NetworkPolicy::Disabled => sbpl.push_str("(deny network*)\n"),
         NetworkPolicy::LoopbackOnly => sbpl.push_str(
             "(allow network-outbound (remote ip \"localhost:*\"))\n\
@@ -215,6 +228,7 @@ pub(crate) fn build_seatbelt_spec(
         if policy.profile == SandboxProfileKind::AgentWorkspace {
             let ancestors: std::collections::BTreeSet<_> = write_paths
                 .iter()
+                .chain(policy.read_only_paths.iter())
                 .flat_map(|root| root.ancestors().skip(1))
                 .collect();
             for (idx, path) in ancestors.iter().enumerate() {

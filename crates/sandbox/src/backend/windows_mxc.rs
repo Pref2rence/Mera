@@ -160,7 +160,7 @@ pub(crate) fn build_windows_mxc_plan(
     let denied_paths = collect_utf8_paths(policy.deny_paths.iter().cloned())?;
 
     let network_mode = match policy.network {
-        NetworkPolicy::Disabled => WindowsMxcNetworkMode::Disabled,
+        NetworkPolicy::Disabled | NetworkPolicy::AgentPorts(_) => WindowsMxcNetworkMode::Disabled,
         NetworkPolicy::LoopbackOnly => WindowsMxcNetworkMode::LoopbackOnly,
         NetworkPolicy::FullAccess => WindowsMxcNetworkMode::FullAccess,
     };

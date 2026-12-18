@@ -148,7 +148,7 @@ pub(crate) fn build_bwrap_args(
     }
 
     match policy.network {
-        NetworkPolicy::Disabled | NetworkPolicy::LoopbackOnly => {
+        NetworkPolicy::Disabled | NetworkPolicy::LoopbackOnly | NetworkPolicy::AgentPorts(_) => {
             wrapped_args.push("--unshare-net".into());
         }
         NetworkPolicy::FullAccess => {}
