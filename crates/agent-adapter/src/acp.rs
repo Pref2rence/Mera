@@ -20,7 +20,30 @@ pub use tokio_util::sync::CancellationToken;
 
 type Result<T> = std::result::Result<T, &'static str>;
 
+pub enum Action {
+    List,
+    Prompt(String),
+    New,
+    History(Option<String>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Conversation {
+    pub id: String,
+    pub title: String,
+    pub updated: String,
+}
+
+#[derive(Debug)]
+pub struct History {
+    pub sessions: Vec<Conversation>,
+    pub current: Option<String>,
+    pub transcript: String,
+}
+
 pub enum Event {
+    Conversations(Vec<Conversation>, Option<String>),
+    History(History),
     Text(String),
     Tool(String),
     Approval {
@@ -86,6 +109,15 @@ impl Turn {
         prompt: String,
         stop: CancellationToken,
     ) -> Self {
+        Self::request(host, project, settings, Action::Prompt(prompt), stop)
+    }
+    pub fn request(
+        host: Arc<dyn HostContext>,
+        project: ProjectId,
+        settings: Settings,
+        action: Action,
+        stop: CancellationToken,
+    ) -> Self {
         let (tx, events) = mpsc::channel(128);
         let gate = Arc::new(Gate {
             host,
@@ -97,7 +129,7 @@ impl Turn {
         let settled = CancellationToken::new();
         let done = settled.clone();
         tokio::spawn(async move {
-            let result = run(gate, settings, prompt, &tx).await;
+            let result = run(gate, settings, action, &tx).await;
             done.cancel();
             let _ = tx.send(Event::Finished(result)).await;
         });
@@ -161,10 +193,12 @@ impl Gate {
 async fn run(
     gate: Arc<Gate>,
     settings: Settings,
-    prompt: String,
+    action: Action,
     tx: &mpsc::Sender<Event>,
 ) -> Result<&'static str> {
-    if prompt.trim().is_empty() || prompt.len() > 65536 {
+    if let Action::Prompt(prompt) = &action
+        && (prompt.trim().is_empty() || prompt.len() > 65536)
+    {
         return Err("Enter a prompt up to 64 KiB");
     }
     let folders = gate.folders().await?;
@@ -216,7 +250,7 @@ async fn run(
         }
     };
     let result = tokio::select! {
-        result = protocol::execute(&launch, &gate, tx, &token, &url, prompt) => result,
+        result = protocol::execute(&launch, &gate, tx, &token, &url, action) => result,
         _ = monitor => Err("Workspace changed. Start a new turn."),
     };
     gate.stop.cancel();

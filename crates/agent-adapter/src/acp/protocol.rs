@@ -1,6 +1,7 @@
-use super::{Event, Gate, Result, launch::Launch};
+mod sessions;
+use super::{Action, Event, Gate, Result, launch::Launch};
 use serde_json::{Value, json};
-use std::{fs, io::Write, time::Duration};
+use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{ChildStdin, ChildStdout},
@@ -20,6 +21,7 @@ struct Client<'a> {
     launch: &'a Launch,
     secret: &'a str,
     session: Option<String>,
+    replay: sessions::Replay,
 }
 
 impl Client<'_> {
@@ -66,6 +68,8 @@ impl Client<'_> {
                     "session/new" => {
                         "Could not create session. Check TARS profile, model and credentials."
                     }
+                    "session/list" => "Cannot list TARS conversations",
+                    "session/load" => "Cannot load conversation history",
                     "session/resume" => "Could not resume saved TARS session",
                     _ => "Turn failed. Check saved state before retrying.",
                 });
@@ -88,6 +92,10 @@ impl Client<'_> {
                 self.write(reply).await?;
             } else if matching && name == "session/update" {
                 let u = &params["update"];
+                if method == "session/load" {
+                    self.replay.push(u);
+                    continue;
+                }
                 let event = match u["sessionUpdate"].as_str() {
                     Some("agent_message_chunk") => u["content"]["text"]
                         .as_str()
@@ -204,7 +212,7 @@ impl Client<'_> {
         Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
     }
 
-    async fn open(&mut self, launch: &Launch, url: &str) -> Result<()> {
+    async fn open(&mut self, launch: &Launch, url: &str, action: &Action) -> Result<()> {
         let init = self
             .rpc(
                 1,
@@ -217,36 +225,8 @@ impl Client<'_> {
         {
             return Err("Need TARS ACP v1 with HTTP MCP support");
         }
-        let mut params = json!({"cwd":launch.cwd,"mcpServers":[{"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]}]});
-        let path = launch.store.join("mera-session");
-        if let Ok(meta) = fs::symlink_metadata(&path)
-            && (!meta.is_file() || meta.len() > 256)
-        {
-            return Err("Invalid saved session file");
-        }
-        match fs::read_to_string(&path) {
-            Ok(id) => {
-                if id.is_empty() || id.len() > 256 {
-                    return Err("Invalid saved session ID");
-                }
-                params["sessionId"] = json!(id);
-                self.rpc(2, "session/resume", params).await?;
-                self.session = Some(id);
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                let msg = self.rpc(2, "session/new", params).await?;
-                let id = msg["sessionId"]
-                    .as_str()
-                    .filter(|id| !id.is_empty() && id.len() <= 256)
-                    .ok_or(INVALID)?;
-                fs::File::create_new(path)
-                    .and_then(|mut f| f.write_all(id.as_bytes()))
-                    .map_err(|_| "Cannot save TARS session ID")?;
-                self.session = Some(id.into());
-            }
-            Err(_) => return Err("Cannot read saved session ID"),
-        }
-        Ok(())
+        let params = json!({"cwd":launch.cwd,"mcpServers":[{"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]}]});
+        self.select_session(params, action).await
     }
 }
 
@@ -256,7 +236,7 @@ pub(super) async fn execute(
     tx: &mpsc::Sender<Event>,
     secret: &str,
     url: &str,
-    prompt: String,
+    action: Action,
 ) -> Result<&'static str> {
     let mut child = launch.spawn()?;
     let mut client = Client {
@@ -267,11 +247,15 @@ pub(super) async fn execute(
         tx,
         secret,
         session: None,
+        replay: Default::default(),
     };
     let request = async {
-        timeout(Duration::from_secs(30), client.open(launch, url))
+        timeout(Duration::from_secs(30), client.open(launch, url, &action))
             .await
             .map_err(|_| "TARS startup timed out")??;
+        let Action::Prompt(prompt) = action else {
+            return Ok("Ready");
+        };
         let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
         let msg = client.rpc(3, "session/prompt", params).await?;
         match msg["stopReason"].as_str() {

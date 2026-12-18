@@ -10,7 +10,7 @@ use gpui_kit::{
     PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, px,
 };
-use mera_agent_adapter::acp::{Access, Event};
+use mera_agent_adapter::acp::{Access, Action, Conversation, Event};
 use mera_core::project::WorkspaceFolder;
 
 use tokio::sync::oneshot;
@@ -25,6 +25,10 @@ pub struct AgentPanel {
     running: bool,
     status: String,
     history: String,
+    active: bool,
+    sessions: Vec<Conversation>,
+    current: Option<String>,
+    picker: bool,
     scroll: ScrollHandle,
     approval: Option<(String, oneshot::Sender<bool>)>,
     _subs: Vec<Subscription>,
@@ -65,12 +69,38 @@ impl AgentPanel {
             running: false,
             status: "Ready".into(),
             history: String::new(),
+            active: false,
+            sessions: vec![],
+            current: None,
+            picker: false,
             scroll: ScrollHandle::new(),
             approval: None,
             _subs: vec![enter, projects],
         };
         panel.next_folder(cx);
         panel
+    }
+
+    pub fn deactivate(&mut self) {
+        self.active = false;
+    }
+
+    pub fn activate(&mut self, cx: &mut Context<Self>) {
+        self.active = true;
+        if self.selected.is_some() && !self.loading && !self.running {
+            self.request(Action::History(None), cx);
+        }
+    }
+
+    fn changed_scope(&mut self, cx: &mut Context<Self>) {
+        self.history.clear();
+        self.current = None;
+        self.sessions.clear();
+        self.picker = false;
+        if self.active {
+            self.activate(cx);
+        }
+        cx.notify();
     }
 
     fn next_folder(&mut self, cx: &mut Context<Self>) {
@@ -104,8 +134,7 @@ impl AgentPanel {
                     Ok(Ok(_)) => "Add a trusted workspace folder".into(),
                     _ => "Could not load folders".into(),
                 };
-                panel.history.clear();
-                cx.notify();
+                panel.changed_scope(cx);
             });
         })
         .detach();
@@ -146,10 +175,10 @@ impl AgentPanel {
                 }
                 panel.status = match result {
                     Ok(Ok(folder)) => {
-                        panel.history.clear();
                         panel.selected = Some(folder);
                         panel.access = Access::Read;
-                        "Folder added · Read only".into()
+                        panel.changed_scope(cx);
+                        return;
                     }
                     _ => "Folder unavailable or already authorized".into(),
                 };
@@ -164,6 +193,21 @@ impl AgentPanel {
         if self.running || self.loading || prompt.trim().is_empty() {
             return;
         }
+        self.request(Action::Prompt(prompt), cx);
+        if self.running {
+            self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        }
+    }
+
+    fn request(&mut self, action: Action, cx: &mut Context<Self>) {
+        if self.running || self.loading {
+            return;
+        }
+        let user = match &action {
+            Action::Prompt(text) => Some(text.clone()),
+            _ => None,
+        };
+
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
@@ -172,7 +216,7 @@ impl AgentPanel {
             cx.notify();
             return;
         };
-        let mut turn = match bridge.start_agent(project, prompt.clone(), folder, self.access) {
+        let mut turn = match bridge.start_agent(project, action, folder, self.access) {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.into();
@@ -183,10 +227,14 @@ impl AgentPanel {
         let epoch = self.epoch;
         self.scroll.scroll_to_bottom();
         self.running = true;
-        self.status = "Working…".into();
-        self.history
-            .push_str(&format!("\nYou   {prompt}\n\nTARS   "));
-        self.input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.picker = false;
+        if let Some(prompt) = user {
+            self.status = "Working…".into();
+            self.history
+                .push_str(&format!("\nYou   {prompt}\n\nTARS   "));
+        } else {
+            self.status = "Loading conversations…".into();
+        }
         cx.notify();
         cx.spawn(async move |this, cx| {
             while let Some(event) = turn.events.recv().await {
@@ -197,6 +245,17 @@ impl AgentPanel {
                             return false;
                         }
                         match event {
+                            Event::Conversations(sessions, current) => {
+                                panel.sessions = sessions;
+                                panel.current = current;
+                                panel.picker = true;
+                            }
+                            Event::History(history) => {
+                                panel.sessions = history.sessions;
+                                panel.current = history.current;
+                                panel.history = history.transcript;
+                                panel.picker = false;
+                            }
                             Event::Text(text) => panel.history.push_str(&text),
                             Event::Tool(title) => panel.history.push_str(&format!("\n› {title}\n")),
                             Event::Approval { preview, decision } => {
@@ -207,7 +266,9 @@ impl AgentPanel {
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
                                 panel.approval = None;
-                                panel.history.push('\n');
+                                if !panel.history.is_empty() && !panel.history.ends_with('\n') {
+                                    panel.history.push('\n');
+                                }
                             }
                         }
                         if panel.history.len() > 65536 {
@@ -257,6 +318,46 @@ impl Render for AgentPanel {
             .child(div().text_xs().text_color(p.fg3).child(project));
         let intro=div().p_3().rounded(px(RADIUS_SM)).bg(p.agent_soft).text_color(p.fg)
             .child("Ask TARS to arrange notes or inspect your canvas. Review each Mera tool call before it runs. Add a trusted workspace folder to get started.");
+        let session_title = self
+            .sessions
+            .iter()
+            .find(|row| Some(&row.id) == self.current.as_ref())
+            .map(|row| row.title.clone())
+            .unwrap_or_else(|| "Conversation".into());
+        let conversations = div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .child(session_title),
+            )
+            .when(
+                !self.running && !self.loading && self.selected.is_some(),
+                |row| {
+                    row.child(
+                        Button::new("tars-history-toggle")
+                            .small()
+                            .label(if self.picker { "Close" } else { "History" })
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.picker = !panel.picker;
+                                if panel.picker {
+                                    panel.request(Action::List, cx);
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tars-new").small().label("New").on_click(
+                            cx.listener(|panel, _, _, cx| panel.request(Action::New, cx)),
+                        ),
+                    )
+                },
+            );
         let transcript = div()
             .flex_1()
             .min_h_0()
@@ -308,9 +409,7 @@ impl Render for AgentPanel {
                                             Access::Read | Access::Commands => Access::Edit,
                                             Access::Edit => Access::Read,
                                         };
-                                        panel.history.clear();
-                                        panel.status = "Switched conversation".into();
-                                        cx.notify();
+                                        panel.changed_scope(cx);
                                     })),
                             )
                             .child(
@@ -327,14 +426,7 @@ impl Render for AgentPanel {
                                         } else {
                                             Access::Commands
                                         };
-                                        panel.history.clear();
-                                        panel.status = if panel.access == Access::Commands {
-                                            "Review each command · Files stay read-only"
-                                        } else {
-                                            "Switched conversation"
-                                        }
-                                        .into();
-                                        cx.notify();
+                                        panel.changed_scope(cx);
                                     })),
                             )
                         })
@@ -379,6 +471,42 @@ impl Render for AgentPanel {
             .text_color(p.fg)
             .child(header)
             .child(controls)
+            .child(conversations)
+            .when(self.picker, |el| {
+                el.child(
+                    div()
+                        .id("tars-sessions")
+                        .max_h(px(190.))
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .when(self.sessions.is_empty(), |list| {
+                            list.child("No saved conversations")
+                        })
+                        .children(self.sessions.iter().enumerate().map(|(idx, row)| {
+                            let id = row.id.clone();
+                            let mark = if Some(&id) == self.current.as_ref() {
+                                "✓ "
+                            } else {
+                                ""
+                            };
+                            let title: String = row.title.chars().take(16).collect();
+                            let date = row.updated.get(5..16).unwrap_or("").replace('T', " ");
+                            Button::new(("tars-session", idx))
+                                .small()
+                                .label(format!(
+                                    "{mark}{title} · {date} UTC · {}",
+                                    row.id
+                                        .get(row.id.len().saturating_sub(5)..)
+                                        .unwrap_or(&row.id)
+                                ))
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.request(Action::History(Some(id.clone())), cx)
+                                }))
+                        })),
+                )
+            })
             .child(transcript)
             .child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
             .when_some(self.approval.as_ref(), |el, (preview, _)| {

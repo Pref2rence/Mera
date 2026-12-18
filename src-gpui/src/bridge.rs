@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use mera_agent_adapter::acp::{Access, CancellationToken, Settings, Turn};
+use mera_agent_adapter::acp::{Access, Action as AgentAction, CancellationToken, Settings, Turn};
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
 use mera_app_host::dto::{
     ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto,
@@ -1034,7 +1034,7 @@ impl HostBridge {
     pub fn start_agent(
         &self,
         project: ProjectId,
-        prompt: String,
+        action: AgentAction,
         folder: WorkspaceFolder,
         access: Access,
     ) -> Result<Turn, &'static str> {
@@ -1049,11 +1049,11 @@ impl HostBridge {
         }
         let stop = CancellationToken::new();
         let _runtime = self.runtime.enter();
-        let turn = Turn::start(
+        let turn = Turn::request(
             Arc::new(self.host.clone()),
             project,
             settings,
-            prompt,
+            action,
             stop.clone(),
         );
         *active = Some((stop, turn.settled.clone()));

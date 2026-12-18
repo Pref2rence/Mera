@@ -30,7 +30,7 @@ Manual editing remains available without an agent.
 ## TARS in GPUI (preview)
 
 1. Choose a trusted, absolute path to a TARS executable supporting ACP v1,
-   session resume and HTTP MCP. Set `MERA_TARS_BIN` if it is outside
+   session list, load, resume and HTTP MCP. Set `MERA_TARS_BIN` if it is outside
    `~/.local/bin/tars`. TARS runs locally and is installed separately.
 2. Create a dedicated `~/.mera-tars/profile/config.toml` with your TARS model
    profile. Set `default_profile` and give that profile an explicit `model`,
@@ -86,7 +86,15 @@ Switch folders and file access only between turns. Each selection uses a
 separate session, also scoped by project, authorized folder set, provider,
 model and endpoint. Switching back resumes that session. Keep the matching
 `.port` file under the agent home. Saved sessions require that port to be free.
-The panel shows messages from this visit only.
+Opening the TARS panel restores the selected conversation for the current
+folder and access mode. **History** lists conversations in that scope.
+Choose a row to load it or **New** to start a separate conversation.
+The selection survives restart. The panel starts in read-only mode, so
+return to the same folder and mode to find earlier editing or shell chats.
+Replay shows recent user and assistant text and tool status, with attachment
+placeholders and a 64 KiB display limit. It does not send a model prompt or
+repeat tool calls. If a saved conversation cannot load, use **History** to
+select another or choose **New**.
 If a request fails, inspect the canvas before retrying.
 
 To exercise the complete Rust adapter with a local model fixture, set

@@ -1015,6 +1015,7 @@ endpoint="http://{addr}/chat"
         let mut asked = false;
         loop {
             match turn.events.recv().await.unwrap() {
+                Event::Conversations(..) | Event::History(_) => panic!("unexpected replay"),
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Tool(s) => println!("tool {s}"),
                 Event::Approval { preview, decision } => {
@@ -1052,6 +1053,76 @@ endpoint="http://{addr}/chat"
     assert_eq!(
         note_contents(&read_board(&h.board_path("default"))).len(),
         3
+    );
+    use mera_agent_adapter::acp::{Action, History};
+    let browse = |action| {
+        let mut turn = Turn::request(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            action,
+            Default::default(),
+        );
+        async move {
+            let mut history: Option<History> = None;
+            loop {
+                match turn.events.recv().await.unwrap() {
+                    Event::History(value) => history = Some(value),
+                    Event::Finished(result) => {
+                        result?;
+                        return Ok::<_, &str>(history.unwrap());
+                    }
+                    _ => panic!("history must not prompt, stream live events or request approval"),
+                }
+            }
+        }
+    };
+    let first = browse(Action::History(None)).await.unwrap();
+    assert_eq!(first.current, saved);
+    assert_eq!(first.sessions.len(), 1);
+    assert!(
+        first.transcript.contains("You   Add three notes")
+            && first.transcript.contains("TARS   done")
+            && first.transcript.contains("completed"),
+        "{}",
+        first.transcript
+    );
+    let new = browse(Action::New).await.unwrap();
+    assert_eq!(new.sessions.len(), 2);
+    assert_ne!(new.current, saved);
+    assert!(new.transcript.is_empty());
+    assert!(
+        browse(Action::History(Some("unknown".into())))
+            .await
+            .is_err()
+    );
+    let mut list = Turn::request(
+        h.host.clone(),
+        project.clone(),
+        settings.clone(),
+        Action::List,
+        Default::default(),
+    );
+    assert!(
+        matches!(list.events.recv().await,Some(Event::Conversations(rows,current)) if rows.len()==2 && current==new.current)
+    );
+    assert!(matches!(
+        list.events.recv().await,
+        Some(Event::Finished(Ok("Ready")))
+    ));
+    let reopened = browse(Action::History(None)).await.unwrap();
+    assert_eq!(reopened.current, new.current);
+    assert!(reopened.transcript.is_empty());
+    let restored = browse(Action::History(saved.clone())).await.unwrap();
+    assert_eq!(restored.transcript, first.transcript);
+    assert_eq!(browse(Action::History(None)).await.unwrap().current, saved);
+    assert_eq!(
+        activity_records(&host, &project)
+            .await
+            .iter()
+            .filter(|r| r["actor"]["id"] == "tars")
+            .count(),
+        1
     );
     let extra = tempfile::tempdir().unwrap();
     for change_project in [false, true] {
