@@ -106,7 +106,7 @@ impl AgentPanel {
             .ok_or("Add a workspace folder on the canvas first.")?;
         store.bridge().start_agent(
             store.active_project_id().clone(),
-            Action::List,
+            Action::Inspect,
             folder,
             Access::Read,
         )
@@ -285,6 +285,7 @@ impl AgentPanel {
                             return false;
                         }
                         match event {
+                            Event::Capabilities(_) => {}
                             Event::Conversations(sessions, current) => {
                                 panel.sessions = sessions;
                                 panel.current = current;

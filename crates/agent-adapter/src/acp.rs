@@ -23,6 +23,7 @@ pub use tokio_util::sync::CancellationToken;
 type Result<T> = std::result::Result<T, &'static str>;
 
 pub enum Action {
+    Inspect,
     List,
     Prompt(String),
     New,
@@ -43,7 +44,15 @@ pub struct History {
     pub transcript: String,
 }
 
+#[derive(Debug)]
+pub struct Capabilities {
+    pub version: String,
+    pub sessions: Vec<&'static str>,
+    pub prompts: Vec<&'static str>,
+}
+
 pub enum Event {
+    Capabilities(Capabilities),
     Conversations(Vec<Conversation>, Option<String>),
     History(History),
     Text(String),

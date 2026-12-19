@@ -108,7 +108,7 @@ impl Client<'_> {
         action: &Action,
     ) -> Result<()> {
         let path = self.launch.store.join("mera-session");
-        if matches!(action, Action::List) {
+        if matches!(action, Action::List | Action::Inspect) {
             let sessions = self.conversations().await?;
             return self
                 .tx

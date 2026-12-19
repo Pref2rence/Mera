@@ -1020,7 +1020,9 @@ endpoint="http://{addr}/chat"
         let mut asked = false;
         loop {
             match turn.events.recv().await.unwrap() {
-                Event::Conversations(..) | Event::History(_) => panic!("unexpected replay"),
+                Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
+                    panic!("unexpected replay")
+                }
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Tool(s) => println!("tool {s}"),
                 Event::Approval { preview, decision } => {
@@ -1082,6 +1084,41 @@ endpoint="http://{addr}/chat"
             }
         }
     };
+    let (binary, original) = settings.current().unwrap();
+    let mut second = original.clone();
+    second.model = "other-model".into();
+    settings
+        .save_model(&binary, &second, "", false, true)
+        .unwrap();
+    assert!(
+        browse(Action::History(None))
+            .await
+            .unwrap()
+            .sessions
+            .is_empty()
+    );
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    settings.activate_model(&original).unwrap();
+    let mut inspect = Turn::request(
+        h.host.clone(),
+        project.clone(),
+        settings.clone(),
+        Action::Inspect,
+        Default::default(),
+    );
+    let Some(Event::Capabilities(caps)) = inspect.events.recv().await else {
+        panic!("missing handshake")
+    };
+    assert!(caps.sessions.contains(&"resume") && caps.prompts.contains(&"images"));
+    assert_ne!(caps.version, "unknown");
+    assert!(matches!(
+        inspect.events.recv().await,
+        Some(Event::Conversations(..))
+    ));
+    assert!(matches!(
+        inspect.events.recv().await,
+        Some(Event::Finished(Ok("Ready")))
+    ));
     let first = browse(Action::History(None)).await.unwrap();
     assert_eq!(first.current, saved);
     assert_eq!(first.sessions.len(), 1);
@@ -1167,7 +1204,7 @@ endpoint="http://{addr}/chat"
             3
         );
     }
-    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
     h.host.set_active(project.clone());
     let mut selected = settings.clone();
     selected.folder = Some(
@@ -1241,7 +1278,7 @@ endpoint="http://{addr}/chat"
         fs::read_to_string(extra.path().join(filename)).unwrap(),
         "updated"
     );
-    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 4);
     selected.access = Access::Commands;
     for allow in [false, true] {
         let mut turn = Turn::start(

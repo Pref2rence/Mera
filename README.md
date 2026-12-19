@@ -36,11 +36,18 @@ or enter the model, protocol, full endpoint and API key manually.
 **Save settings** copies the selection to Mera for all projects and returns
 file access to read-only. It leaves CLI files untouched. Import is a snapshot.
 A blank key reuses the stored credential only for the same protocol and endpoint.
-Mera writes `desktop.toml` and a separate private `desktop-key-*` file (0600)
+After the first save, **Save as new** keeps the current model and activates
+the edited one. **Save settings** replaces the current entry. **Use model**
+switches to a saved entry and discards unsaved edits. All entries share the
+executable. **Remove** asks for confirmation and deletes the inactive model
+and its Mera key file, keeping conversation files for later reuse.
+Mera writes `desktop.toml` and a separate private `desktop-key-*` file (0600) per model
 under `~/.mera-tars`. The saved settings take precedence over the manual profile.
 `MERA_TARS_BIN` overrides the saved executable.
 After adding a folder, **Check TARS** verifies the saved executable, sandbox,
-ACP handshake and session list without sending a model request.
+ACP handshake and session list without sending a model request or creating a
+session. The report shows the version, session operations and input types
+advertised by the agent. The canvas composer currently sends text only.
 
 For manual setup or an existing profile, follow steps 1–2. Otherwise start at step 3.
 

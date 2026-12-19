@@ -33,7 +33,7 @@ impl Model {
             &profile.join("credentials.toml"),
         )
     }
-    pub(super) fn from_config(config: &toml::Value, path: &Path) -> Result<Self> {
+    pub(super) fn metadata(config: &toml::Value) -> Result<(super::ModelFields, &str)> {
         let default = config
             .get("default_profile")
             .and_then(|v| v.as_str())
@@ -68,6 +68,22 @@ impl Model {
             );
         }
 
+        let id = item
+            .get("credential")
+            .and_then(|v| v.as_str())
+            .unwrap_or(default);
+        Ok((
+            super::ModelFields {
+                endpoint: endpoint.into(),
+                model: field("model")?.into(),
+                provider: provider.into(),
+            },
+            id,
+        ))
+    }
+
+    pub(super) fn from_config(config: &toml::Value, path: &Path) -> Result<Self> {
+        let (fields, id) = Self::metadata(config)?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -79,10 +95,6 @@ impl Model {
             }
         }
         let creds = read(path)?;
-        let id = item
-            .get("credential")
-            .and_then(|v| v.as_str())
-            .unwrap_or(default);
         let key = creds
             .get("credentials")
             .and_then(|c| c.get(id))
@@ -91,9 +103,9 @@ impl Model {
             .filter(|k| !k.is_empty())
             .ok_or("Missing TARS API key")?;
         Ok(Self {
-            endpoint,
-            name: field("model")?.into(),
-            provider: provider.into(),
+            endpoint: Url::parse(&fields.endpoint).map_err(|_| "Invalid model endpoint")?,
+            name: fields.model,
+            provider: fields.provider,
             key: key.into(),
         })
     }

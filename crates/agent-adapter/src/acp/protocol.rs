@@ -225,6 +225,51 @@ impl Client<'_> {
         {
             return Err("Need TARS ACP v1 with HTTP MCP support");
         }
+        if matches!(action, Action::Inspect) {
+            let caps = &init["agentCapabilities"];
+            let mut sessions = Vec::new();
+            if caps["loadSession"] == true {
+                sessions.push("load")
+            }
+            for name in ["list", "resume", "close", "delete", "title"] {
+                if caps["sessionCapabilities"][name].is_object() {
+                    sessions.push(name)
+                }
+            }
+            let mut prompts = vec!["text"];
+            for (name, label) in [
+                ("image", "images"),
+                ("audio", "audio"),
+                ("embeddedContext", "embedded context"),
+            ] {
+                if caps["promptCapabilities"][name] == true {
+                    prompts.push(label)
+                }
+            }
+            let version = init["agentInfo"]["version"]
+                .as_str()
+                .filter(|s| {
+                    s.len() <= 48
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+                })
+                .unwrap_or("unknown")
+                .to_owned();
+            let compatible = ["list", "resume", "load"]
+                .iter()
+                .all(|s| sessions.contains(s));
+            self.tx
+                .send(Event::Capabilities(super::Capabilities {
+                    version,
+                    sessions,
+                    prompts,
+                }))
+                .await
+                .map_err(|_| IO_ERROR)?;
+            if !compatible {
+                return Err("TARS requires session list, load and resume support");
+            }
+        }
         let params = json!({"cwd":launch.cwd,"mcpServers":[{"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]}]});
         self.select_session(params, action).await
     }

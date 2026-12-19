@@ -98,6 +98,17 @@ impl Settings {
     }
 
     pub fn save(&self, binary: &Path, fields: &ModelFields, key: &str, import: bool) -> Result<()> {
+        self.save_model(binary, fields, key, import, false)
+    }
+
+    pub fn save_model(
+        &self,
+        binary: &Path,
+        fields: &ModelFields,
+        key: &str,
+        import: bool,
+        add: bool,
+    ) -> Result<()> {
         if !cfg!(target_os = "macos") {
             return Err("Hosted TARS requires macOS");
         }
@@ -156,10 +167,24 @@ impl Settings {
                 .create(&self.home)
                 .map_err(|_| "Cannot create TARS home")?;
         }
-        let previous = self
-            .override_config()?
-            .map(|c| credential(&self.home, &c))
-            .transpose()?;
+        let mut previous = self.override_config()?;
+        let mut others = previous
+            .as_mut()
+            .map(take_others)
+            .transpose()?
+            .unwrap_or_default();
+        let mut discard = None;
+        if let Some(mut old) = previous {
+            let path = credential(&self.home, &old)?;
+            if add {
+                old.as_table_mut().unwrap().remove("binary");
+                others.push(old);
+            } else {
+                discard = Some(path);
+            }
+        } else if add {
+            return Err("Save the current model in Mera first");
+        }
         let quote = |s: &str| Value::String(s.to_owned()).to_string();
         let secret = write_private(
             &self.home,
@@ -174,17 +199,107 @@ impl Settings {
             quote(&fields.model),
             quote(&fields.endpoint)
         );
-        let config = write_private(&self.home, "desktop-config-", &text)?;
-        Model::from_config(&read(config.path())?, secret.path())?;
+        let config: Value = toml::from_str(&text).map_err(|_| "Invalid settings")?;
+        let model = Model::from_config(&config, secret.path())?;
+        for item in &others {
+            if self.fields(item)? == ModelFields::from(&model) {
+                return Err("Model already saved for this endpoint and protocol");
+            }
+        }
+        let config = self.stage(config, others)?;
         let (_, path) = secret.keep().map_err(|_| "Cannot save credential")?;
         if config.persist(self.home.join("desktop.toml")).is_err() {
             let _ = fs::remove_file(path);
             return Err("Cannot save agent settings");
         }
-        if let Some(old) = previous {
+        if let Some(old) = discard {
             let _ = fs::remove_file(old);
         }
         Ok(())
+    }
+    fn stage(&self, mut config: Value, others: Vec<Value>) -> Result<tempfile::NamedTempFile> {
+        config
+            .as_table_mut()
+            .ok_or("Invalid settings")?
+            .insert("other_models".into(), Value::Array(others));
+        let text = toml::to_string(&config).map_err(|_| "Invalid settings")?;
+        write_private(&self.home, "desktop-config-", &text)
+    }
+
+    fn fields(&self, item: &Value) -> Result<ModelFields> {
+        credential(&self.home, item)?;
+        Ok(Model::metadata(item)?.0)
+    }
+
+    pub fn other_models(&self) -> Result<Option<Vec<ModelFields>>> {
+        let Some(mut config) = self.override_config()? else {
+            return Ok(None);
+        };
+        take_others(&mut config)?
+            .iter()
+            .map(|item| self.fields(item))
+            .collect::<Result<Vec<_>>>()
+            .map(Some)
+    }
+
+    pub fn activate_model(&self, fields: &ModelFields) -> Result<()> {
+        self.change_model(fields, false)
+    }
+    pub fn remove_model(&self, fields: &ModelFields) -> Result<()> {
+        self.change_model(fields, true)
+    }
+    fn change_model(&self, fields: &ModelFields, remove: bool) -> Result<()> {
+        let mut active = self.override_config()?.ok_or("No saved models")?;
+        let mut others = take_others(&mut active)?;
+        let index = others
+            .iter()
+            .position(|item| self.fields(item).as_ref() == Ok(fields))
+            .ok_or("Model list changed. Reopen settings.")?;
+        let selected = others.remove(index);
+        let path = credential(&self.home, &selected)?;
+        if credential(&self.home, &active)? == path
+            || others
+                .iter()
+                .any(|v| credential(&self.home, v).as_ref() == Ok(&path))
+        {
+            return Err("Duplicate credential reference");
+        }
+        if !remove {
+            Model::from_config(&selected, &path)?;
+            let binary = active
+                .as_table_mut()
+                .unwrap()
+                .remove("binary")
+                .ok_or("Missing TARS path")?;
+            others.insert(index, active);
+            active = selected;
+            active
+                .as_table_mut()
+                .unwrap()
+                .insert("binary".into(), binary);
+        }
+        self.stage(active, others)?
+            .persist(self.home.join("desktop.toml"))
+            .map_err(|_| "Cannot update model list")?;
+        if remove
+            && let Err(e) = fs::remove_file(path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err("Model removed but credential cleanup failed");
+        }
+        Ok(())
+    }
+}
+
+fn take_others(config: &mut Value) -> Result<Vec<Value>> {
+    match config
+        .as_table_mut()
+        .ok_or("Invalid desktop settings")?
+        .remove("other_models")
+    {
+        Some(Value::Array(items)) => Ok(items),
+        None => Ok(Vec::new()),
+        _ => Err("Invalid model list"),
     }
 }
 
@@ -223,6 +338,28 @@ mod tests {
         save(&f, "").unwrap();
         assert!(!path.exists());
         assert!(s.effective().unwrap().1.key == first);
+        let mut other = f.clone();
+        other.model = "third".into();
+        other.endpoint = "https://other.example/responses".into();
+        assert!(s.save_model(&s.binary, &other, "", false, true).is_err());
+        s.save_model(&s.binary, &other, "separate", false, true)
+            .unwrap();
+        assert!(s.effective().unwrap().1.key == "separate");
+        assert!(s.other_models().unwrap().unwrap() == vec![f.clone()]);
+        assert!(save(&f, "duplicate").is_err());
+        s.activate_model(&f).unwrap();
+        assert!(s.effective().unwrap().1.key == first);
+        assert!(s.remove_model(&f).is_err());
+        s.remove_model(&other).unwrap();
+        assert!(s.other_models().unwrap().unwrap().is_empty());
+        s.save_model(&s.binary, &other, "separate", false, true)
+            .unwrap();
+        let missing = credential(&s.home, &read(&config).unwrap()).unwrap();
+        s.activate_model(&f).unwrap();
+        fs::remove_file(missing).unwrap();
+        assert!(s.other_models().unwrap().unwrap() == vec![other.clone()]);
+        assert!(s.activate_model(&other).is_err());
+        s.remove_model(&other).unwrap();
         let before = fs::read(&config).unwrap();
         f.endpoint = "https://other.example/responses".into();
         assert!(save(&f, "").is_err());
