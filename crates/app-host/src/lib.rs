@@ -37,6 +37,7 @@ pub mod script_env;
 pub mod script_service;
 pub mod step_log;
 pub mod storage_budget;
+pub mod tasks;
 mod workspace;
 mod workspace_scope;
 

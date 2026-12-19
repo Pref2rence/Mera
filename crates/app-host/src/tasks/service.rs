@@ -1,0 +1,158 @@
+use super::{
+    TaskKind, TaskRecord,
+    queue::{self, Message},
+};
+use crate::{AppHostError, AppHostResult, BoardService};
+use mera_config::AppPaths;
+use mera_core::{command::CommandActor, model::ProjectId, task::CancelToken};
+use std::{collections::BTreeMap, fs::File, sync::Arc};
+use tokio::{
+    sync::{Mutex, Semaphore, mpsc, oneshot},
+    task::JoinHandle,
+};
+
+struct Worker {
+    requests: mpsc::Sender<Message>,
+    stop: CancelToken,
+    done: JoinHandle<()>,
+}
+
+impl Worker {
+    async fn close(self) {
+        self.stop.cancel();
+        let _ = self.done.await;
+    }
+}
+
+/// The workspace limits execution across projects. A caller dropping its
+/// response channel does not cancel a submitted task or its journal write.
+pub struct TaskService {
+    paths: AppPaths,
+    boards: Arc<BoardService>,
+    workers: Mutex<BTreeMap<ProjectId, Worker>>,
+    slots: Arc<Semaphore>,
+    closed: CancelToken,
+}
+
+impl TaskService {
+    pub(crate) fn new(paths: AppPaths, boards: Arc<BoardService>) -> Self {
+        Self {
+            paths,
+            boards,
+            workers: Default::default(),
+            slots: Arc::new(Semaphore::new(2)),
+            closed: CancelToken::new(),
+        }
+    }
+
+    pub async fn submit(
+        &self,
+        project: &ProjectId,
+        actor: CommandActor,
+        kind: TaskKind,
+    ) -> AppHostResult<TaskRecord> {
+        self.call(project, |reply| Message::Submit(actor, kind, reply))
+            .await
+    }
+
+    pub async fn list(&self, project: &ProjectId) -> AppHostResult<Vec<TaskRecord>> {
+        self.call(project, Message::List).await
+    }
+
+    pub async fn get(&self, project: &ProjectId, id: &str) -> AppHostResult<TaskRecord> {
+        self.call(project, |reply| Message::Get(id.to_owned(), reply))
+            .await
+    }
+
+    pub async fn cancel(&self, project: &ProjectId, id: &str) -> AppHostResult<TaskRecord> {
+        self.call(project, |reply| Message::Cancel(id.to_owned(), reply))
+            .await
+    }
+
+    async fn call<T>(
+        &self,
+        project: &ProjectId,
+        make: impl FnOnce(oneshot::Sender<AppHostResult<T>>) -> Message,
+    ) -> AppHostResult<T> {
+        let stopped = || AppHostError::Io {
+            path: self.paths.project_dir(project.as_str()),
+            message: "task queue unavailable".into(),
+        };
+        let requests = {
+            let mut workers = self.workers.lock().await;
+            if self.closed.is_cancelled() {
+                return Err(stopped());
+            }
+            if workers.get(project).is_some_and(|w| w.requests.is_closed())
+                && let Some(old) = workers.remove(project)
+            {
+                old.close().await;
+            }
+            if !workers.contains_key(project) {
+                let queue = queue::Queue::open(&self.paths, project).await?;
+                let (requests, rx) = mpsc::channel(32);
+                let stop = self.closed.child();
+                let done = tokio::spawn(queue.run(
+                    rx,
+                    self.boards.clone(),
+                    self.slots.clone(),
+                    stop.clone(),
+                ));
+                workers.insert(
+                    project.clone(),
+                    Worker {
+                        requests,
+                        stop,
+                        done,
+                    },
+                );
+            }
+            workers[project].requests.clone()
+        };
+        let (tx, rx) = oneshot::channel();
+        requests.send(make(tx)).await.map_err(|_| stopped())?;
+        rx.await.map_err(|_| stopped())?
+    }
+
+    pub(crate) async fn recover(&self) {
+        let Ok(mut dirs) = tokio::fs::read_dir(self.paths.projects_dir()).await else {
+            return;
+        };
+        while let Ok(Some(entry)) = dirs.next_entry().await {
+            if !entry.file_type().await.is_ok_and(|t| t.is_dir())
+                || !entry.path().join(queue::FILE).exists()
+            {
+                continue;
+            }
+            let Ok(project) = ProjectId::try_new(entry.file_name().to_string_lossy()) else {
+                continue;
+            };
+            if let Err(error) = self.list(&project).await {
+                tracing::warn!(%error,"project task recovery deferred");
+            }
+        }
+    }
+
+    /// Hold the same cross-process lease until the project directory is gone.
+    pub(crate) async fn before_delete(&self, project: &ProjectId) -> AppHostResult<File> {
+        let mut workers = self.workers.lock().await;
+        if let Some(worker) = workers.remove(project) {
+            worker.close().await;
+        }
+        queue::lock(&self.paths, project)
+    }
+
+    pub(crate) async fn shutdown(&self) {
+        self.closed.cancel();
+        let mut workers = self.workers.lock().await;
+        for (_, worker) in std::mem::take(&mut *workers) {
+            worker.close().await;
+        }
+    }
+}
+
+impl Drop for TaskService {
+    fn drop(&mut self) {
+        self.closed.cancel();
+    }
+}

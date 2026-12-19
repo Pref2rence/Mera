@@ -172,6 +172,7 @@ impl WorkspaceHostBuilder {
             self.script_service_options,
         );
         host.storage_budget().spawn_startup_calibration();
+        host.task_service().recover().await;
         Ok(host)
     }
 }

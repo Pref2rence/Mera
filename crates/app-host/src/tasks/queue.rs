@@ -1,0 +1,411 @@
+use super::{TaskFailure, TaskKind, TaskRecord, TaskResult};
+use crate::{
+    AppHostError, AppHostResult, BoardService,
+    document_store::{read_document, write_document},
+};
+use mera_config::AppPaths;
+use mera_core::{
+    command::CommandActor,
+    model::ProjectId,
+    project::Project,
+    task::{CancelToken, TaskState},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::HashSet,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use tokio::sync::{Semaphore, mpsc, oneshot};
+
+pub(super) const FILE: &str = "tasks.json";
+const LIMIT: usize = 256;
+
+type Reply<T> = oneshot::Sender<AppHostResult<T>>;
+pub(super) enum Message {
+    Submit(CommandActor, TaskKind, Reply<TaskRecord>),
+    Get(String, Reply<TaskRecord>),
+    Cancel(String, Reply<TaskRecord>),
+    List(Reply<Vec<TaskRecord>>),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Journal {
+    version: u32,
+    next: u64,
+    records: Vec<TaskRecord>,
+}
+
+pub(super) struct Queue {
+    _lease: File,
+    directory: Directory,
+    project: ProjectId,
+    path: PathBuf,
+    journal: Journal,
+}
+
+fn error(path: &Path, message: &str) -> AppHostError {
+    AppHostError::Io {
+        path: path.to_owned(),
+        message: message.to_owned(),
+    }
+}
+
+fn validate_id(project: &ProjectId) -> AppHostResult<()> {
+    let id = project.as_str();
+    if matches!(id, "." | "..") || (cfg!(windows) && id.contains(':')) {
+        return Err(AppHostError::ProjectIdPathUnsafe {
+            project_id: id.to_owned(),
+        });
+    }
+    Ok(())
+}
+
+pub(super) fn lock(paths: &AppPaths, project: &ProjectId) -> AppHostResult<File> {
+    validate_id(project)?;
+    let key = hex::encode(Sha256::digest(
+        project.as_str().to_ascii_lowercase().as_bytes(),
+    ));
+    let path = paths.base_path().join(format!(".tasks-{key}.lock"));
+    if path.is_symlink() {
+        return Err(error(&path, "invalid task lock"));
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .map_err(|_| error(&path, "cannot open task lock"))?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| error(&path, "another host owns this project queue"))?;
+    Ok(file)
+}
+
+fn now() -> i64 {
+    jiff::Timestamp::now().as_millisecond()
+}
+
+fn valid_actor(actor: &CommandActor) -> bool {
+    [actor.id(), actor.label()]
+        .into_iter()
+        .flatten()
+        .all(|s| s.len() <= 256 && !s.contains(char::is_control))
+}
+
+// Recheck the project before a journal commit. The document writer can
+// create missing parents, which is wrong for a removed or moved project.
+#[derive(PartialEq, Eq)]
+struct Directory {
+    path: PathBuf,
+    #[cfg(unix)]
+    identity: (u64, u64),
+}
+
+impl Directory {
+    fn inspect(root: &Path) -> AppHostResult<Self> {
+        let invalid = || error(root, "unsafe project task path");
+        if root.parent().is_some_and(Path::is_symlink)
+            || root.is_symlink()
+            || root.join("project.json").is_symlink()
+            || !root.join("project.json").is_file()
+        {
+            return Err(invalid());
+        }
+        let path = root.canonicalize().map_err(|_| invalid())?;
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            let meta = root.metadata().map_err(|_| invalid())?;
+            (meta.dev(), meta.ino())
+        };
+        Ok(Self {
+            path,
+            #[cfg(unix)]
+            identity,
+        })
+    }
+}
+
+impl Queue {
+    pub(super) async fn open(paths: &AppPaths, project: &ProjectId) -> AppHostResult<Self> {
+        let root = paths.project_dir(project.as_str());
+        validate_id(project)?;
+        if !root.join("project.json").exists() {
+            return Err(AppHostError::UnknownProject {
+                project_id: project.clone(),
+            });
+        }
+        let lease = lock(paths, project)?;
+        let directory = Directory::inspect(&root)?;
+        let path = root.join(FILE);
+        if path.is_symlink()
+            || path
+                .metadata()
+                .is_ok_and(|m| !m.is_file() || m.len() > 4 * 1024 * 1024)
+        {
+            return Err(error(&path, "unsafe project task path"));
+        }
+        let owner: Project = read_document(&root.join("project.json"), "project")
+            .await?
+            .ok_or_else(|| AppHostError::UnknownProject {
+                project_id: project.clone(),
+            })?;
+        if owner.id() != project {
+            return Err(error(&path, "project identity mismatch"));
+        }
+        let journal: Journal = read_document(&path, "task queue")
+            .await?
+            .unwrap_or(Journal {
+                version: 1,
+                next: 1,
+                records: vec![],
+            });
+        let mut seen = HashSet::new();
+        if journal.version != 1
+            || journal.next == 0
+            || journal.records.len() > LIMIT
+            || journal.records.iter().any(|r| {
+                &r.project != project
+                    || r.id.is_empty()
+                    || r.id.len() > 128
+                    || !seen.insert(&r.id)
+                    || !valid_actor(&r.actor)
+                    || (r.state == TaskState::Completed) != r.result.is_some()
+                    || (r.state == TaskState::Failed) != r.failure.is_some()
+            })
+        {
+            return Err(error(&path, "invalid project task queue"));
+        }
+        Ok(Self {
+            _lease: lease,
+            directory,
+            project: project.clone(),
+            path,
+            journal,
+        })
+    }
+
+    async fn save(&self) -> AppHostResult<()> {
+        let root = self.path.parent().expect("project task directory");
+        if Directory::inspect(root)? != self.directory || self.path.is_symlink() {
+            return Err(error(
+                &self.path,
+                "project changed while task queue was open",
+            ));
+        }
+        write_document(&self.path, &self.journal, "task queue").await
+    }
+
+    // A failed commit terminates this owner. The next request must reopen
+    // the durable version rather than observe speculative in-memory state.
+    async fn handle(&mut self, message: Message) -> AppHostResult<()> {
+        let rows = &mut self.journal.records;
+        match message {
+            Message::List(reply) => {
+                let _ = reply.send(Ok(rows.clone()));
+            }
+            Message::Get(id, reply) => {
+                let _ = reply.send(
+                    rows.iter()
+                        .find(|r| r.id == id)
+                        .cloned()
+                        .ok_or_else(|| error(&self.path, "unknown task")),
+                );
+            }
+            Message::Cancel(id, reply) => {
+                let Some(row) = rows.iter_mut().find(|r| r.id == id) else {
+                    let _ = reply.send(Err(error(&self.path, "unknown task")));
+                    return Ok(());
+                };
+                let changed = !row.state.is_terminal();
+                if changed {
+                    row.state = TaskState::Cancelled;
+                    row.updated_ms = now();
+                }
+                let result = row.clone();
+                if changed {
+                    self.save().await?;
+                }
+                let _ = reply.send(Ok(result));
+            }
+            Message::Submit(actor, kind, reply) => {
+                if !valid_actor(&actor) {
+                    let _ = reply.send(Err(error(&self.path, "invalid task actor")));
+                    return Ok(());
+                }
+                if rows.len() >= LIMIT {
+                    let Some(index) = rows.iter().position(|r| r.state.is_terminal()) else {
+                        let _ = reply.send(Err(error(&self.path, "project queue full")));
+                        return Ok(());
+                    };
+                    rows.remove(index);
+                }
+                let seq = self.journal.next;
+                self.journal.next = seq
+                    .checked_add(1)
+                    .ok_or_else(|| error(&self.path, "task IDs exhausted"))?;
+                let stamp = jiff::Timestamp::now();
+                let id = format!("{:x}-{seq}", stamp.as_nanosecond());
+                let row = TaskRecord {
+                    id,
+                    project: self.project.clone(),
+                    actor,
+                    kind,
+                    state: TaskState::Queued,
+                    created_ms: stamp.as_millisecond(),
+                    updated_ms: stamp.as_millisecond(),
+                    result: None,
+                    failure: None,
+                };
+                rows.push(row.clone());
+                self.save().await?;
+                let _ = reply.send(Ok(row));
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) async fn run(
+        mut self,
+        mut rx: mpsc::Receiver<Message>,
+        boards: Arc<BoardService>,
+        slots: Arc<Semaphore>,
+        stop: CancelToken,
+    ) {
+        if let Err(error) = self.schedule(&mut rx, &boards, &slots, &stop).await {
+            tracing::error!(%error,"task worker stopped after journal error");
+        }
+    }
+
+    async fn schedule(
+        &mut self,
+        rx: &mut mpsc::Receiver<Message>,
+        boards: &BoardService,
+        slots: &Semaphore,
+        stop: &CancelToken,
+    ) -> AppHostResult<()> {
+        // Recovery writes, like submissions, belong to the worker even
+        // when the client that opened the queue has already disconnected.
+        let mut recovered = false;
+        for record in &mut self.journal.records {
+            if record.state == TaskState::Running {
+                record.state = TaskState::Failed;
+                record.failure = Some(TaskFailure::Interrupted);
+                record.updated_ms = now();
+                recovered = true;
+            }
+        }
+        if recovered {
+            self.save().await?;
+        }
+        'work: loop {
+            // Keep our place in the workspace semaphore while queries arrive.
+            // Drop the waiter if the last queued task is cancelled.
+            let permit = slots.acquire();
+            tokio::pin!(permit);
+            let _permit = loop {
+                let pending = self
+                    .journal
+                    .records
+                    .iter()
+                    .any(|r| r.state == TaskState::Queued);
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => return Ok(()),
+                    slot = &mut permit, if pending => break slot.expect("workspace semaphore stays open"),
+                    message = rx.recv() => {
+                        let Some(message) = message else {return Ok(())};
+                        self.handle(message).await?;
+                        if pending && !self.journal.records.iter().any(|r| r.state==TaskState::Queued) {
+                            continue 'work;
+                        }
+                    }
+                }
+            };
+            if stop.is_cancelled() {
+                return Ok(());
+            }
+            let row = self
+                .journal
+                .records
+                .iter_mut()
+                .find(|r| r.state == TaskState::Queued)
+                .expect("queued task");
+            row.state = TaskState::Running;
+            row.updated_ms = now();
+            let task = row.clone();
+            self.save().await?;
+            let execution = execute(boards, &task);
+            tokio::pin!(execution);
+            loop {
+                let outcome = tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Err(TaskFailure::Interrupted),
+                    result = &mut execution => result,
+                    msg = rx.recv() => {
+                        if let Some(msg) = msg {
+                            self.handle(msg).await?;
+                            if self.journal.records.iter().any(|r| r.id == task.id && r.state == TaskState::Cancelled) {
+                                break;
+                            }
+                            continue
+                        }
+                        Err(TaskFailure::Interrupted)
+                    }
+                };
+                let row = self
+                    .journal
+                    .records
+                    .iter_mut()
+                    .find(|r| r.id == task.id)
+                    .expect("running task");
+                row.updated_ms = now();
+                match outcome {
+                    Ok(result) => {
+                        row.state = TaskState::Completed;
+                        row.result = Some(result);
+                    }
+                    Err(failure) => {
+                        row.state = TaskState::Failed;
+                        row.failure = Some(failure);
+                    }
+                }
+                self.save().await?;
+                if stop.is_cancelled() || rx.is_closed() {
+                    return Ok(());
+                }
+                break;
+            }
+        }
+    }
+}
+
+// Only cancellation-safe, read-only operations may run here. Dropping the
+// execution future cancels them without leaving a detached process behind.
+async fn execute(boards: &BoardService, task: &TaskRecord) -> Result<TaskResult, TaskFailure> {
+    match task.kind {
+        #[cfg(test)]
+        TaskKind::Wait => std::future::pending().await,
+        TaskKind::BoardSummary => {
+            let path = boards.board_path(&task.project);
+            if path.is_symlink() || !path.is_file() {
+                return Err(TaskFailure::BoardUnavailable);
+            }
+            let board = boards
+                .snapshot(&task.project)
+                .await
+                .map_err(|_| TaskFailure::BoardUnavailable)?;
+            if board.project_id() != &task.project {
+                return Err(TaskFailure::BoardUnavailable);
+            }
+            Ok(TaskResult::BoardSummary {
+                version: board.version(),
+                items: board.items().len(),
+            })
+        }
+    }
+}

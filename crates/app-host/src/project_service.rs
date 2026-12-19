@@ -45,6 +45,7 @@ pub trait ProjectFolderSource: Send + Sync {
 }
 
 pub struct ProjectService {
+    pub(crate) tasks: crate::tasks::TaskService,
     paths: AppPaths,
     projects: RwLock<BTreeMap<ProjectId, Project>>,
     board_service: Arc<BoardService>,
@@ -75,6 +76,7 @@ impl ProjectService {
         collection_service: Arc<CollectionService>,
     ) -> Self {
         Self {
+            tasks: crate::tasks::TaskService::new(paths.clone(), board_service.clone()),
             paths,
             projects: RwLock::new(BTreeMap::new()),
             board_service,
@@ -286,6 +288,7 @@ impl ProjectService {
     /// later create with the same id starts fresh.
     pub async fn delete_project(&self, project_id: &ProjectId) -> AppHostResult<()> {
         self.load_project(project_id).await?;
+        let _lease = self.tasks.before_delete(project_id).await?;
         self.projects
             .write()
             .expect("project registry poisoned")

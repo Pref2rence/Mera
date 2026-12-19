@@ -330,6 +330,10 @@ impl WorkspaceHost {
         &self.event_bus
     }
 
+    pub fn task_service(&self) -> &crate::tasks::TaskService {
+        &self.project_service.tasks
+    }
+
     pub fn project_service(&self) -> &Arc<ProjectService> {
         &self.project_service
     }
@@ -387,6 +391,7 @@ impl WorkspaceHost {
     /// Repeated calls stop the mods once: [`ModRegistry::stop`] owns the
     /// idempotency guard.
     pub async fn shutdown(&self) {
+        self.task_service().shutdown().await;
         self.dynamic_workflow_service.shutdown();
         self.mod_registry.stop().await;
     }

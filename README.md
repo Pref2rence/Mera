@@ -183,6 +183,23 @@ To exercise the complete Rust adapter with a local model fixture, set
 
 ## Architecture
 
+### Host-owned background tasks
+
+`WorkspaceHost::task_service()` supports submit, list, get and cancel for
+project tasks. The first supported job, `BoardSummary`, records the board
+version and item count at execution time. This host API is independent of
+ACP connections. The desktop task center, MCP submission and background
+shell execution are not available yet.
+
+Each project has a single FIFO worker and a single writer for
+`projects/<id>/tasks.json`. A workspace runs at most two jobs at once.
+A queue holds up to 256 records, evicting the oldest terminal record when
+full. Each record includes the submitting actor. The host persists the
+running state before execution and the result before reporting completion.
+At workspace startup queued jobs resume and unfinished running jobs become
+failed with `Interrupted`. A damaged queue stays untouched. Deleting a
+project stops its worker and removes its task history.
+
 ### One operation pipeline for humans and the agent
 
 Humans and the agent operate the same pipeline in `mera-app-host`. Canvas
