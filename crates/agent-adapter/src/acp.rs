@@ -6,6 +6,8 @@ mod activity;
 pub use activity::{ActiveTool, Activity, Phase};
 mod controls;
 pub use controls::{SessionControls, SessionOption};
+mod elicitation;
+pub use elicitation::{ElicitationField, ElicitationForm, ElicitationKind, ElicitationResponse};
 mod launch;
 mod library;
 pub use library::{Instruction, Library};
@@ -16,6 +18,8 @@ mod protocol;
 pub use protocol::Desktop;
 mod runtime;
 pub use runtime::{ContextEstimate, RuntimeSnapshot, ServerStatus};
+mod timeline;
+pub use timeline::{NoticeSeverity, TimelineItem, ToolEvent};
 
 use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};
 use mera_app_host::WorkspaceHost;
@@ -55,7 +59,7 @@ pub struct Conversation {
 pub struct History {
     pub sessions: Vec<Conversation>,
     pub current: Option<String>,
-    pub transcript: String,
+    pub items: Vec<TimelineItem>,
 }
 
 #[derive(Debug)]
@@ -72,12 +76,17 @@ pub enum Event {
     Controls(SessionControls),
     Runtime(RuntimeSnapshot),
     Usage(u64, u64),
-    Context(&'static str),
+    Notice(NoticeSeverity, String),
     Text(String),
-    Tool(String),
+    Thought(String),
+    ToolUpdate(ToolEvent),
     Approval {
         preview: String,
         decision: oneshot::Sender<bool>,
+    },
+    Elicitation {
+        form: ElicitationForm,
+        decision: oneshot::Sender<ElicitationResponse>,
     },
     Finished(Result<&'static str>),
 }

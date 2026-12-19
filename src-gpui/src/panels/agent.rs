@@ -1,5 +1,10 @@
+mod form;
+mod timeline;
+
+use self::form::PendingElicitation;
+use self::timeline::TimelineState;
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_SM};
+use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -11,9 +16,12 @@ use gpui_kit::{
     PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, px,
 };
-use mera_agent_adapter::acp::{Access, Action, Activity, Conversation, Event, Phase};
+use mera_agent_adapter::acp::{
+    Access, Action, Activity, Conversation, ElicitationResponse, Event, NoticeSeverity, Phase,
+    RuntimeSnapshot, SessionControls, TimelineItem,
+};
 use mera_core::project::WorkspaceFolder;
-
+use std::path::Path;
 use tokio::sync::oneshot;
 
 pub struct OpenAgentSettings;
@@ -30,18 +38,20 @@ pub struct AgentPanel {
     access: Access,
     running: bool,
     status: String,
-    history: String,
+    timeline: TimelineState,
     active: bool,
     sessions: Vec<Conversation>,
     current: Option<String>,
+    menu_open: bool,
     picker: bool,
+    folder_open: bool,
     prompts: Option<Vec<(String, String)>>,
     mcp: bool,
     snapshot: Option<String>,
-    session: Option<mera_agent_adapter::acp::SessionControls>,
-    expanded: bool,
+    session: Option<SessionControls>,
     scroll: ScrollHandle,
     approval: Option<(String, oneshot::Sender<bool>)>,
+    elicitation: Option<PendingElicitation>,
     _subs: Vec<Subscription>,
 }
 
@@ -59,11 +69,14 @@ impl AgentPanel {
             let epoch = store.read(cx).project_epoch();
             if epoch != this.epoch {
                 this.epoch = epoch;
-                this.history.clear();
+                this.timeline.clear();
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 this.status = "Ready".into();
                 this.approval = None;
+                if let Some(mut form) = this.elicitation.take() {
+                    form.send(ElicitationResponse::Cancel);
+                }
                 this.running = false;
                 this.selected = None;
                 this.next_folder(cx);
@@ -98,18 +111,20 @@ impl AgentPanel {
             epoch,
             running: false,
             status: "Ready".into(),
-            history: String::new(),
+            timeline: TimelineState::default(),
             active: false,
             sessions: vec![],
             current: None,
+            menu_open: false,
             picker: false,
+            folder_open: false,
             prompts: None,
             mcp: true,
             snapshot: None,
             session: None,
-            expanded: false,
             scroll: ScrollHandle::new(),
             approval: None,
+            elicitation: None,
             _subs: vec![enter, projects],
         };
         panel.library_changed(cx);
@@ -152,6 +167,7 @@ impl AgentPanel {
         )?
         .library()
     }
+
     pub fn library_changed(&mut self, cx: &mut Context<Self>) {
         self.store.read(cx).bridge().disconnect_agent();
         self.prompts = None;
@@ -184,6 +200,7 @@ impl AgentPanel {
     pub fn busy(&self) -> bool {
         self.running
     }
+
     pub fn settings_saved(&mut self, cx: &mut Context<Self>) {
         self.model = Self::model_label(&self.store, cx);
         self.access = Access::Read;
@@ -204,14 +221,14 @@ impl AgentPanel {
 
     fn changed_scope(&mut self, cx: &mut Context<Self>) {
         self.store.read(cx).bridge().disconnect_agent();
-        self.history.clear();
+        self.timeline.clear();
         self.current = None;
         self.snapshot = None;
         self.session = None;
-        self.expanded = false;
         self.sessions.clear();
         self.prompts = None;
         self.picker = false;
+        self.folder_open = false;
         if self.active {
             self.activate(cx);
         }
@@ -244,7 +261,7 @@ impl AgentPanel {
                             .position(|f| Some(f) == previous.as_ref())
                             .map_or(0, |i| (i + 1) % folders.len());
                         panel.selected = Some(folders[next].clone());
-                        format!("Folder {} of {}", next + 1, folders.len())
+                        "Ready".into()
                     }
                     Ok(Ok(_)) => "Add a trusted workspace folder".into(),
                     _ => "Could not load folders".into(),
@@ -323,7 +340,6 @@ impl AgentPanel {
             Action::Prompt(text) => Some(text.clone()),
             _ => None,
         };
-
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
@@ -345,10 +361,11 @@ impl AgentPanel {
         self.running = true;
         self.prompts = None;
         self.picker = false;
+        self.folder_open = false;
         if let Some(prompt) = user {
             self.status = "Working…".into();
-            self.history
-                .push_str(&format!("\nYou   {prompt}\n\nTARS   "));
+            self.timeline.push_user(prompt);
+            self.menu_open = false;
         } else if configuring {
             self.status = "Saving session settings…".into();
         } else {
@@ -376,23 +393,24 @@ impl AgentPanel {
                                     && old.id == state.id
                                     && state.usage.is_none()
                                 {
-                                    state.usage = old.usage
+                                    state.usage = old.usage;
                                 }
                                 panel.current = Some(state.id.clone());
                                 panel.session = Some(state);
                             }
                             Event::Usage(used, size) => {
                                 if let Some(state) = &mut panel.session {
-                                    state.usage = Some((used, size))
+                                    state.usage = Some((used, size));
                                 }
                             }
-                            Event::Context(message) => {
-                                panel.history.push_str(&format!("\n› {message}\n"))
+                            Event::Notice(severity, message) => {
+                                panel.timeline.push_notice(severity, message);
                             }
                             Event::Conversations(sessions, current) => {
                                 panel.sessions = sessions;
                                 panel.current = current;
                                 panel.picker = true;
+                                panel.menu_open = true;
                             }
                             Event::History(history) => {
                                 panel.sessions = history.sessions;
@@ -400,29 +418,29 @@ impl AgentPanel {
                                 if panel.current.is_none() {
                                     panel.session = None;
                                 }
-                                panel.history = history.transcript;
+                                panel.timeline.load(history.items);
                                 panel.picker = false;
                             }
-                            Event::Text(text) => panel.history.push_str(&text),
-                            Event::Tool(title) => panel.history.push_str(&format!("\n› {title}\n")),
+                            Event::Text(text) => panel.timeline.push_text(text),
+                            Event::Thought(text) => panel.timeline.push_thought(text),
+                            Event::ToolUpdate(ev) => panel.timeline.push_tool(ev),
                             Event::Approval { preview, decision } => {
                                 panel.status = "Approval required".into();
                                 panel.approval = Some((preview, decision));
                             }
+                            Event::Elicitation { form, decision } => {
+                                panel.status = "Input required".into();
+                                panel.elicitation = Some(PendingElicitation::new(form, decision));
+                            }
                             Event::Finished(result) => {
+                                panel.timeline.end_streams();
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
                                 panel.approval = None;
-                                if !panel.history.is_empty() && !panel.history.ends_with('\n') {
-                                    panel.history.push('\n');
+                                if let Some(mut form) = panel.elicitation.take() {
+                                    form.send(ElicitationResponse::Cancel);
                                 }
                             }
-                        }
-                        if panel.history.len() > 65536 {
-                            let start = panel
-                                .history
-                                .ceil_char_boundary(panel.history.len() - 49152);
-                            panel.history.drain(..start);
                         }
                         panel.scroll.scroll_to_bottom();
                         cx.notify();
@@ -436,417 +454,184 @@ impl AgentPanel {
                 }
             }
         })
-        .detach()
-    }
-
-    fn activity_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = MeraPalette::for_theme(cx.theme());
-        let a = &self.activity;
-        let (label, color) = match a.phase {
-            Phase::Connecting => ("Connecting…", p.fg2),
-            Phase::Running => ("Running", p.agent),
-            Phase::Idle => ("Connected · Idle", p.ok),
-            Phase::Closing => ("Disconnecting…", p.fg2),
-            Phase::Disconnected => ("Disconnected", p.fg3),
-        };
-        let live = self.running && a.phase == Phase::Running;
-        let head = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(div().text_color(color).child(format!("●  {label}")))
-            .when(live, |row| {
-                row.when_some(a.background, |row, count| {
-                    row.child(format!("Background · {count}"))
-                })
-            })
-            .when(!self.running && a.phase == Phase::Idle, |row| {
-                row.justify_between().child(
-                    Button::new("tars-disconnect")
-                        .small()
-                        .label("Disconnect")
-                        .tooltip("Release the idle TARS process. The next message reconnects.")
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.store.read(cx).bridge().disconnect_agent()
-                        })),
-                )
-            });
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_xs()
-            .text_color(p.fg2)
-            .child(head)
-            .when(
-                live && (!a.tools.is_empty() || a.completed + a.failed > 0),
-                |col| {
-                    let more = if a.truncated { " · Partial list" } else { "" };
-                    col.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .rounded(px(RADIUS_SM))
-                            .bg(p.ground)
-                            .p_2()
-                            .child(format!(
-                                "Tools · {} active · {} done · {} failed{more}",
-                                a.tools.len(),
-                                a.completed,
-                                a.failed
-                            ))
-                            .when(!a.tools.is_empty(), |card| {
-                                card.child(
-                                    div()
-                                        .id("active-tars-tools")
-                                        .max_h(px(76.))
-                                        .overflow_y_scrollbar()
-                                        .children(a.tools.iter().map(|tool| {
-                                            let state =
-                                                if tool.running { "Running" } else { "Pending" };
-                                            div()
-                                                .truncate()
-                                                .text_color(p.fg)
-                                                .child(format!("{state}  ·  {}", tool.title))
-                                        })),
-                                )
-                            }),
-                    )
-                },
-            )
-    }
-
-    fn session_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(state) = &self.session else {
-            return div().when(self.selected.is_some() && !self.running, |el| {
-                el.text_xs()
-                    .child("Choose New to set permissions and reasoning before sending.")
-            });
-        };
-        let p = MeraPalette::for_theme(cx.theme());
-        let summary = state
-            .options
-            .iter()
-            .map(|o| o.current.as_str())
-            .collect::<Vec<_>>()
-            .join(" · ");
-        let usage = state.usage.map(|(used, size)| {
-            format!(
-                "Context ~{used} / {size} tokens · {:.0}%",
-                100. * used as f64 / size as f64
-            )
-        });
-        let idle = !self.running && !self.loading;
-        let header = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(format!("TARS · {summary}")),
-            )
-            .when(idle, |row| {
-                row.child(
-                    Button::new("session-options")
-                        .small()
-                        .label(if self.expanded { "Done" } else { "Session" })
-                        .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.expanded = !panel.expanded;
-                            cx.notify();
-                        })),
-                )
-            });
-        let rows = state.options.iter().map(|option| {
-            let key = option.key;
-            let title = if key == "mode" {
-                "Permissions · within the workspace sandbox"
-            } else {
-                "Reasoning effort"
-            };
-            let buttons = option.choices.iter().enumerate().map(|(ix, value)| {
-                let session = state.id.clone();
-                let value = value.clone();
-                Button::new((key, ix))
-                    .small()
-                    .when(value == option.current, |b| b.primary())
-                    .label(value.clone())
-                    .on_click(cx.listener(move |panel, _, _, cx| {
-                        let action = Action::Configure {
-                            session: session.clone(),
-                            key: key.to_owned(),
-                            value: value.clone(),
-                        };
-                        panel.request(action, cx);
-                    }))
-            });
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(title)
-                .child(div().flex().flex_wrap().gap_1().children(buttons))
-        });
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .text_xs()
-            .text_color(p.fg2)
-            .child(header)
-            .when_some(usage, |row, usage| row.child(usage))
-            .when(self.expanded && idle, |col| {
-                let options = div()
-                    .id("tars-session-details")
-                    .max_h(px(310.))
-                    .overflow_y_scrollbar()
-                    .p_2()
-                    .rounded(px(RADIUS_SM))
-                    .bg(p.surface)
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .children(rows)
-                    .when_some(self.snapshot.clone(), |el, text| {
-                        el.child(div().text_color(p.fg2).child("Last TARS snapshot"))
-                            .child(text)
-                    });
-                col.child(options.when(state.usage.is_none(), |el| {
-                    el.child("Usage unavailable. Set a context window for new chats in Settings.")
-                }))
-            })
+        .detach();
     }
 
     fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
         if let Some((_, tx)) = self.approval.take() {
             let _ = tx.send(allow);
             self.status = "Working…".into();
-            cx.notify()
+            cx.notify();
         }
     }
-}
 
-impl Render for AgentPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = MeraPalette::for_theme(cx.theme());
+    fn submit_elicitation(&mut self, cx: &mut Context<Self>) {
+        if let Some(mut pending) = self.elicitation.take() {
+            if let Some(response) = pending.build_response(cx) {
+                pending.send(response);
+                self.status = "Working…".into();
+            } else {
+                self.elicitation = Some(pending);
+            }
+            cx.notify();
+        }
+    }
+
+    fn respond_elicitation(&mut self, response: ElicitationResponse, cx: &mut Context<Self>) {
+        if let Some(mut pending) = self.elicitation.take() {
+            pending.send(response);
+            self.status = "Working…".into();
+            cx.notify();
+        }
+    }
+
+    fn render_header(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let a = &self.activity;
+        let (dot_color, phase_label) = match a.phase {
+            Phase::Connecting => (p.fg2, "Connecting"),
+            Phase::Running => (p.agent, "Running"),
+            Phase::Idle => (p.ok, "Idle"),
+            Phase::Closing => (p.fg2, "Closing"),
+            Phase::Disconnected => (p.fg3, ""),
+        };
         let project = self
             .store
             .read(cx)
             .active_project()
-            .map(|p| p.name.clone())
+            .map(|proj| proj.name.clone())
             .unwrap_or_default();
-        let header = div()
+        let active_pill = if self.running && a.phase == Phase::Running {
+            let mut parts = Vec::new();
+            if !a.tools.is_empty() {
+                parts.push(format!("{} tools", a.tools.len()));
+            }
+            if let Some(bg) = a.background.filter(|n| *n > 0) {
+                parts.push(format!("{bg} bg"));
+            }
+            (!parts.is_empty()).then(|| parts.join(" · "))
+        } else {
+            (!phase_label.is_empty()).then(|| phase_label.to_owned())
+        };
+
+        div()
             .flex()
             .items_center()
             .justify_between()
-            .child(div().font_semibold().text_color(p.agent).child("TARS"))
-            .when(!self.mcp, |row| {
-                row.child(div().text_xs().text_color(p.fg2).child("Mera MCP off"))
-            })
-            .child(div().text_xs().text_color(p.fg3).child(project));
-        let intro=div().p_3().rounded(px(RADIUS_SM)).bg(p.agent_soft).text_color(p.fg)
-            .child(if self.selected.is_none() {
-                "Add a trusted workspace folder to get started."
-            } else {
-                "Ask TARS to inspect your canvas or arrange notes. Review each Mera tool call before it runs."
-            });
+            .gap_2()
+            .h(px(40.))
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .min_w_0()
+                    .child(div().text_xs().text_color(dot_color).child("●"))
+                    .child(div().font_semibold().text_color(p.fg).child("TARS"))
+                    .child(div().truncate().text_xs().text_color(p.fg3).child(project))
+                    .when(!self.mcp, |row| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py(px(1.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(p.ground)
+                                .text_xs()
+                                .text_color(p.fg2)
+                                .child("MCP off"),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .flex_shrink_0()
+                    .when_some(active_pill, |row, text| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded(px(RADIUS_XS))
+                                .bg(if self.running { p.agent_soft } else { p.ground })
+                                .text_xs()
+                                .text_color(if self.running { p.agent } else { p.fg2 })
+                                .child(text),
+                        )
+                    })
+                    .child(
+                        Button::new("tars-menu-toggle")
+                            .small()
+                            .label(if self.menu_open { "Done" } else { "⋯" })
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.menu_open = !panel.menu_open;
+                                cx.notify();
+                            })),
+                    ),
+            )
+    }
+
+    fn render_menu_drawer(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let idle = !self.running && !self.loading;
         let session_title = self
             .sessions
             .iter()
             .find(|row| Some(&row.id) == self.current.as_ref())
             .map(|row| row.title.clone())
             .unwrap_or_else(|| "Conversation".into());
-        let conversations = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .child(session_title),
-            )
-            .when(
-                !self.running && !self.loading && self.selected.is_some(),
-                |row| {
-                    row.child(
-                        Button::new("tars-history-toggle")
-                            .small()
-                            .label(if self.picker { "Close" } else { "History" })
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.picker = !panel.picker;
-                                if panel.picker {
-                                    panel.request(Action::List, cx);
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("tars-new").small().label("New").on_click(
-                            cx.listener(|panel, _, _, cx| panel.request(Action::New, cx)),
-                        ),
-                    )
-                },
-            );
-        let transcript = div()
-            .flex_1()
-            .min_h_0()
-            .id("tars-history")
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
-            .when(self.history.is_empty(), |el| el.child(intro))
-            .child(self.history.clone());
-        let controls = div()
+        let usage =
+            self.session.as_ref().and_then(|s| s.usage).map(|(u, sz)| {
+                format!("Context ~{u} / {sz} ({:.0}%)", 100. * u as f64 / sz as f64)
+            });
+
+        div()
+            .id("tars-menu-drawer")
+            .max_h(px(280.))
+            .overflow_y_scrollbar()
+            .p_2()
+            .rounded(px(RADIUS_SM))
+            .bg(p.ground)
+            .border_1()
+            .border_color(p.hair)
             .flex()
             .flex_col()
-            .gap_1()
-            .child(
-                div().text_xs().text_color(p.fg2).child(
-                    self.selected
-                        .as_ref()
-                        .map(|f| f.path().to_owned())
-                        .unwrap_or_else(|| "No folder selected".into()),
-                ),
-            )
+            .gap_2()
+            .text_xs()
+            .text_color(p.fg2)
             .child(
                 div()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(match self.access {
-                        Access::Read => "Read only",
-                        Access::Edit => "Ask to edit",
-                        Access::Commands => "Offline shell",
-                    })
-                    .when(!self.running && !self.loading, |row| {
+                    .gap_1()
+                    .child(div().flex_1().min_w_0().truncate().child(session_title))
+                    .when(idle && self.selected.is_some(), |row| {
                         row.child(
-                            Button::new("tars-next")
+                            Button::new("tars-history-toggle")
                                 .small()
-                                .label("Next folder")
-                                .on_click(cx.listener(|panel, _, _, cx| panel.next_folder(cx))),
+                                .label(if self.picker { "Hide" } else { "History" })
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.picker = !panel.picker;
+                                    if panel.picker {
+                                        panel.request(Action::List, cx);
+                                    }
+                                    cx.notify();
+                                })),
                         )
-                        .when(self.selected.is_some(), |row| {
-                            row.child(
-                                Button::new("tars-mode")
-                                    .small()
-                                    .label(if self.access == Access::Edit {
-                                        "Read only"
-                                    } else {
-                                        "Edit"
-                                    })
-                                    .on_click(cx.listener(|panel, _, _, cx| {
-                                        panel.access = match panel.access {
-                                            Access::Read | Access::Commands => Access::Edit,
-                                            Access::Edit => Access::Read,
-                                        };
-                                        panel.changed_scope(cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("tars-shell")
-                                    .disabled(!self.mcp)
-                                    .small()
-                                    .label(if self.access == Access::Commands {
-                                        "Read only"
-                                    } else {
-                                        "Shell"
-                                    })
-                                    .on_click(cx.listener(|panel, _, _, cx| {
-                                        panel.access = if panel.access == Access::Commands {
-                                            Access::Read
-                                        } else {
-                                            Access::Commands
-                                        };
-                                        panel.changed_scope(cx);
-                                    })),
-                            )
-                        })
+                        .child(
+                            Button::new("tars-new")
+                                .small()
+                                .label("New")
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.request(Action::New, cx);
+                                })),
+                        )
                     }),
-            );
-        let actions =
-            div()
-                .flex()
-                .justify_between()
-                .when(!self.running && !self.loading, |el| {
-                    el.child(
-                        Button::new("tars-folder")
-                            .small()
-                            .label("Add folder")
-                            .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
-                    )
-                    .child(
-                        Button::new("tars-prompts")
-                            .small()
-                            .label(if self.prompts.is_some() {
-                                "Close"
-                            } else {
-                                "Prompts"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_prompts(cx))),
-                    )
-                    .child(
-                        Button::new("tars-send")
-                            .small()
-                            .primary()
-                            .label("Send")
-                            .on_click(cx.listener(|this, _, window, cx| this.send(window, cx))),
-                    )
-                })
-                .when(self.running, |el| {
-                    el.child(Button::new("tars-cancel").small().label("Stop").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.store.read(cx).bridge().stop_agent();
-                            this.approval = None;
-                            this.status = "Stopping…".into();
-                            cx.notify()
-                        }),
-                    ))
-                });
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .p_3()
-            .gap_3()
-            .text_sm()
-            .text_color(p.fg)
-            .child(header)
-            .child(
-                div()
-                    .flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .text_xs()
-                            .text_color(p.fg2)
-                            .child(self.model.clone()),
-                    )
-                    .child(
-                        Button::new("agent-settings")
-                            .small()
-                            .label("Settings")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAgentSettings))),
-                    ),
             )
-            .child(self.activity_row(cx))
-            .child(controls)
-            .child(conversations)
-            .when(!self.picker, |el| el.child(self.session_controls(cx)))
-            .when(self.picker, |el| {
-                el.child(
+            .when(self.picker, |col| {
+                col.child(
                     div()
-                        .id("tars-sessions")
-                        .max_h(px(190.))
-                        .overflow_y_scrollbar()
                         .flex()
                         .flex_col()
                         .gap_1()
@@ -860,89 +645,806 @@ impl Render for AgentPanel {
                             } else {
                                 ""
                             };
-                            let title: String = row.title.chars().take(16).collect();
+                            let title: String = row.title.chars().take(20).collect();
                             let date = row.updated.get(5..16).unwrap_or("").replace('T', " ");
                             Button::new(("tars-session", idx))
                                 .small()
-                                .label(format!(
-                                    "{mark}{title} · {date} UTC · {}",
-                                    row.id
-                                        .get(row.id.len().saturating_sub(5)..)
-                                        .unwrap_or(&row.id)
-                                ))
+                                .label(format!("{mark}{title} · {date}"))
                                 .on_click(cx.listener(move |panel, _, _, cx| {
-                                    panel.request(Action::History(Some(id.clone())), cx)
+                                    panel.request(Action::History(Some(id.clone())), cx);
                                 }))
                         })),
                 )
             })
-            .child(transcript)
-            .child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
+            .when_some(usage, |col, text| col.child(text))
+            .when_some(self.session.as_ref().filter(|_| idle), |col, state| {
+                col.children(state.options.iter().map(|option| {
+                    let key = option.key;
+                    let title = if key == "mode" {
+                        "Permissions (within sandbox)"
+                    } else {
+                        "Reasoning effort"
+                    };
+                    div().flex().flex_col().gap_1().child(title).child(
+                        div().flex().flex_wrap().gap_1().children(
+                            option.choices.iter().enumerate().map(|(ix, value)| {
+                                let session = state.id.clone();
+                                let value = value.clone();
+                                Button::new((key, ix))
+                                    .small()
+                                    .when(value == option.current, |b| b.primary())
+                                    .label(value.clone())
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        panel.request(
+                                            Action::Configure {
+                                                session: session.clone(),
+                                                key: key.to_owned(),
+                                                value: value.clone(),
+                                            },
+                                            cx,
+                                        );
+                                    }))
+                            }),
+                        ),
+                    )
+                }))
+            })
+            .when_some(self.snapshot.clone(), |col, text| {
+                col.child(
+                    div()
+                        .p_2()
+                        .rounded(px(RADIUS_XS))
+                        .bg(p.surface)
+                        .border_1()
+                        .border_color(p.hair)
+                        .child(text),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_1()
+                    .child(
+                        Button::new("agent-settings")
+                            .small()
+                            .label("Settings")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAgentSettings))),
+                    )
+                    .when(!self.running && self.activity.phase == Phase::Idle, |row| {
+                        row.child(
+                            Button::new("tars-disconnect")
+                                .small()
+                                .label("Disconnect")
+                                .tooltip("Release the idle TARS process. Next message reconnects.")
+                                .on_click(cx.listener(|panel, _, _, cx| {
+                                    panel.store.read(cx).bridge().disconnect_agent();
+                                })),
+                        )
+                    }),
+            )
+    }
+
+    fn render_timeline_item(
+        &self,
+        index: usize,
+        item: &TimelineItem,
+        p: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        match item {
+            TimelineItem::User { text } => div()
+                .flex()
+                .justify_end()
+                .child(
+                    div()
+                        .max_w(px(300.))
+                        .px_3()
+                        .py_2()
+                        .rounded(px(RADIUS_SM))
+                        .bg(p.ground)
+                        .border_1()
+                        .border_color(p.hair)
+                        .text_sm()
+                        .text_color(p.fg)
+                        .child(text.clone()),
+                )
+                .into_any_element(),
+            TimelineItem::Assistant { text } => div()
+                .text_sm()
+                .text_color(p.fg)
+                .child(text.clone())
+                .into_any_element(),
+            TimelineItem::Thought { text } => {
+                let open = self.timeline.expanded_thoughts.contains(&index);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .id(("thought-toggle", index))
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.fg3)
+                            .hover(|s| s.text_color(p.fg2))
+                            .child(if open { "▾ Thought" } else { "▸ Thought" })
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.timeline.toggle_thought(index);
+                                cx.notify();
+                            })),
+                    )
+                    .when(open, |col| {
+                        col.child(
+                            div()
+                                .p_2()
+                                .rounded(px(RADIUS_XS))
+                                .bg(p.ground)
+                                .text_xs()
+                                .text_color(p.fg2)
+                                .child(text.clone()),
+                        )
+                    })
+                    .into_any_element()
+            }
+            TimelineItem::Tool {
+                id,
+                title,
+                status,
+                path,
+                detail,
+                diff,
+                ..
+            } => {
+                let open = self.timeline.expanded_tools.contains(id);
+                let has_body = detail.is_some() || diff.is_some();
+                let status_text = status.as_deref().unwrap_or("pending");
+                let status_color = match status_text {
+                    "completed" => p.ok,
+                    "failed" => p.err,
+                    "in_progress" => p.agent,
+                    _ => p.fg3,
+                };
+                let short_path = path
+                    .as_deref()
+                    .and_then(|raw| Path::new(raw).file_name())
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned);
+                let tool_id = id.clone();
+
+                div()
+                    .rounded(px(RADIUS_SM))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hair)
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(("tool-card", index))
+                            .px_2p5()
+                            .py_1p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .when(has_body, |row| {
+                                row.cursor_pointer().hover(|s| s.bg(p.ground)).on_click(
+                                    cx.listener(move |panel, _, _, cx| {
+                                        panel.timeline.toggle_tool(&tool_id);
+                                        cx.notify();
+                                    }),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(if has_body { p.fg2 } else { p.fg3 })
+                                            .child(if !has_body {
+                                                "›"
+                                            } else if open {
+                                                "▾"
+                                            } else {
+                                                "▸"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(p.fg)
+                                            .child(title.clone()),
+                                    )
+                                    .when_some(short_path, |row, name| {
+                                        row.child(
+                                            div()
+                                                .truncate()
+                                                .text_xs()
+                                                .text_color(p.fg3)
+                                                .child(name),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_xs()
+                                    .text_color(status_color)
+                                    .child(status_text.to_owned()),
+                            ),
+                    )
+                    .when(open && has_body, |card| {
+                        card.child(
+                            div()
+                                .id(("tool-body", index))
+                                .max_h(px(220.))
+                                .overflow_y_scrollbar()
+                                .px_2p5()
+                                .py_2()
+                                .border_t_1()
+                                .border_color(p.hair)
+                                .bg(p.ground)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .when_some(diff.clone(), |body, text| {
+                                    body.children(text.lines().take(120).map(|line| {
+                                        let color = if line.starts_with('+') {
+                                            p.ok
+                                        } else if line.starts_with('-') {
+                                            p.err
+                                        } else {
+                                            p.fg2
+                                        };
+                                        div().text_xs().text_color(color).child(line.to_owned())
+                                    }))
+                                })
+                                .when_some(detail.clone(), |body, text| {
+                                    body.child(div().text_xs().text_color(p.fg2).child(text))
+                                }),
+                        )
+                    })
+                    .into_any_element()
+            }
+            TimelineItem::Notice { severity, text } => {
+                let color = match severity {
+                    NoticeSeverity::Info => p.fg3,
+                    NoticeSeverity::Warning => p.warn,
+                    NoticeSeverity::Error => p.err,
+                };
+                div()
+                    .py_0p5()
+                    .flex()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(color)
+                            .child(format!("· {text} ·")),
+                    )
+                    .into_any_element()
+            }
+        }
+    }
+
+    fn render_elicitation(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(pending) = &self.elicitation else {
+            return div().into_any_element();
+        };
+        let can_submit = pending.build_response(cx).is_some();
+        let fields: Vec<_> = pending
+            .form
+            .fields
+            .iter()
+            .enumerate()
+            .map(|(field_ix, field)| {
+                let key = field.key.clone();
+                let title = if field.required {
+                    format!("{} *", field.title)
+                } else {
+                    field.title.clone()
+                };
+                let control = match &field.kind {
+                    mera_agent_adapter::acp::ElicitationKind::SingleSelect(options) => {
+                        let current = pending.single.get(&field.key).cloned();
+                        let buttons: Vec<_> = options
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, opt)| {
+                                let field_key = key.clone();
+                                let value = opt.clone();
+                                let selected = current.as_deref() == Some(opt.as_str());
+                                Button::new(("elicit-single", field_ix * 64 + ix))
+                                    .small()
+                                    .when(selected, |b| b.primary())
+                                    .label(opt.clone())
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        if let Some(form) = &mut panel.elicitation {
+                                            form.set_single(&field_key, value.clone());
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(buttons)
+                            .into_any_element()
+                    }
+                    mera_agent_adapter::acp::ElicitationKind::MultiSelect {
+                        options,
+                        max_items,
+                        ..
+                    } => {
+                        let selected_set = pending.multi.get(&field.key);
+                        let max = *max_items;
+                        let buttons: Vec<_> = options
+                            .iter()
+                            .enumerate()
+                            .map(|(ix, opt)| {
+                                let field_key = key.clone();
+                                let value = opt.clone();
+                                let selected = selected_set.is_some_and(|s| s.contains(opt));
+                                Button::new(("elicit-multi", field_ix * 64 + ix))
+                                    .small()
+                                    .when(selected, |b| b.primary())
+                                    .label(opt.clone())
+                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                        if let Some(form) = &mut panel.elicitation {
+                                            form.toggle_multi(&field_key, value.clone(), max);
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .collect();
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(buttons)
+                            .into_any_element()
+                    }
+                    mera_agent_adapter::acp::ElicitationKind::Text => {
+                        match pending.inputs.get(&key) {
+                            Some(input) => Input::new(input).into_any_element(),
+                            None => div().into_any_element(),
+                        }
+                    }
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_xs().font_medium().text_color(p.fg).child(title))
+                    .when_some(field.description.clone(), |col, desc| {
+                        col.child(div().text_xs().text_color(p.fg3).child(desc))
+                    })
+                    .child(control)
+            })
+            .collect();
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .rounded(px(RADIUS_SM))
+            .bg(p.agent_soft)
+            .border_1()
+            .border_color(p.agent_line)
+            .child(
+                div()
+                    .text_xs()
+                    .font_medium()
+                    .text_color(p.fg)
+                    .child(pending.form.message.clone()),
+            )
+            .child(
+                div()
+                    .id("tars-elicitation-fields")
+                    .max_h(px(220.))
+                    .overflow_y_scrollbar()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(fields),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1p5()
+                    .child(
+                        Button::new("tars-elicit-decline")
+                            .small()
+                            .label("Decline")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.respond_elicitation(ElicitationResponse::Decline, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("tars-elicit-submit")
+                            .small()
+                            .primary()
+                            .disabled(!can_submit)
+                            .label("Submit")
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.submit_elicitation(cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_composer(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let access_label = match self.access {
+            Access::Read => "Read",
+            Access::Edit => "Edit",
+            Access::Commands => "Shell",
+        };
+        let scope_label = match &self.selected {
+            Some(folder) => {
+                let name = Path::new(folder.path())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("folder");
+                format!("{name} · {access_label}")
+            }
+            None => "Add folder".into(),
+        };
+        let idle = !self.running && !self.loading;
+
+        div()
+            .flex()
+            .flex_col()
+            .gap_1p5()
+            .when(self.folder_open && idle, |col| {
+                col.child(
+                    div()
+                        .p_2()
+                        .rounded(px(RADIUS_SM))
+                        .bg(p.ground)
+                        .border_1()
+                        .border_color(p.hair)
+                        .flex()
+                        .flex_col()
+                        .gap_1p5()
+                        .text_xs()
+                        .text_color(p.fg2)
+                        .when_some(self.selected.as_ref(), |box_el, folder| {
+                            box_el.child(div().truncate().child(folder.path().to_owned()))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .child(
+                                    Button::new("tars-folder-add")
+                                        .small()
+                                        .label("Add folder")
+                                        .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
+                                )
+                                .when(self.selected.is_some(), |row| {
+                                    row.child(
+                                        Button::new("tars-next")
+                                            .small()
+                                            .label("Next folder")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.next_folder(cx)),
+                                            ),
+                                    )
+                                    .child(
+                                        Button::new("tars-access-read")
+                                            .small()
+                                            .when(self.access == Access::Read, |b| b.primary())
+                                            .label("Read")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.access != Access::Read {
+                                                    this.access = Access::Read;
+                                                    this.changed_scope(cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tars-access-edit")
+                                            .small()
+                                            .when(self.access == Access::Edit, |b| b.primary())
+                                            .label("Edit")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.access != Access::Edit {
+                                                    this.access = Access::Edit;
+                                                    this.changed_scope(cx);
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("tars-access-shell")
+                                            .small()
+                                            .disabled(!self.mcp)
+                                            .when(self.access == Access::Commands, |b| b.primary())
+                                            .label("Shell")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.access != Access::Commands {
+                                                    this.access = Access::Commands;
+                                                    this.changed_scope(cx);
+                                                }
+                                            })),
+                                    )
+                                }),
+                        ),
+                )
+            })
+            .when_some(self.prompts.as_ref(), |col, items| {
+                col.child(
+                    div()
+                        .id("prompt-menu")
+                        .max_h(px(120.))
+                        .overflow_y_scrollbar()
+                        .p_1p5()
+                        .rounded(px(RADIUS_SM))
+                        .bg(p.ground)
+                        .border_1()
+                        .border_color(p.hair)
+                        .child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap_1()
+                                .children(items.iter().enumerate().map(|(ix, (trigger, desc))| {
+                                    let prefix = trigger.clone();
+                                    Button::new(("insert-prompt", ix))
+                                        .small()
+                                        .label(trigger.clone())
+                                        .tooltip(desc.clone())
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            let draft = this.input.read(cx).value();
+                                            this.input.update(cx, |input, cx| {
+                                                input.set_value(format!("{prefix} {draft}"), w, cx);
+                                            });
+                                            this.prompts = None;
+                                            cx.notify();
+                                        }))
+                                }))
+                                .when(items.is_empty(), |el| {
+                                    el.text_xs()
+                                        .text_color(p.fg2)
+                                        .child("Add a skill or command in Settings → Skills & MCP.")
+                                }),
+                        ),
+                )
+            })
+            .child(
+                div()
+                    .p_2()
+                    .rounded(px(RADIUS_SM))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(p.hair)
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .child(Input::new(&self.input))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .child(
+                                        Button::new("tars-scope-toggle")
+                                            .small()
+                                            .label(scope_label)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.selected.is_none() {
+                                                    this.folder(cx);
+                                                } else {
+                                                    this.folder_open = !this.folder_open;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tars-model-link")
+                                            .truncate()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .text_color(p.fg3)
+                                            .hover(|s| s.text_color(p.fg))
+                                            .child(self.model.clone())
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(OpenAgentSettings);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
+                                    .flex_shrink_0()
+                                    .when(idle, |row| {
+                                        row.child(
+                                            Button::new("tars-prompts")
+                                                .small()
+                                                .label("/")
+                                                .tooltip("Insert skill or command")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.toggle_prompts(cx);
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("tars-send")
+                                                .small()
+                                                .primary()
+                                                .label("Send")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.send(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .when(self.running, |row| {
+                                        row.child(
+                                            Button::new("tars-cancel")
+                                                .small()
+                                                .label("Stop")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.store.read(cx).bridge().stop_agent();
+                                                    this.approval = None;
+                                                    if let Some(mut form) = this.elicitation.take()
+                                                    {
+                                                        form.send(ElicitationResponse::Cancel);
+                                                    }
+                                                    this.status = "Stopping…".into();
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    }),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for AgentPanel {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(pending) = &mut self.elicitation {
+            pending.ensure_inputs(window, cx);
+        }
+        let p = MeraPalette::for_theme(cx.theme());
+        let empty = self.timeline.items.is_empty();
+        let show_status = !matches!(self.status.as_str(), "Ready" | "Working…");
+        let mut timeline_elements = Vec::with_capacity(self.timeline.items.len());
+        for (ix, item) in self.timeline.items.iter().enumerate() {
+            timeline_elements.push(self.render_timeline_item(ix, item, &p, cx));
+        }
+
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .px_3()
+            .pb_3()
+            .pt_1p5()
+            .gap_2()
+            .text_sm()
+            .text_color(p.fg)
+            .child(self.render_header(&p, cx))
+            .when(self.menu_open, |col| {
+                col.child(self.render_menu_drawer(&p, cx))
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id("tars-timeline")
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .py_1()
+                    .when(empty, |col| {
+                        col.justify_center().items_center().child(
+                            div()
+                                .p_4()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap_2()
+                                .child(div().font_semibold().text_color(p.agent).child("TARS"))
+                                .child(div().text_xs().text_color(p.fg2).child(
+                                    if self.selected.is_none() {
+                                        "Authorize a workspace folder to start chatting."
+                                    } else {
+                                        "Ask TARS to inspect your canvas or organize notes."
+                                    },
+                                ))
+                                .when(self.selected.is_none() && !self.running, |el| {
+                                    el.child(
+                                        Button::new("tars-empty-folder")
+                                            .small()
+                                            .primary()
+                                            .label("Add folder")
+                                            .on_click(
+                                                cx.listener(|this, _, _, cx| this.folder(cx)),
+                                            ),
+                                    )
+                                }),
+                        )
+                    })
+                    .children(timeline_elements),
+            )
             .when_some(self.approval.as_ref(), |el, (preview, _)| {
-                let reject = Button::new("tars-reject")
-                    .small()
-                    .label("Reject")
-                    .on_click(cx.listener(|this, _, _, cx| this.decide(false, cx)));
-                let allow = Button::new("tars-allow")
-                    .small()
-                    .primary()
-                    .label("Allow once")
-                    .on_click(cx.listener(|this, _, _, cx| this.decide(true, cx)));
                 el.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
-                        .p_2()
+                        .p_2p5()
                         .rounded(px(RADIUS_SM))
-                        .bg(p.ground)
+                        .bg(p.agent_soft)
+                        .border_1()
+                        .border_color(p.agent_line)
                         .child(
                             div()
                                 .id("tars-preview")
                                 .max_h(px(210.))
                                 .overflow_y_scrollbar()
                                 .text_xs()
+                                .text_color(p.fg)
                                 .child(preview.clone()),
                         )
-                        .child(div().flex().gap_2().child(reject).child(allow)),
+                        .child(
+                            div()
+                                .flex()
+                                .justify_end()
+                                .gap_1p5()
+                                .child(Button::new("tars-reject").small().label("Reject").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.decide(false, cx);
+                                    }),
+                                ))
+                                .child(
+                                    Button::new("tars-allow")
+                                        .small()
+                                        .primary()
+                                        .label("Allow once")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.decide(true, cx);
+                                        })),
+                                ),
+                        ),
                 )
             })
-            .child(Input::new(&self.input))
-            .when_some(self.prompts.as_ref(), |col, items| {
-                let buttons = items.iter().enumerate().map(|(ix, (trigger, desc))| {
-                    let prefix = trigger.clone();
-                    Button::new(("insert-prompt", ix))
-                        .small()
-                        .label(trigger.clone())
-                        .tooltip(desc.clone())
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            let draft = this.input.read(cx).value();
-                            this.input.update(cx, |input, cx| {
-                                input.set_value(format!("{prefix} {draft}"), w, cx)
-                            });
-                            this.prompts = None;
-                            cx.notify()
-                        }))
-                });
-                col.child(
-                    div()
-                        .id("prompt-menu")
-                        .max_h(px(120.))
-                        .overflow_y_scrollbar()
-                        .child(div().flex().flex_wrap().gap_1().children(buttons).when(
-                            items.is_empty(),
-                            |el| {
-                                el.text_xs()
-                                    .child("Add a skill or command in Settings → Skills & MCP.")
-                            },
-                        )),
-                )
+            .child(self.render_elicitation(&p, cx))
+            .when(show_status, |el| {
+                el.child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
             })
-            .child(actions)
+            .child(self.render_composer(&p, cx))
     }
 }
 
-fn runtime_summary(state: mera_agent_adapter::acp::RuntimeSnapshot) -> String {
+fn runtime_summary(state: RuntimeSnapshot) -> String {
     let loaded = if state.loaded_skills.is_empty() {
         "None".to_owned()
     } else {

@@ -1,7 +1,9 @@
 mod desktop;
 mod sessions;
 use super::activity;
+use super::elicitation::{ElicitationForm, ElicitationResponse};
 use super::runtime::{KEY, RuntimeSnapshot};
+use super::timeline::{self, NoticeSeverity};
 use super::{Action, Event, Gate, Result, launch::Launch};
 pub use desktop::Desktop;
 use serde_json::{Value, json};
@@ -29,6 +31,7 @@ struct Client {
     runtime: bool,
     reporter: activity::Reporter,
     activity: bool,
+    can_close: bool,
     usage: Option<(u64, u64)>,
 }
 
@@ -91,12 +94,16 @@ impl Client {
                 .as_deref()
                 .is_some_and(|sid| params["sessionId"] == sid);
             if msg.get("id").is_some() {
-                let reply = if matching
-                    && name == "session/request_permission"
-                    && method == "session/prompt"
-                {
-                    let outcome = self.permission(params).await?;
-                    json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}})
+                let reply = if matching && method == "session/prompt" {
+                    if name == "session/request_permission" {
+                        let outcome = self.permission(params).await?;
+                        json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}})
+                    } else if name == "elicitation/create" {
+                        let result = self.elicitation(params).await?;
+                        json!({"jsonrpc":"2.0","id":msg["id"],"result":result})
+                    } else {
+                        json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
+                    }
                 } else {
                     json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
                 };
@@ -139,20 +146,35 @@ impl Client {
                 }
                 let event = match u["sessionUpdate"].as_str() {
                     Some("compaction_update") => match u["status"].as_str() {
-                        Some("in_progress") => Some(Event::Context("Compacting context…")),
-                        Some("completed") => Some(Event::Context("Context compacted")),
-                        Some("failed") => Some(Event::Context("Context compaction failed")),
-                        Some("cancelled") => Some(Event::Context("Context compaction cancelled")),
+                        Some("in_progress") => Some(Event::Notice(
+                            NoticeSeverity::Info,
+                            "Compacting context…".into(),
+                        )),
+                        Some("completed") => Some(Event::Notice(
+                            NoticeSeverity::Info,
+                            "Context compacted".into(),
+                        )),
+                        Some("failed") => Some(Event::Notice(
+                            NoticeSeverity::Warning,
+                            "Context compaction failed".into(),
+                        )),
+                        Some("cancelled") => Some(Event::Notice(
+                            NoticeSeverity::Info,
+                            "Context compaction cancelled".into(),
+                        )),
                         _ => None,
                     },
+                    Some("notice") => timeline::parse_notice(u)
+                        .map(|(severity, text)| Event::Notice(severity, text)),
                     Some("agent_message_chunk") => u["content"]["text"]
                         .as_str()
                         .map(|s| Event::Text(s.to_owned())),
-                    Some("tool_call") => Some(Event::Tool(
-                        u["title"].as_str().unwrap_or("Tool").to_owned(),
-                    )),
-                    Some("tool_call_update") => {
-                        u["status"].as_str().map(|s| Event::Tool(s.to_owned()))
+                    Some("agent_thought_chunk") => u["content"]["text"]
+                        .as_str()
+                        .map(|s| Event::Thought(s.to_owned())),
+                    Some("tool_call" | "tool_call_update") => {
+                        timeline::parse_tool_event(u, method == "session/prompt")
+                            .map(Event::ToolUpdate)
                     }
                     _ => None,
                 };
@@ -230,7 +252,8 @@ impl Client {
             }
             _ => {
                 self.tx
-                    .send(Event::Tool(
+                    .send(Event::Notice(
+                        NoticeSeverity::Warning,
                         "Denied unsupported or incomplete approval".into(),
                     ))
                     .await
@@ -260,6 +283,41 @@ impl Client {
         Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
     }
 
+    async fn elicitation(&self, p: &Value) -> Result<Value> {
+        let Some(form) = ElicitationForm::parse(p) else {
+            return Ok(json!({"action": "cancel"}));
+        };
+        let (decision, rx) = oneshot::channel();
+        self.tx
+            .send(Event::Elicitation {
+                form: form.clone(),
+                decision,
+            })
+            .await
+            .map_err(|_| IO_ERROR)?;
+        let response = tokio::select! {
+            biased;
+            _ = self.gate.stop.cancelled() => ElicitationResponse::Cancel,
+            reply = rx => reply.unwrap_or(ElicitationResponse::Cancel),
+        };
+        if self.gate.stop.is_cancelled() || self.gate.host.active_project() != self.gate.project {
+            return Ok(json!({"action": "cancel"}));
+        }
+        Ok(form.to_result(response))
+    }
+
+    async fn close_session(&mut self, request_id: u32) -> bool {
+        let Some(id) = self.session.clone().filter(|_| self.can_close) else {
+            return false;
+        };
+        timeout(
+            Duration::from_secs(5),
+            self.rpc(request_id, "session/close", json!({"sessionId": id})),
+        )
+        .await
+        .is_ok_and(|res| res.is_ok())
+    }
+
     // Last request before EOF. Missing diagnostics must never turn a
     // completed model call into a failure that invites a duplicate retry.
     async fn snapshot(&mut self, request_id: u32) -> bool {
@@ -281,7 +339,14 @@ impl Client {
             .rpc(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{"_meta":{(KEY):1,(activity::KEY):1},"session":{"compaction":{}}}}),
+                json!({
+                    "protocolVersion": 1,
+                    "clientCapabilities": {
+                        "_meta": { (KEY): 1, (activity::KEY): 1 },
+                        "session": { "compaction": {}, "notices": {} },
+                        "elicitation": { "form": {} }
+                    }
+                }),
             )
             .await?;
         if init["protocolVersion"] != 1
@@ -291,6 +356,7 @@ impl Client {
         }
         self.activity = init["agentCapabilities"]["_meta"][activity::KEY] == 1;
         self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
+        self.can_close = init["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
         if matches!(action, Action::Inspect) {
             let caps = &init["agentCapabilities"];
             let mut sessions = Vec::new();

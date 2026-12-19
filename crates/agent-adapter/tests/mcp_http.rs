@@ -1058,12 +1058,19 @@ endpoint="http://{addr}/chat"
         let mut asked = false;
         loop {
             match turn.events.recv().await.unwrap() {
-                Event::Runtime(_) | Event::Controls(_) | Event::Usage(..) | Event::Context(_) => {}
+                Event::Runtime(_)
+                | Event::Controls(_)
+                | Event::Usage(..)
+                | Event::Notice(..)
+                | Event::Thought(_) => {}
                 Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
                     panic!("unexpected replay")
                 }
                 Event::Text(text) => assert_eq!(text, "done"),
-                Event::Tool(s) => println!("tool {s}"),
+                Event::ToolUpdate(ev) => println!("tool {:?} {:?}", ev.title, ev.status),
+                Event::Elicitation { decision, .. } => {
+                    let _ = decision.send(mera_agent_adapter::acp::ElicitationResponse::Cancel);
+                }
                 Event::Approval { preview, decision } => {
                     {
                         let state = activity.borrow();
@@ -1324,10 +1331,10 @@ endpoint="http://{addr}/chat"
         let mut used = 0;
         loop {
             match turn.events.recv().await.unwrap() {
-                Event::Runtime(_) | Event::Controls(_) => {}
+                Event::Runtime(_) | Event::Controls(_) | Event::Thought(_) => {}
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Usage(n, 32000) => used = n,
-                Event::Context(status) => progress.push(status),
+                Event::Notice(_, status) => progress.push(status),
                 Event::Finished(result) => {
                     assert_eq!(result, Ok("Ready"));
                     break;
@@ -1363,11 +1370,18 @@ endpoint="http://{addr}/chat"
     assert_eq!(first.current, saved);
     assert_eq!(first.sessions.len(), 1);
     assert!(
-        first.transcript.contains("You   Add three notes")
-            && first.transcript.contains("TARS   done")
-            && first.transcript.contains("completed"),
-        "{}",
-        first.transcript
+        first.items.iter().any(|item| matches!(
+            item,
+            mera_agent_adapter::acp::TimelineItem::User { text } if text.contains("Add three notes")
+        )) && first.items.iter().any(|item| matches!(
+            item,
+            mera_agent_adapter::acp::TimelineItem::Assistant { text } if text.contains("done")
+        )) && first.items.iter().any(|item| matches!(
+            item,
+            mera_agent_adapter::acp::TimelineItem::Tool { status: Some(status), .. } if status == "completed"
+        )),
+        "{:?}",
+        first.items
     );
     let configure = |session: String, key: &str, value: &str| {
         let mut turn = Turn::request(
@@ -1419,7 +1433,7 @@ endpoint="http://{addr}/chat"
     let new = browse(Action::New).await.unwrap();
     assert_eq!(new.sessions.len(), 2);
     assert_ne!(new.current, saved);
-    assert!(new.transcript.is_empty());
+    assert!(new.items.is_empty());
     assert!(
         browse(Action::History(Some("unknown".into())))
             .await
@@ -1441,9 +1455,9 @@ endpoint="http://{addr}/chat"
     ));
     let reopened = browse(Action::History(None)).await.unwrap();
     assert_eq!(reopened.current, new.current);
-    assert!(reopened.transcript.is_empty());
+    assert!(reopened.items.is_empty());
     let restored = browse(Action::History(saved.clone())).await.unwrap();
-    assert_eq!(restored.transcript, first.transcript);
+    assert_eq!(restored.items, first.items);
     assert_eq!(browse(Action::History(None)).await.unwrap().current, saved);
     assert_eq!(
         activity_records(&host, &project)
@@ -1526,7 +1540,7 @@ endpoint="http://{addr}/chat"
                     assert_eq!(result, Ok("Ready"));
                     break;
                 }
-                Event::Tool(t) => println!("{t}"),
+                Event::ToolUpdate(ev) => println!("{:?} {:?}", ev.title, ev.status),
                 _ => {}
             }
         }

@@ -190,6 +190,7 @@ impl Live {
             reporter: lease.reporter,
             activity: false,
             runtime: false,
+            can_close: false,
             usage: None,
         };
         Ok(Self {
@@ -217,8 +218,11 @@ impl Live {
     async fn close(mut self) -> Result<()> {
         let mut c = self.client;
         c.reporter.phase(Phase::Closing);
-        c.gate.stop.cancel();
         self.registry.revoke(&c.secret);
+        if !c.gate.stop.is_cancelled() && matches!(self.child.try_wait(), Ok(None)) {
+            let _ = c.close_session(self.next_id + 2).await;
+        }
+        c.gate.stop.cancel();
         drop(c.input);
         let exit = timeout(Duration::from_secs(16), async {
             let _ = tokio::io::copy(&mut c.output, &mut tokio::io::sink()).await;

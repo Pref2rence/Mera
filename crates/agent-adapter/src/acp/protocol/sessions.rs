@@ -1,12 +1,18 @@
+use super::timeline::{self, TimelineItem, bound_utf8};
 use super::{Action, Client, Event, INVALID, Result, Value, json};
 use crate::acp::{Conversation, History, SessionControls};
 use std::{fs, io::Write, path::Path};
 
+const REPLAY_MAX_BYTES: usize = 64 * 1024;
+const REPLAY_TRIM_TO_BYTES: usize = 48 * 1024;
+
 #[derive(Default)]
 pub(super) struct Replay {
-    text: String,
+    items: Vec<TimelineItem>,
+    bytes: usize,
     last: Option<(bool, String)>,
 }
+
 impl Replay {
     pub(super) fn push(&mut self, update: &Value) {
         let kind = update["sessionUpdate"].as_str().unwrap_or_default();
@@ -17,29 +23,129 @@ impl Replay {
                     user,
                     update["messageId"].as_str().unwrap_or_default().to_string(),
                 );
-                if self.last.as_ref() != Some(&key) {
-                    self.text
-                        .push_str(if user { "\nYou   " } else { "\n\nTARS   " });
+                let chunk = update["content"]["text"].as_str().unwrap_or("[attachment]");
+                let merged = if self.last.as_ref() == Some(&key) {
+                    match self.items.last_mut() {
+                        Some(TimelineItem::User { text }) if user => {
+                            text.push_str(chunk);
+                            self.bytes += chunk.len();
+                            true
+                        }
+                        Some(TimelineItem::Assistant { text }) if !user => {
+                            text.push_str(chunk);
+                            self.bytes += chunk.len();
+                            true
+                        }
+                        _ => false,
+                    }
+                } else {
+                    false
+                };
+                if !merged {
+                    let item = if user {
+                        TimelineItem::User {
+                            text: chunk.to_owned(),
+                        }
+                    } else {
+                        TimelineItem::Assistant {
+                            text: chunk.to_owned(),
+                        }
+                    };
+                    self.bytes += item.byte_len();
+                    self.items.push(item);
                     self.last = Some(key);
                 }
-                self.text
-                    .push_str(update["content"]["text"].as_str().unwrap_or("[attachment]"));
             }
             "tool_call" | "tool_call_update" => {
                 self.last = None;
-                if let Some(label) = update["title"]
-                    .as_str()
-                    .or_else(|| update["status"].as_str())
+                let Some(event) = timeline::parse_tool_event(update, false) else {
+                    return;
+                };
+                if let Some(TimelineItem::Tool {
+                    title,
+                    kind: item_kind,
+                    status,
+                    path,
+                    ..
+                }) =
+                    self.items.iter_mut().rev().find(
+                        |item| matches!(item, TimelineItem::Tool { id, .. } if id == &event.id),
+                    )
                 {
-                    self.text.push_str(&format!("\n› {label}\n"));
+                    if let Some(next_title) = event.title {
+                        self.bytes = self.bytes.saturating_sub(title.len()) + next_title.len();
+                        *title = next_title;
+                    }
+                    if let Some(next_kind) = event.kind {
+                        self.bytes = self
+                            .bytes
+                            .saturating_sub(item_kind.as_deref().map_or(0, str::len))
+                            + next_kind.len();
+                        *item_kind = Some(next_kind);
+                    }
+                    if let Some(next_status) = event.status {
+                        self.bytes = self
+                            .bytes
+                            .saturating_sub(status.as_deref().map_or(0, str::len))
+                            + next_status.len();
+                        *status = Some(next_status);
+                    }
+                    if let Some(next_path) = event.path {
+                        self.bytes = self
+                            .bytes
+                            .saturating_sub(path.as_deref().map_or(0, str::len))
+                            + next_path.len();
+                        *path = Some(next_path);
+                    }
+                } else {
+                    let item = TimelineItem::Tool {
+                        id: event.id,
+                        title: event.title.unwrap_or_else(|| "Tool".into()),
+                        kind: event.kind,
+                        status: event.status,
+                        path: event.path,
+                        detail: None,
+                        diff: None,
+                    };
+                    self.bytes += item.byte_len();
+                    self.items.push(item);
                 }
             }
             _ => return,
         }
-        if self.text.len() > 65536 {
-            let start = self.text.ceil_char_boundary(self.text.len() - 49152);
-            self.text
-                .replace_range(..start, "Earlier messages omitted…\n");
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        if self.bytes <= REPLAY_MAX_BYTES {
+            return;
+        }
+        while self.bytes > REPLAY_TRIM_TO_BYTES && !self.items.is_empty() {
+            let removed = self.items.remove(0);
+            self.bytes = self.bytes.saturating_sub(removed.byte_len());
+        }
+        if self.bytes > REPLAY_TRIM_TO_BYTES
+            && let Some(item) = self.items.first_mut()
+        {
+            match item {
+                TimelineItem::User { text } | TimelineItem::Assistant { text } => {
+                    let next = bound_utf8(text, REPLAY_TRIM_TO_BYTES);
+                    self.bytes = next.len();
+                    *text = next;
+                }
+                _ => {}
+            }
+        }
+        if !matches!(
+            self.items.first(),
+            Some(TimelineItem::Notice { text, .. }) if text.starts_with("Earlier messages omitted")
+        ) {
+            let notice = TimelineItem::Notice {
+                severity: timeline::NoticeSeverity::Info,
+                text: "Earlier messages omitted…".into(),
+            };
+            self.bytes += notice.byte_len();
+            self.items.insert(0, notice);
         }
     }
 }
@@ -224,7 +330,7 @@ impl Client {
             .send(Event::History(History {
                 sessions,
                 current: chosen,
-                transcript: std::mem::take(&mut self.replay.text),
+                items: std::mem::take(&mut self.replay.items),
             }))
             .await
             .map_err(|_| "Panel closed")?;
@@ -244,15 +350,29 @@ mod tests {
         );
         replay.push(&json!({"sessionUpdate":"agent_thought_chunk","content":{"text":"hidden"}}));
         replay.push(
-            &json!({"sessionUpdate":"tool_call_update","status":"completed","rawOutput":"hidden"}),
+            &json!({"sessionUpdate":"tool_call","toolCallId":"t1","title":"read_file","status":"pending"}),
+        );
+        replay.push(
+            &json!({"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","rawOutput":"hidden"}),
         );
         for text in ["first", "second"] {
             replay.push(&json!({"sessionUpdate":"agent_message_chunk","messageId":"1","content":{"text":text}}));
         }
-        assert!(replay.text.starts_with("Earlier messages omitted"));
-        assert!(replay.text.ends_with("TARS   firstsecond"));
-        assert!(replay.text.contains("completed"));
-        assert!(!replay.text.contains("hidden"));
-        assert!(replay.text.len() <= 65536);
+        assert!(matches!(
+            replay.items.first(),
+            Some(TimelineItem::Notice { text, .. }) if text.starts_with("Earlier messages omitted")
+        ));
+        assert!(matches!(
+            replay.items.last(),
+            Some(TimelineItem::Assistant { text }) if text == "firstsecond"
+        ));
+        assert!(replay.items.iter().any(|item| matches!(
+            item,
+            TimelineItem::Tool { id, status: Some(status), detail: None, diff: None, .. }
+                if id == "t1" && status == "completed"
+        )));
+        let serialized = format!("{:?}", replay.items);
+        assert!(!serialized.contains("hidden"));
+        assert!(replay.bytes <= REPLAY_MAX_BYTES + 64);
     }
 }
