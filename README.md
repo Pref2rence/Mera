@@ -76,6 +76,27 @@ For manual setup or an existing profile, follow steps 1–2. Otherwise start at 
    **Stop** cancels the turn. It cannot reverse a completed change. Use canvas
    undo for board changes.
 
+Open **Settings → Agent → Skills & MCP** to add, edit, pause or remove
+trusted Markdown instructions for all projects. The desktop library lives
+under `~/.mera-tars/library` and is separate from CLI files. It accepts
+up to 128 single-file entries of 64 KiB each. Keep secrets out of them.
+
+- **Skill** supplies a description for model selection and instructions
+  for TARS to load on demand. Start a prompt with `$brief` to explicitly
+  request the enabled skill named `brief`. Ordinary prompts pass through.
+  New sessions use the managed skill directory with workspace discovery
+  disabled. Older sessions retain their saved roots. Choose **New** to
+  use the desktop library in that case.
+- **Command** defines a prompt template. For example, save
+  `Review $ARGUMENTS` as `review`, then type `/review the layout`.
+  TARS expands arguments without executing a shell. **Prompts** inserts
+  an enabled trigger before the current draft. Review before sending.
+  Disabling or removing an entry does not erase earlier conversations.
+- **Mera MCP** controls the built-in connection for subsequent turns.
+  Turning it off also disables **Shell**. File access remains governed by
+  the selected workspace mode. The separate development MCP server is
+  unaffected. External MCP servers are not configurable here.
+
 The hosted preview requires macOS Seatbelt. Linux and Windows launches fail
 closed until equivalent network restrictions are available. Tauri has no
 TARS panel yet. Each turn restricts outbound TCP to the local MCP and model
@@ -250,7 +271,7 @@ change. Where it stands today:
   future AIGC mod isolation.
 - `mera-agent-adapter` serves the operation table as MCP tools over a loopback
   connection; the desktop app starts it in development from `MERA_MCP_PORT` and
-  `MERA_MCP_TOKEN`. GPUI starts its own private MCP connection for TARS
+  `MERA_MCP_TOKEN`. When enabled, GPUI starts its own private MCP connection for TARS
   independently of these development settings.
 
 ## License

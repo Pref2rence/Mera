@@ -901,6 +901,29 @@ async fn hosted_tars() {
             assert_eq!(headers["authorization"],"Bearer fake-test-only");
             let signal = signal.clone();
             async move {
+                let messages=req["messages"].as_array().unwrap();
+                let user=messages.iter().rev().find(|m|m["role"]=="user").map(|m|m["content"].as_str().unwrap_or("")).unwrap_or("");
+                if user.contains("library-probe") {
+                    let tools=req["tools"].as_array().unwrap();
+                    let has=|prefix:&str|tools.iter().any(|t|t["function"]["name"].as_str().unwrap().starts_with(prefix));
+                    let delta=if user=="Expanded library-probe" && has("load_skill") && !has("mcp_mera_") {
+                        json!({"content":"command-ok"})
+                    }else if user.starts_with("Call load_skill with name `brief`") && has("load_skill") && !has("mcp_mera_") {
+                        if messages.last().unwrap()["role"]=="tool" {
+                            if messages.last().unwrap().to_string().contains("fixture-skill-marker"){json!({"content":"skill-ok"})}else{json!({"content":"skill-failed"})}
+                        }else{
+                            json!({"tool_calls":[{"index":0,"type":"function","id":"load_brief","function":{"name":"load_skill","arguments":json!({"name":"brief"}).to_string()}}]})
+                        }
+                    }else if user=="/review library-probe" && !has("load_skill") && has("mcp_mera_") {
+                        json!({"content":"paused-ok"})
+                    }else if user=="disconnect library-probe" && !has("mcp_mera_") {
+                        json!({"content":"disconnected"})
+                    }else{json!({"content":format!("mismatch user={user} skill={} mcp={}",has("load_skill"),has("mcp_mera_"))})};
+                    let reason=if delta["tool_calls"].is_array(){"tool_calls"}else{"stop"};
+                    let answer=json!({"id":"local","choices":[{"index":0,"delta":delta,"finish_reason":null}]});
+                    let end=json!({"id":"local","choices":[{"index":0,"delta":{},"finish_reason":reason}]});
+                    return ([("content-type","text/event-stream")],format!("data: {answer}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
+                }
                 if req["model"]=="other-model" {
                     if req["stream"]!=true {
                         let summary=json!({"id":"summary","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"private summary"},"finish_reason":"stop"}]});
@@ -1118,6 +1141,70 @@ endpoint="http://{addr}/chat"
             .is_empty()
     );
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    use mera_agent_adapter::acp::Instruction;
+    let skill = Instruction {
+        skill: true,
+        enabled: true,
+        name: "brief".into(),
+        description: "Fixture skill".into(),
+        body: "fixture-skill-marker".into(),
+    };
+    let command = Instruction {
+        skill: false,
+        enabled: true,
+        name: "review".into(),
+        description: "Fixture command".into(),
+        body: "Expanded $ARGUMENTS".into(),
+    };
+    settings.save_instruction(&skill, None).unwrap();
+    settings.save_instruction(&command, None).unwrap();
+    settings.set_mcp(false).unwrap();
+    for (prompt, expected) in [
+        ("/review library-probe", "command-ok"),
+        ("$brief library-probe", "skill-ok"),
+        ("/review library-probe", "paused-ok"),
+        ("disconnect library-probe", "disconnected"),
+    ] {
+        if expected == "disconnected" {
+            settings.set_mcp(false).unwrap();
+        }
+        if expected == "paused-ok" {
+            for item in [&skill, &command] {
+                settings
+                    .save_instruction(
+                        &Instruction {
+                            enabled: false,
+                            ..item.clone()
+                        },
+                        Some(item),
+                    )
+                    .unwrap();
+            }
+            settings.set_mcp(true).unwrap();
+        }
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            prompt.into(),
+            Default::default(),
+        );
+        let mut answer = String::new();
+        loop {
+            match turn.events.recv().await.unwrap() {
+                Event::Text(text) => answer.push_str(&text),
+                Event::Finished(done) => {
+                    assert_eq!(done, Ok("Ready"));
+                    break;
+                }
+                Event::Approval { .. } => panic!("unexpected permission"),
+                _ => {}
+            }
+        }
+        assert_eq!(answer, expected);
+    }
+    settings.set_mcp(true).unwrap();
+    browse(Action::New).await.unwrap();
     let mut progress = Vec::new();
     for prompt in ["x".repeat(12000), "next".to_owned()] {
         let mut turn = Turn::start(

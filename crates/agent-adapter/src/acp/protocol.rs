@@ -237,7 +237,7 @@ impl Client<'_> {
         Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
     }
 
-    async fn open(&mut self, launch: &Launch, url: &str, action: &Action) -> Result<()> {
+    async fn open(&mut self, launch: &Launch, url: Option<&str>, action: &Action) -> Result<()> {
         let init = self
             .rpc(
                 1,
@@ -295,7 +295,8 @@ impl Client<'_> {
                 return Err("TARS requires session list, load and resume support");
             }
         }
-        let params = json!({"cwd":launch.cwd,"mcpServers":[{"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]}]});
+        let servers:Vec<_>=url.into_iter().map(|url|json!({"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]})).collect();
+        let params = json!({"cwd":launch.cwd,"mcpServers":servers});
         self.select_session(params, action).await
     }
 }
@@ -305,7 +306,7 @@ pub(super) async fn execute(
     gate: &Gate,
     tx: &mpsc::Sender<Event>,
     secret: &str,
-    url: &str,
+    url: Option<&str>,
     action: Action,
 ) -> Result<&'static str> {
     let mut child = launch.spawn()?;

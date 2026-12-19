@@ -1,5 +1,6 @@
 use crate::state::BoardStore;
 use crate::theme::{MeraPalette, RADIUS_SM};
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -33,6 +34,8 @@ pub struct AgentPanel {
     sessions: Vec<Conversation>,
     current: Option<String>,
     picker: bool,
+    prompts: Option<Vec<(String, String)>>,
+    mcp: bool,
     session: Option<mera_agent_adapter::acp::SessionControls>,
     expanded: bool,
     scroll: ScrollHandle,
@@ -80,12 +83,15 @@ impl AgentPanel {
             sessions: vec![],
             current: None,
             picker: false,
+            prompts: None,
+            mcp: true,
             session: None,
             expanded: false,
             scroll: ScrollHandle::new(),
             approval: None,
             _subs: vec![enter, projects],
         };
+        panel.library_changed(cx);
         panel.next_folder(cx);
         panel
     }
@@ -116,6 +122,43 @@ impl AgentPanel {
         )
     }
 
+    fn library(
+        &self,
+        cx: &Context<Self>,
+    ) -> Result<mera_agent_adapter::acp::Library, &'static str> {
+        mera_agent_adapter::acp::Settings::desktop(
+            self.store.read(cx).bridge().app_data_dir().to_owned(),
+        )?
+        .library()
+    }
+    pub fn library_changed(&mut self, cx: &mut Context<Self>) {
+        self.prompts = None;
+        self.mcp = self.library(cx).is_ok_and(|l| l.mcp);
+        if !self.mcp && self.access == Access::Commands {
+            self.access = Access::Read;
+            self.changed_scope(cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_prompts(&mut self, cx: &mut Context<Self>) {
+        if self.prompts.take().is_none() {
+            match self.library(cx) {
+                Ok(l) => {
+                    self.prompts = Some(
+                        l.items
+                            .into_iter()
+                            .filter(|i| i.enabled)
+                            .map(|i| (i.trigger(), i.description))
+                            .collect(),
+                    )
+                }
+                Err(e) => self.status = e.into(),
+            }
+        }
+        cx.notify();
+    }
+
     pub fn busy(&self) -> bool {
         self.running
     }
@@ -142,6 +185,7 @@ impl AgentPanel {
         self.session = None;
         self.expanded = false;
         self.sessions.clear();
+        self.prompts = None;
         self.picker = false;
         if self.active {
             self.activate(cx);
@@ -274,6 +318,7 @@ impl AgentPanel {
         let epoch = self.epoch;
         self.scroll.scroll_to_bottom();
         self.running = true;
+        self.prompts = None;
         self.picker = false;
         if let Some(prompt) = user {
             self.status = "Working…".into();
@@ -482,6 +527,9 @@ impl Render for AgentPanel {
             .items_center()
             .justify_between()
             .child(div().font_semibold().text_color(p.agent).child("TARS"))
+            .when(!self.mcp, |row| {
+                row.child(div().text_xs().text_color(p.fg2).child("Mera MCP off"))
+            })
             .child(div().text_xs().text_color(p.fg3).child(project));
         let intro=div().p_3().rounded(px(RADIUS_SM)).bg(p.agent_soft).text_color(p.fg)
             .child(if self.selected.is_none() {
@@ -585,6 +633,7 @@ impl Render for AgentPanel {
                             )
                             .child(
                                 Button::new("tars-shell")
+                                    .disabled(!self.mcp)
                                     .small()
                                     .label(if self.access == Access::Commands {
                                         "Read only"
@@ -613,6 +662,16 @@ impl Render for AgentPanel {
                             .small()
                             .label("Add folder")
                             .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
+                    )
+                    .child(
+                        Button::new("tars-prompts")
+                            .small()
+                            .label(if self.prompts.is_some() {
+                                "Close"
+                            } else {
+                                "Prompts"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_prompts(cx))),
                     )
                     .child(
                         Button::new("tars-send")
@@ -732,6 +791,36 @@ impl Render for AgentPanel {
                 )
             })
             .child(Input::new(&self.input))
+            .when_some(self.prompts.as_ref(), |col, items| {
+                let buttons = items.iter().enumerate().map(|(ix, (trigger, desc))| {
+                    let prefix = trigger.clone();
+                    Button::new(("insert-prompt", ix))
+                        .small()
+                        .label(trigger.clone())
+                        .tooltip(desc.clone())
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            let draft = this.input.read(cx).value();
+                            this.input.update(cx, |input, cx| {
+                                input.set_value(format!("{prefix} {draft}"), w, cx)
+                            });
+                            this.prompts = None;
+                            cx.notify()
+                        }))
+                });
+                col.child(
+                    div()
+                        .id("prompt-menu")
+                        .max_h(px(120.))
+                        .overflow_y_scrollbar()
+                        .child(div().flex().flex_wrap().gap_1().children(buttons).when(
+                            items.is_empty(),
+                            |el| {
+                                el.text_xs()
+                                    .child("Add a skill or command in Settings → Skills & MCP.")
+                            },
+                        )),
+                )
+            })
             .child(actions)
     }
 }

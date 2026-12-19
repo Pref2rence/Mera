@@ -1,3 +1,4 @@
+mod library;
 use super::AgentPanel;
 use crate::theme::{MeraPalette, RADIUS_SM};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -13,6 +14,7 @@ use mera_agent_adapter::acp::{ModelFields, Settings};
 use std::path::{Path, PathBuf};
 
 pub struct AgentSettings {
+    editor: library::Editor,
     agent: Entity<AgentPanel>,
     settings: Result<Settings, &'static str>,
     binary: Entity<InputState>,
@@ -56,6 +58,7 @@ impl AgentSettings {
                 },
             )
         });
+        let editor = library::Editor::new(&settings, window, cx);
         let mut field = |value: String, hint: &'static str| {
             cx.new(|cx| {
                 InputState::new(window, cx)
@@ -64,6 +67,7 @@ impl AgentSettings {
             })
         };
         Self {
+            editor,
             others: settings
                 .as_ref()
                 .ok()
@@ -262,6 +266,16 @@ impl AgentSettings {
 impl Render for AgentSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = MeraPalette::for_theme(cx.theme());
+        if self.editor.open {
+            return div()
+                .id("agent-library")
+                .size_full()
+                .overflow_y_scrollbar()
+                .p_4()
+                .text_sm()
+                .text_color(p.fg)
+                .child(self.library_view(cx));
+        }
         let field = |title: &'static str, input: &Entity<InputState>| {
             div()
                 .flex()
@@ -295,6 +309,15 @@ impl Render for AgentSettings {
                 )
                 .when(!self.checking, |row| {
                     row.child(
+                        Button::new("agent-library-open")
+                            .small()
+                            .label("Skills & MCP")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.editor.open = true;
+                                cx.notify()
+                            })),
+                    )
+                    .child(
                         Button::new("import-default")
                             .small()
                             .label("Import TARS default")

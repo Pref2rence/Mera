@@ -5,6 +5,8 @@ pub use command::Scope as CommandScope;
 mod controls;
 pub use controls::{SessionControls, SessionOption};
 mod launch;
+mod library;
+pub use library::{Instruction, Library};
 mod model;
 mod preferences;
 pub use preferences::ModelFields;
@@ -236,16 +238,33 @@ async fn run(
         label: "TARS".into(),
         scope: ConnectionScope::Project(gate.project.clone()),
     });
-    let adapter = AgentAdapter::start(([127, 0, 0, 1], 0).into(), gate.clone(), registry.clone())
-        .await
-        .map_err(|_| "Cannot start local Mera tools")?;
-    let url = format!("http://{}/mcp", adapter.local_addr());
+    let library = settings.library()?;
+    let action = match action {
+        Action::Prompt(prompt) => Action::Prompt(library.expand_skill(prompt)),
+        other => other,
+    };
+    if !library.mcp && settings.access == Access::Commands {
+        return Err("Enable Mera MCP to use offline shell");
+    }
+    let adapter = if library.mcp {
+        Some(
+            AgentAdapter::start(([127, 0, 0, 1], 0).into(), gate.clone(), registry.clone())
+                .await
+                .map_err(|_| "Cannot start local Mera tools")?,
+        )
+    } else {
+        None
+    };
+    let url = adapter
+        .as_ref()
+        .map(|a| format!("http://{}/mcp", a.local_addr()));
     let launch = match launch::prepare(
         &settings,
         &gate.project,
         &folders,
         &data,
-        adapter.local_addr().port(),
+        adapter.as_ref().map(|a| a.local_addr().port()),
+        &library,
         gate.stop.clone(),
     )
     .await
@@ -254,7 +273,9 @@ async fn run(
         Err(error) => {
             gate.stop.cancel();
             registry.revoke(&token);
-            let _ = adapter.shutdown().await;
+            if let Some(a) = adapter {
+                let _ = a.shutdown().await;
+            }
             return Err(error);
         }
     };
@@ -271,12 +292,14 @@ async fn run(
         }
     };
     let result = tokio::select! {
-        result = protocol::execute(&launch, &gate, tx, &token, &url, action) => result,
+        result = protocol::execute(&launch, &gate, tx, &token, url.as_deref(), action) => result,
         _ = monitor => Err("Workspace changed. Start a new turn."),
     };
     gate.stop.cancel();
     registry.revoke(&token);
-    let _ = tokio::time::timeout(Duration::from_secs(2), adapter.shutdown()).await;
+    if let Some(a) = adapter {
+        let _ = tokio::time::timeout(Duration::from_secs(2), a.shutdown()).await;
+    }
     result
 }
 

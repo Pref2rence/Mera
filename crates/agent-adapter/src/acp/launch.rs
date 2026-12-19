@@ -57,7 +57,8 @@ pub(super) async fn prepare(
     project: &ProjectId,
     folders: &[WorkspaceFolder],
     data: &Path,
-    mcp: u16,
+    mcp: Option<u16>,
+    library: &super::Library,
     stop: super::CancellationToken,
 ) -> Result<Launch> {
     let first = folders
@@ -168,7 +169,11 @@ pub(super) async fn prepare(
     if !data.starts_with(&app) {
         policy.deny_paths.push(data);
     }
-    policy.network = mera_sandbox::NetworkPolicy::AgentPorts([mcp, proxy.port]);
+    // With MCP disconnected the fixed two-port allowlist contains only the model port.
+    policy.network =
+        mera_sandbox::NetworkPolicy::AgentPorts([mcp.unwrap_or(proxy.port), proxy.port]);
+    let skills = s.project_library(proxy.dir.path(), library)?;
+    policy.read_only_paths.push(skills);
     policy.deny_paths.push(profile);
     for other in folders.iter().filter(|f| *f != selected) {
         policy.deny_paths.push(other.path().into());
