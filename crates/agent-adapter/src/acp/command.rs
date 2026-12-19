@@ -65,6 +65,7 @@ impl Scope {
         disconnect: CancellationToken,
         workspace: &WorkspaceHost,
         project: &ProjectId,
+        turn: Option<mera_app_host::tasks::TaskTurn>,
     ) -> Result<Value> {
         let command = script(input).ok_or("Invalid shell command")?;
         let folders = workspace
@@ -94,7 +95,7 @@ impl Scope {
                 CommandActor::new(CommandActorKind::Agent).with_id("tars"),
                 input["requestId"].as_str().ok_or("Missing request ID")?,
                 Some(grant),
-                self.stop.clone(),
+                turn.ok_or("Missing hosted turn")?,
             );
             let row=tokio::select!{biased; _=disconnect.cancelled()=>return Err("Disconnected"), result=submit=>result}
                 .map_err(|_| "Check Tasks before retrying this command")?;

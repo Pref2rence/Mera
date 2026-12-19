@@ -29,7 +29,7 @@ pub(super) enum Message {
         CommandActor,
         TaskKind,
         Option<Box<crate::offline::ApprovedCommand>>,
-        Option<(String, tokio_util::sync::CancellationToken)>,
+        Option<(String, super::TaskTurn)>,
         Reply<TaskRecord>,
     ),
     Get(String, Reply<TaskRecord>),
@@ -46,6 +46,7 @@ struct Journal {
 }
 
 pub(super) struct Queue {
+    changes: tokio::sync::watch::Sender<()>,
     _lease: File,
     directory: Directory,
     project: ProjectId,
@@ -138,7 +139,11 @@ impl Directory {
 }
 
 impl Queue {
-    pub(super) async fn open(paths: &AppPaths, project: &ProjectId) -> AppHostResult<Self> {
+    pub(super) async fn open(
+        paths: &AppPaths,
+        project: &ProjectId,
+        changes: tokio::sync::watch::Sender<()>,
+    ) -> AppHostResult<Self> {
         let root = paths.project_dir(project.as_str());
         validate_id(project)?;
         if !root.join("project.json").exists() {
@@ -188,6 +193,7 @@ impl Queue {
             return Err(error(&path, "invalid project task queue"));
         }
         Ok(Self {
+            changes,
             _lease: lease,
             directory,
             project: project.clone(),
@@ -205,7 +211,9 @@ impl Queue {
                 "project changed while task queue was open",
             ));
         }
-        write_document(&self.path, &self.journal, "task queue").await
+        write_document(&self.path, &self.journal, "task queue").await?;
+        self.changes.send_replace(());
+        Ok(())
     }
 
     // A failed commit terminates this owner. The next request must reopen
@@ -253,8 +261,10 @@ impl Queue {
                     let _ = reply.send(Err(error(&self.path, "invalid task actor")));
                     return Ok(());
                 }
-                let request = if let Some((key, stop)) = submission {
-                    if stop.is_cancelled() || reply.is_closed() {
+                let mut origin = None;
+                let request = if let Some((key, turn)) = submission {
+                    origin = turn.origin;
+                    if turn.stop.is_cancelled() || reply.is_closed() {
                         let _ = reply.send(Err(error(&self.path, "submission cancelled")));
                         return Ok(());
                     }
@@ -292,6 +302,7 @@ impl Queue {
                 let row = TaskRecord {
                     id,
                     request,
+                    origin,
                     project: self.project.clone(),
                     actor,
                     kind,

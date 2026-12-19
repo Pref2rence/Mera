@@ -1597,17 +1597,20 @@ endpoint="http://{addr}/chat"
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 4);
     selected.access = Access::Commands;
     for (background, allow) in [(false, false), (false, true), (true, false), (true, true)] {
-        let mut turn = Turn::start(
+        let mut turn = desktop.request_in_topic(
             h.host.clone(),
             project.clone(),
             selected.clone(),
-            if background {
-                "background probe"
-            } else {
-                "shell probe"
-            }
-            .into(),
+            Action::Prompt(
+                if background {
+                    "background probe"
+                } else {
+                    "shell probe"
+                }
+                .into(),
+            ),
             Default::default(),
+            Some("fixture-topic".into()),
         );
         let mut reply = String::new();
         let mut asked = false;
@@ -1652,12 +1655,13 @@ endpoint="http://{addr}/chat"
             "get" | "cancel" => format!("job {action} {summary_id}"),
             _ => format!("job {action}"),
         };
-        let mut turn = Turn::start(
+        let mut turn = desktop.request_in_topic(
             h.host.clone(),
             project.clone(),
             selected.clone(),
-            prompt,
+            Action::Prompt(prompt),
             Default::default(),
+            Some("fixture-topic".into()),
         );
         let mut reply = String::new();
         let mut asked = false;
@@ -1681,6 +1685,12 @@ endpoint="http://{addr}/chat"
         }
         let rows = host.task_service().list(&project).await.unwrap();
         assert_eq!(rows.len(), 2, "{reply}");
+        for row in &rows {
+            let origin = row.origin.as_ref().expect("server-side origin");
+            assert_eq!(origin.topic, "fixture-topic");
+            assert!(!origin.session.is_empty());
+        }
+        assert_eq!(rows[0].origin, rows[1].origin);
         if summary_id.is_empty() {
             summary_id = rows[1].id.clone();
         }

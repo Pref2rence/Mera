@@ -168,6 +168,8 @@ impl Turn {
 }
 
 struct Gate {
+    topic: Option<String>,
+    session: Mutex<Option<String>>,
     host: Arc<dyn HostContext>,
     project: ProjectId,
     stop: CancellationToken,
@@ -182,8 +184,16 @@ impl HostContext for Gate {
     fn active_project(&self) -> ProjectId {
         self.host.active_project()
     }
-    fn task_turn(&self) -> Option<CancellationToken> {
-        Some(self.stop.clone())
+    fn task_turn(&self) -> Option<mera_app_host::tasks::TaskTurn> {
+        let origin = self
+            .topic
+            .clone()
+            .zip(self.session.lock().ok()?.clone())
+            .map(|(topic, session)| mera_app_host::tasks::TaskOrigin { topic, session });
+        Some(mera_app_host::tasks::TaskTurn {
+            stop: self.stop.clone(),
+            origin,
+        })
     }
     fn command_scope(&self) -> Option<&command::Scope> {
         self.commands.get()
@@ -237,6 +247,8 @@ mod tests {
         let args = json!({"ids":["a"]});
         let grant = ("remove".to_owned(), args.clone());
         let mut gate = Gate {
+            topic: None,
+            session: Default::default(),
             host: Arc::new(Stub),
             project: ProjectId::new("other"),
             stop: CancellationToken::new(),

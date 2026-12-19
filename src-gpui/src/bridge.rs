@@ -1038,6 +1038,7 @@ impl HostBridge {
         &self,
         project: ProjectId,
         action: AgentAction,
+        topic: Option<String>,
         folder: Option<WorkspaceFolder>,
         access: Access,
     ) -> Result<Turn, &'static str> {
@@ -1052,12 +1053,13 @@ impl HostBridge {
         }
         let stop = CancellationToken::new();
         let _runtime = self.runtime.enter();
-        let turn = self.agent.request(
+        let turn = self.agent.request_in_topic(
             Arc::new(self.host.clone()),
             project,
             settings,
             action,
             stop.clone(),
+            topic,
         );
         *active = Some((stop, turn.settled.clone()));
         Ok(turn)

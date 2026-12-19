@@ -221,6 +221,18 @@ ID is rejected. The journal keeps digests with the task until eviction.
 After eviction, reuse can create a new job. Stopping a prompt does not
 cancel an accepted job. Use **Tasks** or approve `task_cancel`.
 
+GPUI records the originating desktop topic and ACP session for new TARS
+jobs. Completion, failure and cancellation appear as a result card in
+that topic even when the Tasks drawer is closed. Restore an archived
+topic to see its cards. **Use result** appends the summary to your draft.
+Review it before sending. Mera does not start a model turn automatically.
+
+The host signals journal changes after saving. The desktop checks retained
+tasks when it opens or switches projects and saves each card and its task
+ID in the same timeline snapshot. A retry keeps the original destination.
+If saving fails, **Refresh** in Tasks retries delivery while the record is
+retained. Manual jobs and older jobs without a topic remain in Tasks.
+
 Each project has a single FIFO worker and a single writer for
 `projects/<id>/tasks.json`. A workspace runs at most two jobs at once.
 A queue holds up to 256 records, evicting the oldest terminal record when

@@ -106,6 +106,7 @@ impl AgentPanel {
                     .revoke_command_scope();
                 this.jobs = Default::default();
                 this.load_project_timeline(cx);
+                this.refresh_jobs(cx);
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 this.status = "Ready".into();
@@ -174,6 +175,7 @@ impl AgentPanel {
             elicitation: None,
             _subs: vec![enter, projects],
         };
+        panel.watch_jobs(cx);
         panel.library_changed(cx);
         panel.next_folder(false, cx);
         panel
@@ -207,11 +209,13 @@ impl AgentPanel {
     fn persist_timeline(&mut self, cx: &Context<Self>) {
         self.project_timeline.active_items = self.timeline.items.clone();
         let s = self.store.read(cx);
-        store::save_timeline(
+        if !store::save_timeline(
             s.bridge().app_data_dir(),
             s.active_project_id(),
             &self.project_timeline,
-        );
+        ) {
+            self.status = "Timeline not saved. Task results remain in Tasks.".into();
+        }
     }
 
     fn scope_label(&self) -> String {
@@ -249,6 +253,7 @@ impl AgentPanel {
         store.bridge().start_agent(
             store.active_project_id().clone(),
             Action::Inspect,
+            None,
             self.selected.clone(),
             Access::Read,
         )
@@ -503,8 +508,14 @@ impl AgentPanel {
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
-        let mut turn = match bridge.start_agent(project, action, self.selected.clone(), self.access)
-        {
+        let topic = self.project_timeline.topic_id();
+        let mut turn = match bridge.start_agent(
+            project,
+            action,
+            Some(topic),
+            self.selected.clone(),
+            self.access,
+        ) {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.into();
@@ -582,6 +593,11 @@ impl AgentPanel {
                                 panel.current = history.current;
                                 if panel.current.is_none() {
                                     panel.session = None;
+                                }
+                                if !panel.timeline.items.is_empty() {
+                                    panel
+                                        .project_timeline
+                                        .archive_current(None, jiff::Timestamp::now().to_string());
                                 }
                                 panel.timeline.load(history.items);
                                 panel.persist_timeline(cx);
@@ -1208,6 +1224,42 @@ impl AgentPanel {
                                 }),
                         )
                     })
+                    .into_any_element()
+            }
+            TimelineItem::TaskCompletion { id, summary } => {
+                let draft = format!("Continue from Mera task {id}. Result: {summary}");
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .p_2()
+                    .bg(p.ground)
+                    .rounded(px(RADIUS_SM))
+                    .child(div().text_xs().text_color(p.fg).child(summary.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_xs().text_color(p.fg3).child(id.clone()))
+                            .child(
+                                Button::new(("task-follow-up", index))
+                                    .small()
+                                    .label("Use result")
+                                    .tooltip("Add this result to your draft without sending it")
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
+                                        panel.input.update(cx, |input, cx| {
+                                            let previous = input.value();
+                                            let text = if previous.is_empty() {
+                                                draft.clone()
+                                            } else {
+                                                format!("{previous} — {draft}")
+                                            };
+                                            input.set_value(text, window, cx);
+                                        });
+                                    })),
+                            ),
+                    )
                     .into_any_element()
             }
             TimelineItem::Notice { severity, text } => {

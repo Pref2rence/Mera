@@ -8,7 +8,7 @@ pub(super) struct Drawer {
     rows: Vec<TaskRecord>,
     busy: bool,
     failed: bool,
-    revision: u64,
+    pending: bool,
 }
 
 enum Action {
@@ -18,6 +18,55 @@ enum Action {
 }
 
 impl AgentPanel {
+    pub(super) fn watch_jobs(&mut self, cx: &mut Context<Self>) {
+        let mut changes = self
+            .store
+            .read(cx)
+            .bridge()
+            .desktop_host()
+            .workspace_arc()
+            .task_service()
+            .subscribe();
+        self.refresh_jobs(cx);
+        cx.spawn(async move |this, cx| {
+            while changes.changed().await.is_ok() {
+                if this.update(cx, |panel, cx| panel.refresh_jobs(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+    pub(super) fn refresh_jobs(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.busy {
+            self.jobs.pending = true;
+        } else {
+            self.update_jobs(Action::List, cx);
+        }
+    }
+
+    fn receive_jobs(&mut self, cx: &mut Context<Self>) {
+        let mut next = self.project_timeline.clone();
+        next.active_items = self.timeline.items.clone();
+        if !next.receive(&self.jobs.rows) {
+            return;
+        }
+        let store = self.store.read(cx);
+        if !store::save_timeline(
+            store.bridge().app_data_dir(),
+            store.active_project_id(),
+            &next,
+        ) {
+            self.status = "Task result pending. Refresh Tasks to retry saving.".into();
+            return;
+        }
+        if next.active_items.len() != self.timeline.items.len() {
+            self.timeline.load(next.active_items.clone());
+            self.scroll.scroll_to_bottom();
+        }
+        self.project_timeline = next;
+    }
+
     pub(super) fn refresh_open_jobs(&mut self, cx: &mut Context<Self>) {
         if self.jobs.open {
             self.update_jobs(Action::List, cx);
@@ -46,45 +95,30 @@ impl AgentPanel {
         let bridge = store.bridge().clone();
         let workspace = bridge.desktop_host().workspace_arc();
         self.jobs.busy = true;
-        self.jobs.revision += 1;
-        let revision = self.jobs.revision;
         cx.notify();
         let request = bridge
             .runtime()
             .spawn(async move { request_jobs(workspace.task_service(), project, action).await });
         cx.spawn(async move |this, cx| {
             let result = request.await;
-            let refresh = this
-                .update(cx, |panel, cx| {
-                    if panel.epoch != epoch {
-                        return false;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch || panel.store.read(cx).project_epoch() != epoch {
+                    return;
+                }
+                panel.jobs.busy = false;
+                panel.jobs.failed = match result {
+                    Ok(Ok(rows)) => {
+                        panel.jobs.rows = rows;
+                        panel.receive_jobs(cx);
+                        false
                     }
-                    let jobs = &mut panel.jobs;
-                    jobs.busy = false;
-                    jobs.failed = match result {
-                        Ok(Ok(rows)) => {
-                            jobs.rows = rows;
-                            false
-                        }
-                        _ => true,
-                    };
-                    cx.notify();
-                    jobs.open && !jobs.failed && jobs.rows.iter().any(|r| !r.state.is_terminal())
-                })
-                .unwrap_or(false);
-            if refresh {
-                let _ = bridge
-                    .runtime()
-                    .spawn(async {
-                        tokio::time::sleep(std::time::Duration::from_millis(500)).await
-                    })
-                    .await;
-                _ = this.update(cx, |panel, cx| {
-                    if panel.epoch == epoch && panel.jobs.open && panel.jobs.revision == revision {
-                        panel.update_jobs(Action::List, cx);
-                    }
-                });
-            }
+                    _ => true,
+                };
+                if std::mem::take(&mut panel.jobs.pending) {
+                    panel.refresh_jobs(cx);
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -184,7 +218,7 @@ impl AgentPanel {
     }
 }
 
-fn detail(row: &TaskRecord) -> String {
+pub(super) fn detail(row: &TaskRecord) -> String {
     let elapsed = row.updated_ms.saturating_sub(row.created_ms).max(0);
     match (&row.result, &row.failure) {
         (Some(TaskResult::BoardSummary { version, items }), _) => {
@@ -245,6 +279,39 @@ fn project_summary_roundtrip_without_agent() {
         assert!(detail(&row).contains("items"), "{row:?}");
         assert_eq!(call(Action::Cancel(id)).await.unwrap(), vec![row]);
         assert!(call(Action::Cancel("missing".into())).await.is_err());
+    });
+    bridge.shutdown();
+}
+
+#[test]
+fn closed_drawer_receives_persisted_completion_without_a_model_turn() {
+    use mera_app_host::tasks::{TaskOrigin, TaskTurn};
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = crate::bridge::HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+    let host = bridge.desktop_host().workspace_arc();
+    let project = bridge.active_project_id();
+    let mut timeline = store::ProjectTimeline::default();
+    let topic = timeline.topic_id();
+    let service = host.task_service();
+    let mut changes = service.subscribe();
+    bridge.runtime().block_on(async{
+        let origin=TaskOrigin{topic,session:"source-session".into()};
+        let actor=CommandActor::new(CommandActorKind::Agent).with_id("tars");
+        let first=service.submit_hosted(&project,actor.clone(),"summary",None,TaskTurn{origin:Some(origin.clone()),..Default::default()}).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5),async{
+            loop{
+                changes.changed().await.unwrap();
+                let rows=service.list(&project).await.unwrap();
+                if timeline.receive(&rows){break;}
+            }
+        }).await.unwrap();
+        assert!(matches!(&timeline.active_items[..],[TimelineItem::TaskCompletion{id,summary}] if id==&first.id && summary.contains("items")));
+        let retry=service.submit_hosted(&project,actor,"summary",None,TaskTurn{origin:Some(TaskOrigin{topic:"other".into(),session:"other".into()}),..Default::default()}).await.unwrap();
+        assert_eq!(retry.origin,Some(origin));
+        assert!(!timeline.receive(&service.list(&project).await.unwrap()));
+        assert!(store::save_timeline(bridge.app_data_dir(),&project,&timeline));
+        let mut reloaded=store::load_timeline(bridge.app_data_dir(),&project);
+        assert!(!reloaded.receive(&service.list(&project).await.unwrap()));
     });
     bridge.shutdown();
 }

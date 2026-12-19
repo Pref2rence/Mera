@@ -188,7 +188,13 @@ impl ServerHandler for OperationMcpServer {
         {
             return Ok(
                 match scope
-                    .run(&input, context.ct.clone(), &workspace, &project)
+                    .run(
+                        &input,
+                        context.ct.clone(),
+                        &workspace,
+                        &project,
+                        self.host.task_turn(),
+                    )
                     .await
                 {
                     Ok(output) => CallToolResult::structured(output).into(),

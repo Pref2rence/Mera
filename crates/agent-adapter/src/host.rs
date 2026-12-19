@@ -24,7 +24,7 @@ pub trait HostContext: Send + Sync {
     fn active_project(&self) -> ProjectId;
 
     /// Only the hosted approval gate can expose project tasks.
-    fn task_turn(&self) -> Option<tokio_util::sync::CancellationToken> {
+    fn task_turn(&self) -> Option<mera_app_host::tasks::TaskTurn> {
         None
     }
 

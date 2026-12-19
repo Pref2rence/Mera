@@ -30,13 +30,13 @@ pub(super) async fn dispatch(
     project: &ProjectId,
     tool: &str,
     input: &Value,
-    stop: CancellationToken,
+    turn: mera_app_host::tasks::TaskTurn,
     disconnect: CancellationToken,
 ) -> Result<Value, &'static str> {
     const INVALID: &str = "Invalid task arguments";
     const UNKNOWN: &str = "Task unavailable";
     let args = input.as_object().ok_or(INVALID)?;
-    if stop.is_cancelled() || disconnect.is_cancelled() {
+    if turn.stop.is_cancelled() || disconnect.is_cancelled() {
         return Err("Task request cancelled");
     }
     match tool {
@@ -45,7 +45,7 @@ pub(super) async fn dispatch(
             tokio::select! {
                 biased;
                 _=disconnect.cancelled()=>Err("Disconnected"),
-                row=service.submit_hosted(project,actor(),key,None,stop)=>row.map(|r|view(&r)).map_err(|_|"Cannot submit summary. Check requestId and project tasks.")
+                row=service.submit_hosted(project,actor(),key,None,turn)=>row.map(|r|view(&r)).map_err(|_|"Cannot submit summary. Check requestId and project tasks.")
             }
         }
         "task_list" if args.is_empty() => {

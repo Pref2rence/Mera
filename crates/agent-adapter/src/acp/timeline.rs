@@ -54,6 +54,10 @@ pub enum TimelineItem {
         detail: Option<String>,
         diff: Option<String>,
     },
+    TaskCompletion {
+        id: String,
+        summary: String,
+    },
     Notice {
         severity: NoticeSeverity,
         text: String,
@@ -81,6 +85,7 @@ impl TimelineItem {
                     + detail.as_deref().map_or(0, str::len)
                     + diff.as_deref().map_or(0, str::len)
             }
+            Self::TaskCompletion { id, summary } => id.len() + summary.len(),
             Self::Notice { text, .. } => text.len(),
         }
     }

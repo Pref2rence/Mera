@@ -71,6 +71,18 @@ impl Desktop {
         action: Action,
         stop: CancellationToken,
     ) -> Turn {
+        self.request_in_topic(host, project, settings, action, stop, None)
+    }
+
+    pub fn request_in_topic(
+        &self,
+        host: Arc<dyn HostContext>,
+        project: ProjectId,
+        settings: Settings,
+        action: Action,
+        stop: CancellationToken,
+        topic: Option<String>,
+    ) -> Turn {
         let (tx, events) = mpsc::channel(128);
         let settled = CancellationToken::new();
         let done = settled.clone();
@@ -84,6 +96,8 @@ impl Desktop {
         };
         tokio::spawn(async move {
             let gate = Arc::new(Gate {
+                topic,
+                session: Default::default(),
                 host,
                 project,
                 stop: CancellationToken::new(),
@@ -261,6 +275,7 @@ impl Live {
         let Action::Prompt(prompt) = action else {
             return Ok("Ready");
         };
+        *client.gate.session.lock().map_err(|_| INVALID)? = client.session.clone();
         client.reporter.phase(Phase::Running);
         let prompt = self.library.expand_skill(prompt);
         let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
@@ -299,6 +314,7 @@ async fn run(
             && live.settings == settings
             && gate.active_project() == gate.project
             && live.client.gate.project == gate.project
+            && live.client.gate.topic == gate.topic
             && Arc::ptr_eq(&live.client.gate.workspace(), &gate.workspace())
             && live.valid().await
             && settings.library().as_ref() == Ok(&live.library)

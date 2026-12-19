@@ -40,7 +40,22 @@ pub enum TaskFailure {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskOrigin {
+    pub topic: String,
+    pub session: String,
+}
+
+#[derive(Clone, Default)]
+pub struct TaskTurn {
+    pub stop: tokio_util::sync::CancellationToken,
+    pub origin: Option<TaskOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskRecord {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<TaskOrigin>,
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     request: Option<([u8; 32], [u8; 32])>,

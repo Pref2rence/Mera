@@ -32,6 +32,7 @@ pub struct TaskService {
     workers: Mutex<BTreeMap<ProjectId, Worker>>,
     slots: Arc<Semaphore>,
     closed: CancelToken,
+    changes: tokio::sync::watch::Sender<()>,
     approvals: std::sync::Mutex<tokio_util::sync::CancellationToken>,
 }
 
@@ -43,8 +44,14 @@ impl TaskService {
             workers: Default::default(),
             slots: Arc::new(Semaphore::new(2)),
             closed: CancelToken::new(),
+            changes: tokio::sync::watch::channel(()).0,
             approvals: Default::default(),
         }
+    }
+
+    /// Coalesced wakeups only. The durable queue is the source of terminal events.
+    pub fn subscribe(&self) -> tokio::sync::watch::Receiver<()> {
+        self.changes.subscribe()
     }
 
     pub fn command_scope(&self) -> tokio_util::sync::CancellationToken {
@@ -95,9 +102,14 @@ impl TaskService {
         actor: CommandActor,
         request_id: &str,
         command: Option<crate::offline::ApprovedCommand>,
-        stop: tokio_util::sync::CancellationToken,
+        turn: super::TaskTurn,
     ) -> AppHostResult<TaskRecord> {
-        if command.as_ref().is_some_and(|c| &c.project != project)
+        if turn.origin.as_ref().is_some_and(|o| {
+            o.topic.is_empty()
+                || o.topic.len() > 128
+                || o.session.is_empty()
+                || o.session.len() > 512
+        }) || command.as_ref().is_some_and(|c| &c.project != project)
             || request_id.is_empty()
             || request_id.len() > 64
             || !request_id
@@ -119,7 +131,7 @@ impl TaskService {
                 actor,
                 kind,
                 command.map(Box::new),
-                Some((request_id.to_owned(), stop)),
+                Some((request_id.to_owned(), turn)),
                 reply,
             )
         })
@@ -172,7 +184,7 @@ impl TaskService {
                 old.close().await;
             }
             if !workers.contains_key(project) {
-                let queue = queue::Queue::open(&self.paths, project).await?;
+                let queue = queue::Queue::open(&self.paths, project, self.changes.clone()).await?;
                 let (requests, rx) = mpsc::channel(32);
                 let stop = self.closed.child();
                 let done = tokio::spawn(queue.run(

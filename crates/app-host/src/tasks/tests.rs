@@ -409,7 +409,13 @@ async fn hosted_request_is_atomic_scoped_and_survives_restart() {
     stop.cancel();
     assert!(
         service
-            .submit_hosted(&a, actor(), "cancelled", None, stop)
+            .submit_hosted(
+                &a,
+                actor(),
+                "cancelled",
+                None,
+                TaskTurn { stop, origin: None }
+            )
             .await
             .is_err()
     );
