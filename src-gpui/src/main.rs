@@ -1116,7 +1116,10 @@ impl Render for MeraWorkbench {
                                                         .absolute()
                                                         .left_0()
                                                         .right_0()
-                                                        .bottom(px(16.))
+                                                        .bottom(px(72.))
+                                                        .when(show_inspector, |el| {
+                                                            el.pr(px(INSPECTOR_WIDTH + 16.0))
+                                                        })
                                                         .flex()
                                                         .justify_center()
                                                         .child(
