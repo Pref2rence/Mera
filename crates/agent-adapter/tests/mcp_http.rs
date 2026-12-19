@@ -1077,7 +1077,8 @@ endpoint="http://{addr}/chat"
                 | Event::Controls(_)
                 | Event::Usage(..)
                 | Event::Notice(..)
-                | Event::Thought(_) => {}
+                | Event::Thought(_)
+                | Event::Delegation(_) => {}
                 Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
                     panic!("unexpected replay")
                 }

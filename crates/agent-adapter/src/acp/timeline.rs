@@ -58,6 +58,14 @@ pub enum TimelineItem {
         id: String,
         summary: String,
     },
+    Delegation {
+        agent_id: String,
+        name: String,
+        preset: Option<String>,
+        operation_id: Option<String>,
+        status: String,
+        summary: Option<String>,
+    },
     Notice {
         severity: NoticeSeverity,
         text: String,
@@ -86,6 +94,21 @@ impl TimelineItem {
                     + diff.as_deref().map_or(0, str::len)
             }
             Self::TaskCompletion { id, summary } => id.len() + summary.len(),
+            Self::Delegation {
+                agent_id,
+                name,
+                preset,
+                operation_id,
+                status,
+                summary,
+            } => {
+                agent_id.len()
+                    + name.len()
+                    + preset.as_deref().map_or(0, str::len)
+                    + operation_id.as_deref().map_or(0, str::len)
+                    + status.len()
+                    + summary.as_deref().map_or(0, str::len)
+            }
             Self::Notice { text, .. } => text.len(),
         }
     }

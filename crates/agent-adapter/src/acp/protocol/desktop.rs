@@ -84,6 +84,7 @@ impl Desktop {
         topic: Option<String>,
     ) -> Turn {
         let (tx, events) = mpsc::channel(128);
+        let (cancel_agent_tx, cancel_agent_rx) = mpsc::channel(16);
         let settled = CancellationToken::new();
         let done = settled.clone();
         let slot = self.slot.clone();
@@ -93,6 +94,7 @@ impl Desktop {
             reporter: self.reporter.clone(),
             generation,
             timeout: self.idle_timeout,
+            cancel_agent_rx: Some(cancel_agent_rx),
         };
         tokio::spawn(async move {
             let gate = Arc::new(Gate {
@@ -112,6 +114,7 @@ impl Desktop {
             events,
             stop,
             settled,
+            cancel_agent: Some(cancel_agent_tx),
         }
     }
 }
@@ -120,6 +123,7 @@ struct Lease {
     reporter: activity::Reporter,
     generation: CancellationToken,
     timeout: Duration,
+    cancel_agent_rx: Option<mpsc::Receiver<String>>,
 }
 
 struct Live {
@@ -205,6 +209,10 @@ impl Live {
             replay: Default::default(),
             reporter: lease.reporter,
             activity: false,
+            agents: false,
+            cancel_rx: None,
+            next_cancel_id: 10_000,
+            pending_cancels: Default::default(),
             runtime: false,
             can_close: false,
             can_title: false,
@@ -297,13 +305,14 @@ impl Live {
 
 async fn run(
     slot: Slot,
-    lease: Lease,
+    mut lease: Lease,
     gate: Arc<Gate>,
     settings: Settings,
     action: Action,
     tx: &mpsc::Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<&'static str> {
+    let cancel_agent_rx = lease.cancel_agent_rx.take();
     match &action {
         Action::Prompt(text) => prompt::validate_prompt(text, &[])?,
         Action::PromptWithAttachments { text, attachments } => {
@@ -336,15 +345,19 @@ async fn run(
     let mut live = match previous {
         Some(mut live) => {
             live.client.tx = tx.clone();
+            live.client.cancel_rx = cancel_agent_rx;
+            live.client.pending_cancels.clear();
             live
         }
         None if cancel.is_cancelled() => return Ok("Cancelled"),
         None => {
             let reporter = lease.reporter.clone();
             reporter.phase(Phase::Connecting);
-            Live::start(gate.clone(), settings, lease, tx)
+            let mut started = Live::start(gate.clone(), settings, lease, tx)
                 .await
-                .inspect_err(|_| reporter.phase(Phase::Disconnected))?
+                .inspect_err(|_| reporter.phase(Phase::Disconnected))?;
+            started.client.cancel_rx = cancel_agent_rx;
+            started
         }
     };
     let folders = live.client.launch.folders.clone();
@@ -370,6 +383,8 @@ async fn run(
         let _ = live.child.start_kill();
     }
     let client = &mut live.client;
+    client.cancel_rx = None;
+    client.pending_cancels.clear();
     client.launch.proxy.enabled.store(false, Ordering::Release);
     client.gate.grants.lock().unwrap().clear();
     if cancel.is_cancelled() && client.session.is_some() {

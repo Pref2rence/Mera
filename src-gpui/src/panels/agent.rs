@@ -74,6 +74,7 @@ pub struct AgentPanel {
     scroll: ScrollHandle,
     approval: Option<(String, oneshot::Sender<bool>)>,
     elicitation: Option<PendingElicitation>,
+    cancel_agent: Option<tokio::sync::mpsc::Sender<String>>,
     _subs: Vec<Subscription>,
 }
 
@@ -132,6 +133,7 @@ impl AgentPanel {
                 this.attach_selection = false;
                 this.status = "Ready".into();
                 this.approval = None;
+                this.cancel_agent = None;
                 if let Some(mut form) = this.elicitation.take() {
                     form.send(ElicitationResponse::Cancel);
                 }
@@ -197,6 +199,7 @@ impl AgentPanel {
             scroll: ScrollHandle::new(),
             approval: None,
             elicitation: None,
+            cancel_agent: None,
             _subs: vec![enter, projects],
         };
         panel.watch_jobs(cx);
@@ -673,6 +676,7 @@ impl AgentPanel {
             }
         };
         let epoch = self.epoch;
+        self.cancel_agent = turn.agent_cancel_sender();
         self.scroll.scroll_to_bottom();
         self.running = true;
         self.prompts = None;
@@ -755,6 +759,7 @@ impl AgentPanel {
                             Event::Text(text) => panel.timeline.push_text(text),
                             Event::Thought(text) => panel.timeline.push_thought(text),
                             Event::ToolUpdate(ev) => panel.timeline.push_tool(ev),
+                            Event::Delegation(ev) => panel.timeline.push_delegation(ev),
                             Event::Approval { preview, decision } => {
                                 panel.status = "Approval required".into();
                                 panel.approval = Some((preview, decision));
@@ -775,6 +780,7 @@ impl AgentPanel {
                                 panel.persist_timeline(cx);
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
+                                panel.cancel_agent = None;
                                 panel.approval = None;
                                 if let Some(mut form) = panel.elicitation.take() {
                                     form.send(ElicitationResponse::Cancel);
@@ -1508,6 +1514,96 @@ impl AgentPanel {
                                     })),
                             ),
                     )
+                    .into_any_element()
+            }
+            TimelineItem::Delegation {
+                name,
+                preset,
+                operation_id,
+                status,
+                summary,
+                ..
+            } => {
+                let active = matches!(status.as_str(), "registered" | "creating" | "running");
+                let status_color = match status.as_str() {
+                    "completed" => p.ok,
+                    "failed" | "faulted" | "deadline" | "interrupted" => p.err,
+                    "cancelled" => p.fg3,
+                    _ => p.agent,
+                };
+                let cancel_op = operation_id.clone();
+                let can_cancel =
+                    active && self.running && cancel_op.is_some() && self.cancel_agent.is_some();
+                let label = match preset.as_deref() {
+                    Some(preset) if preset != name => format!("Sub-agent · {name} ({preset})"),
+                    _ => format!("Sub-agent · {name}"),
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .px_2p5()
+                    .py_1p5()
+                    .rounded(px(RADIUS_SM))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if active { p.agent_line } else { p.hair })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(div().text_xs().text_color(status_color).child("●"))
+                                    .child(
+                                        div()
+                                            .truncate()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(p.fg)
+                                            .child(label),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .when(can_cancel, |row| {
+                                        let op = cancel_op.clone().unwrap_or_default();
+                                        row.child(
+                                            Button::new(("delegation-cancel", index))
+                                                .small()
+                                                .label("Cancel")
+                                                .tooltip("Cancel this child agent operation")
+                                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                                    if let Some(tx) = &panel.cancel_agent {
+                                                        let _ = tx.try_send(op.clone());
+                                                        panel.status =
+                                                            "Cancelling sub-agent…".into();
+                                                        cx.notify();
+                                                    }
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(status_color)
+                                            .child(status.clone()),
+                                    ),
+                            ),
+                    )
+                    .when_some(summary.clone(), |card, text| {
+                        card.child(div().text_xs().text_color(p.fg2).child(text))
+                    })
                     .into_any_element()
             }
             TimelineItem::Notice { severity, text } => {

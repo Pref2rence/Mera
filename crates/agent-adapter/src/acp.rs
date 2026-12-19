@@ -4,6 +4,8 @@ pub(crate) mod command;
 pub use command::Scope as CommandScope;
 mod activity;
 pub use activity::{ActiveTool, Activity, Phase};
+mod agents;
+pub use agents::DelegationEvent;
 mod controls;
 pub use controls::{SessionControls, SessionOption};
 mod elicitation;
@@ -96,6 +98,7 @@ pub enum Event {
     Text(String),
     Thought(String),
     ToolUpdate(ToolEvent),
+    Delegation(DelegationEvent),
     Approval {
         preview: String,
         decision: oneshot::Sender<bool>,
@@ -145,6 +148,7 @@ pub struct Turn {
     pub events: mpsc::Receiver<Event>,
     pub settled: CancellationToken,
     stop: CancellationToken,
+    cancel_agent: Option<mpsc::Sender<String>>,
 }
 impl Drop for Turn {
     fn drop(&mut self) {
@@ -154,6 +158,9 @@ impl Drop for Turn {
 impl Turn {
     pub fn cancel(&self) {
         self.stop.cancel();
+    }
+    pub fn agent_cancel_sender(&self) -> Option<mpsc::Sender<String>> {
+        self.cancel_agent.clone()
     }
     /// Call within the desktop's Tokio runtime.
     pub fn start(

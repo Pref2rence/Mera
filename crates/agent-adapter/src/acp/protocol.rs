@@ -1,12 +1,14 @@
 mod desktop;
 mod sessions;
 use super::activity;
+use super::agents;
 use super::elicitation::{ElicitationForm, ElicitationResponse};
 use super::runtime::{KEY, RuntimeSnapshot};
 use super::timeline::{self, NoticeSeverity};
 use super::{Action, Event, Gate, Result, launch::Launch};
 pub use desktop::Desktop;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
@@ -31,6 +33,10 @@ struct Client {
     runtime: bool,
     reporter: activity::Reporter,
     activity: bool,
+    agents: bool,
+    cancel_rx: Option<mpsc::Receiver<String>>,
+    next_cancel_id: u32,
+    pending_cancels: HashSet<u32>,
     can_close: bool,
     can_title: bool,
     can_delete: bool,
@@ -53,11 +59,41 @@ impl Client {
         let mut bytes = Vec::new();
         loop {
             bytes.clear();
-            let n = (&mut self.output)
-                .take(LIMIT)
-                .read_until(b'\n', &mut bytes)
-                .await
-                .map_err(|_| IO_ERROR)?;
+            let n = if method == "session/prompt"
+                && self.agents
+                && let Some(mut cancel_rx) = self.cancel_rx.take()
+            {
+                let mut limited = (&mut self.output).take(LIMIT);
+                let read = tokio::select! {
+                    biased;
+                    maybe_op = cancel_rx.recv() => {
+                        self.cancel_rx = Some(cancel_rx);
+                        if let Some(op_id) = maybe_op && let Some(sid) = self.session.clone() {
+                            let cancel_id = self.next_cancel_id;
+                            self.next_cancel_id = self.next_cancel_id.wrapping_add(1).max(10_000);
+                            self.pending_cancels.insert(cancel_id);
+                            self.write(json!({
+                                "jsonrpc": "2.0",
+                                "id": cancel_id,
+                                "method": agents::CANCEL_METHOD,
+                                "params": { "sessionId": sid, "operationId": op_id }
+                            })).await?;
+                        }
+                        continue;
+                    }
+                    r = limited.read_until(b'\n', &mut bytes) => r,
+                };
+                if self.cancel_rx.is_none() {
+                    self.cancel_rx = Some(cancel_rx);
+                }
+                read.map_err(|_| IO_ERROR)?
+            } else {
+                (&mut self.output)
+                    .take(LIMIT)
+                    .read_until(b'\n', &mut bytes)
+                    .await
+                    .map_err(|_| IO_ERROR)?
+            };
             if n == 0 {
                 return Err(IO_ERROR);
             }
@@ -73,6 +109,11 @@ impl Client {
                 return Err(INVALID);
             }
             let Some(name) = msg["method"].as_str() else {
+                if let Some(reply_id) = msg["id"].as_u64().and_then(|v| u32::try_from(v).ok())
+                    && self.pending_cancels.remove(&reply_id)
+                {
+                    continue;
+                }
                 if msg["id"] != id {
                     return Err(INVALID);
                 }
@@ -119,6 +160,17 @@ impl Client {
             {
                 if let Some(count) = params["backgroundTasks"].as_u64() {
                     self.reporter.background(count);
+                }
+            } else if matching
+                && method == "session/prompt"
+                && self.agents
+                && name == agents::NOTIFICATION
+            {
+                if let Some(ev) = agents::parse_event(params) {
+                    self.tx
+                        .send(Event::Delegation(ev))
+                        .await
+                        .map_err(|_| "Panel closed")?;
                 }
             } else if matching && name == "session/update" {
                 let u = &params["update"];
@@ -351,7 +403,7 @@ impl Client {
                 json!({
                     "protocolVersion": 1,
                     "clientCapabilities": {
-                        "_meta": { (KEY): 1, (activity::KEY): 1 },
+                        "_meta": { (KEY): 1, (activity::KEY): 1, (agents::KEY): 1 },
                         "session": { "compaction": {}, "notices": {} },
                         "elicitation": { "form": {} }
                     }
@@ -364,6 +416,7 @@ impl Client {
             return Err("Need TARS ACP v1 with HTTP MCP support");
         }
         self.activity = init["agentCapabilities"]["_meta"][activity::KEY] == 1;
+        self.agents = init["agentCapabilities"]["_meta"][agents::KEY] == 1;
         self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
         self.can_close = init["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
         self.can_title = init["agentCapabilities"]["sessionCapabilities"]["title"].is_object();

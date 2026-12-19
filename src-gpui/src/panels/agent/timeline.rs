@@ -1,4 +1,4 @@
-use mera_agent_adapter::acp::{NoticeSeverity, TimelineItem, ToolEvent};
+use mera_agent_adapter::acp::{DelegationEvent, NoticeSeverity, TimelineItem, ToolEvent};
 use std::collections::HashSet;
 
 const MAX_BYTES: usize = 128 * 1024;
@@ -80,6 +80,59 @@ impl TimelineState {
         }
         self.end_streams();
         let item = TimelineItem::Notice { severity, text };
+        self.bytes += item.byte_len();
+        self.items.push(item);
+        self.trim();
+    }
+
+    pub fn push_delegation(&mut self, event: DelegationEvent) {
+        self.end_streams();
+        if let Some(TimelineItem::Delegation {
+            name,
+            preset,
+            operation_id,
+            status,
+            summary,
+            ..
+        }) = self.items.iter_mut().rev().find(|item| {
+            matches!(item, TimelineItem::Delegation { agent_id, .. } if agent_id == &event.agent_id)
+        }) {
+            self.bytes = self.bytes.saturating_sub(name.len()) + event.name.len();
+            *name = event.name;
+            if let Some(next) = event.preset {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(preset.as_deref().map_or(0, str::len))
+                    + next.len();
+                *preset = Some(next);
+            }
+            if let Some(next) = event.operation_id {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(operation_id.as_deref().map_or(0, str::len))
+                    + next.len();
+                *operation_id = Some(next);
+            }
+            self.bytes = self.bytes.saturating_sub(status.len()) + event.status.len();
+            *status = event.status;
+            if let Some(next) = event.summary {
+                self.bytes = self
+                    .bytes
+                    .saturating_sub(summary.as_deref().map_or(0, str::len))
+                    + next.len();
+                *summary = Some(next);
+            }
+            self.trim();
+            return;
+        }
+        let item = TimelineItem::Delegation {
+            agent_id: event.agent_id,
+            name: event.name,
+            preset: event.preset,
+            operation_id: event.operation_id,
+            status: event.status,
+            summary: event.summary,
+        };
         self.bytes += item.byte_len();
         self.items.push(item);
         self.trim();
@@ -294,6 +347,35 @@ mod tests {
             &state.items[3],
             TimelineItem::Tool { title, status: Some(status), detail: Some(detail), .. }
                 if title == "board__read" && status == "completed" && detail == "{\"ok\":true}"
+        ));
+    }
+
+    #[test]
+    fn coalesces_delegation_updates_by_agent_id() {
+        let mut state = TimelineState::default();
+        state.push_delegation(DelegationEvent {
+            agent_id: "child-1".into(),
+            name: "explore".into(),
+            preset: Some("explore".into()),
+            operation_id: None,
+            parent_operation_id: None,
+            status: "registered".into(),
+            summary: None,
+        });
+        state.push_delegation(DelegationEvent {
+            agent_id: "child-1".into(),
+            name: "explore".into(),
+            preset: Some("explore".into()),
+            operation_id: Some("op-1".into()),
+            parent_operation_id: None,
+            status: "running".into(),
+            summary: Some("tool: read_file".into()),
+        });
+        assert_eq!(state.items.len(), 1);
+        assert!(matches!(
+            &state.items[0],
+            TimelineItem::Delegation { operation_id: Some(op), status, summary: Some(sum), .. }
+                if op == "op-1" && status == "running" && sum == "tool: read_file"
         ));
     }
 
