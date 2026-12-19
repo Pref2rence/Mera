@@ -1,4 +1,5 @@
 mod sessions;
+use super::runtime::{KEY, RuntimeSnapshot};
 use super::{Action, Event, Gate, Result, launch::Launch};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -22,6 +23,7 @@ struct Client<'a> {
     secret: &'a str,
     session: Option<String>,
     replay: sessions::Replay,
+    runtime: bool,
     usage: Option<(u64, u64)>,
 }
 
@@ -237,12 +239,27 @@ impl Client<'_> {
         Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
     }
 
+    // Last request before EOF. Missing diagnostics must never turn a
+    // completed model call into a failure that invites a duplicate retry.
+    async fn snapshot(&mut self) {
+        let Some(id) = self.session.clone().filter(|_| self.runtime) else {
+            return;
+        };
+        if let Ok(value) = self
+            .rpc(8, "_tars/session/runtime", json!({"sessionId":id}))
+            .await
+            && let Some(state) = RuntimeSnapshot::parse(value, &id)
+        {
+            let _ = self.tx.send(Event::Runtime(state)).await;
+        }
+    }
+
     async fn open(&mut self, launch: &Launch, url: Option<&str>, action: &Action) -> Result<()> {
         let init = self
             .rpc(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{}}}}),
+                json!({"protocolVersion":1,"clientCapabilities":{"_meta":{(KEY):1},"session":{"compaction":{}}}}),
             )
             .await?;
         if init["protocolVersion"] != 1
@@ -250,6 +267,7 @@ impl Client<'_> {
         {
             return Err("Need TARS ACP v1 with HTTP MCP support");
         }
+        self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
         if matches!(action, Action::Inspect) {
             let caps = &init["agentCapabilities"];
             let mut sessions = Vec::new();
@@ -260,6 +278,9 @@ impl Client<'_> {
                 if caps["sessionCapabilities"][name].is_object() {
                     sessions.push(name)
                 }
+            }
+            if self.runtime {
+                sessions.push("runtime snapshot");
             }
             let mut prompts = vec!["text"];
             for (name, label) in [
@@ -319,6 +340,7 @@ pub(super) async fn execute(
         secret,
         session: None,
         replay: Default::default(),
+        runtime: false,
         usage: None,
     };
     let request = async {
@@ -346,6 +368,9 @@ pub(super) async fn execute(
     let cancelled = gate.stop.is_cancelled();
     // No new MCP dispatches once the prompt has settled or timed out.
     gate.stop.cancel();
+    if matches!(result, Ok("Ready")) && !cancelled {
+        let _ = timeout(Duration::from_secs(2), client.snapshot()).await;
+    }
     if cancelled && client.session.is_some() {
         let _=client.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":client.session}})).await;
     }

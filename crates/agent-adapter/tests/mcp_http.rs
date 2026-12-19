@@ -1053,7 +1053,7 @@ endpoint="http://{addr}/chat"
         let mut asked = false;
         loop {
             match turn.events.recv().await.unwrap() {
-                Event::Controls(_) | Event::Usage(..) | Event::Context(_) => {}
+                Event::Runtime(_) | Event::Controls(_) | Event::Usage(..) | Event::Context(_) => {}
                 Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
                     panic!("unexpected replay")
                 }
@@ -1108,6 +1108,7 @@ endpoint="http://{addr}/chat"
             let mut history: Option<History> = None;
             loop {
                 match turn.events.recv().await.unwrap() {
+                    Event::Runtime(_) => {}
                     Event::Controls(state) => {
                         assert_eq!(state.usage.unwrap().1, 32000);
                         assert!(
@@ -1190,8 +1191,10 @@ endpoint="http://{addr}/chat"
             Default::default(),
         );
         let mut answer = String::new();
+        let mut snapshot = None;
         loop {
             match turn.events.recv().await.unwrap() {
+                Event::Runtime(state) => snapshot = Some(state),
                 Event::Text(text) => answer.push_str(&text),
                 Event::Finished(done) => {
                     assert_eq!(done, Ok("Ready"));
@@ -1202,6 +1205,22 @@ endpoint="http://{addr}/chat"
             }
         }
         assert_eq!(answer, expected);
+        let state = snapshot.expect("negotiated runtime");
+        assert_eq!(state.background_tasks, 0);
+        assert!(state.context.unwrap().conversation > 0);
+        if expected == "skill-ok" {
+            assert_eq!(state.loaded_skills, ["brief"]);
+        }
+        if expected == "paused-ok" {
+            assert!(
+                state
+                    .mcp
+                    .iter()
+                    .any(|s| s.id == "mera" && s.ready && s.tools > 0)
+            );
+        } else {
+            assert!(state.mcp.is_empty());
+        }
     }
     settings.set_mcp(true).unwrap();
     browse(Action::New).await.unwrap();
@@ -1217,7 +1236,7 @@ endpoint="http://{addr}/chat"
         let mut used = 0;
         loop {
             match turn.events.recv().await.unwrap() {
-                Event::Controls(_) => {}
+                Event::Runtime(_) | Event::Controls(_) => {}
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Usage(n, 32000) => used = n,
                 Event::Context(status) => progress.push(status),
@@ -1278,6 +1297,7 @@ endpoint="http://{addr}/chat"
             let mut controls = None;
             loop {
                 match turn.events.recv().await.unwrap() {
+                    Event::Runtime(_) => {}
                     Event::Controls(c) => controls = Some(c),
                     Event::Finished(done) => {
                         done?;

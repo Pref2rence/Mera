@@ -36,6 +36,7 @@ pub struct AgentPanel {
     picker: bool,
     prompts: Option<Vec<(String, String)>>,
     mcp: bool,
+    snapshot: Option<String>,
     session: Option<mera_agent_adapter::acp::SessionControls>,
     expanded: bool,
     scroll: ScrollHandle,
@@ -85,6 +86,7 @@ impl AgentPanel {
             picker: false,
             prompts: None,
             mcp: true,
+            snapshot: None,
             session: None,
             expanded: false,
             scroll: ScrollHandle::new(),
@@ -182,6 +184,7 @@ impl AgentPanel {
     fn changed_scope(&mut self, cx: &mut Context<Self>) {
         self.history.clear();
         self.current = None;
+        self.snapshot = None;
         self.session = None;
         self.expanded = false;
         self.sessions.clear();
@@ -340,7 +343,13 @@ impl AgentPanel {
                         }
                         match event {
                             Event::Capabilities(_) => {}
+                            Event::Runtime(state) => {
+                                if panel.current.as_ref() == Some(&state.session_id) {
+                                    panel.snapshot = Some(runtime_summary(state));
+                                }
+                            }
                             Event::Controls(mut state) => {
+                                panel.snapshot = None;
                                 if let Some(old) = &panel.session
                                     && old.id == state.id
                                     && state.usage.is_none()
@@ -491,13 +500,20 @@ impl AgentPanel {
             .when_some(usage, |row, usage| row.child(usage))
             .when(self.expanded && idle, |col| {
                 let options = div()
+                    .id("tars-session-details")
+                    .max_h(px(310.))
+                    .overflow_y_scrollbar()
                     .p_2()
                     .rounded(px(RADIUS_SM))
                     .bg(p.surface)
                     .flex()
                     .flex_col()
                     .gap_2()
-                    .children(rows);
+                    .children(rows)
+                    .when_some(self.snapshot.clone(), |el, text| {
+                        el.child(div().text_color(p.fg2).child("Last TARS snapshot"))
+                            .child(text)
+                    });
                 col.child(options.when(state.usage.is_none(), |el| {
                     el.child("Usage unavailable. Set a context window for new chats in Settings.")
                 }))
@@ -823,4 +839,57 @@ impl Render for AgentPanel {
             })
             .child(actions)
     }
+}
+
+fn runtime_summary(state: mera_agent_adapter::acp::RuntimeSnapshot) -> String {
+    let loaded = if state.loaded_skills.is_empty() {
+        "None".to_owned()
+    } else {
+        state.loaded_skills.join(", ")
+    };
+    let mut lines = vec![
+        format!(
+            "Skills · {} available · Loaded · {loaded}",
+            state.available_skills
+        ),
+        format!("Background tasks · {}", state.background_tasks),
+    ];
+    if state.mcp.is_empty() {
+        lines.push("MCP · No servers".into());
+    }
+    for server in state.mcp {
+        let status = if !server.enabled {
+            "disabled"
+        } else if server.ready {
+            "ready"
+        } else {
+            "unavailable"
+        };
+        lines.push(format!(
+            "MCP · {} · {status} · {} tools",
+            server.id, server.tools
+        ));
+    }
+    if state.truncated {
+        lines.push("Only the first 128 entries per list are shown.".into());
+    }
+    if let Some(c) = state.context {
+        let compact = if c.auto_compact { "on" } else { "off" };
+        lines.extend([
+            format!("Estimated tokens · Auto compact {compact}"),
+            format!(
+                "Chat {} · Tools {} · Media {}",
+                c.conversation, c.tools, c.media
+            ),
+            format!(
+                "System {} · Instructions {} · Environment {}",
+                c.system, c.instructions, c.environment
+            ),
+            format!(
+                "Skills and agents {} · Summaries {}",
+                c.skills_agents, c.summaries
+            ),
+        ]);
+    }
+    lines.join("\n")
 }

@@ -146,6 +146,14 @@ saves these settings per conversation. Mera offers only **read-only** and
 **ask** within the selected sandbox. Neither expands host access. Reasoning
 choices come from TARS and may vary in support at the model endpoint.
 
+When TARS supports the optional `_tars/session/runtime` extension, **Session**
+also shows the last snapshot of loaded skills, available skill count, MCP
+readiness and tool counts, active background task count and a breakdown of
+estimated tokens. These estimates can differ from provider usage. Mera
+requests this snapshot before closing the process after opening a chat,
+changing session options or completing a turn. It does not monitor processes
+between turns. Older agents keep the standard controls.
+
 In **Settings → Agent**, set the model's **Context window** in tokens and
 choose **Auto compact** for new conversations. Existing conversations keep
 their saved limits. Leave the window blank if unknown. TARS reports estimated

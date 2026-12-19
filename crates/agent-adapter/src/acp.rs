@@ -11,6 +11,8 @@ mod model;
 mod preferences;
 pub use preferences::ModelFields;
 mod protocol;
+mod runtime;
+pub use runtime::{ContextEstimate, RuntimeSnapshot, ServerStatus};
 
 use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};
 use mera_app_host::WorkspaceHost;
@@ -65,6 +67,7 @@ pub enum Event {
     Conversations(Vec<Conversation>, Option<String>),
     History(History),
     Controls(SessionControls),
+    Runtime(RuntimeSnapshot),
     Usage(u64, u64),
     Context(&'static str),
     Text(String),
