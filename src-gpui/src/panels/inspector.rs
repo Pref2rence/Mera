@@ -14,7 +14,7 @@ use mera_core::model::BoardItemId;
 
 use crate::panels::WhenBg as _;
 use crate::state::{BoardStore, note_preview};
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_MD, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_MD, RADIUS_SHELL_INNER, RADIUS_SM, RADIUS_XS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InspectorTab {
@@ -572,6 +572,7 @@ impl Render for InspectorPanel {
             .id("inspector-drawer-inner")
             .track_focus(&self.focus_handle)
             .size_full()
+            .rounded(px(RADIUS_SHELL_INNER))
             .bg(palette.surface)
             .flex()
             .flex_col()

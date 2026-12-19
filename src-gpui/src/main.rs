@@ -35,8 +35,8 @@ use crate::prefs::{
 };
 use crate::state::BoardStore;
 use crate::theme::{
-    INSPECTOR_WIDTH, MeraPalette, RADIUS_SHELL, RADIUS_SM, RADIUS_XS, ShellRoute, TOPBAR_HEIGHT,
-    toggle_theme,
+    INSPECTOR_WIDTH, MeraPalette, RADIUS_SHELL, RADIUS_SHELL_INNER, RADIUS_SM, RADIUS_XS,
+    ShellRoute, TOPBAR_HEIGHT, toggle_theme,
 };
 use mera_agent_adapter::acp::Phase;
 
@@ -526,6 +526,7 @@ impl MeraWorkbench {
             .h(px(TOPBAR_HEIGHT))
             .w_full()
             .flex_shrink_0()
+            .rounded_t(px(RADIUS_SHELL_INNER))
             .bg(palette.surface)
             .border_b_1()
             .border_color(palette.hair_soft)
@@ -754,6 +755,7 @@ impl MeraWorkbench {
                         div()
                             .h(px(TOPBAR_HEIGHT))
                             .flex_shrink_0()
+                            .rounded_t(px(RADIUS_SHELL_INNER))
                             .px_4()
                             .bg(palette.surface)
                             .border_b_1()
@@ -830,10 +832,17 @@ impl MeraWorkbench {
                                     .child(Icon::new(IconName::X).size(px(15.))),
                             ),
                     )
-                    .child(div().flex_1().min_h_0().child(match &self.agent_settings {
-                        Some(panel) => panel.clone().into_any_element(),
-                        None => self.settings.clone().into_any_element(),
-                    })),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .rounded_b(px(RADIUS_SHELL_INNER))
+                            .overflow_hidden()
+                            .child(match &self.agent_settings {
+                                Some(panel) => panel.clone().into_any_element(),
+                                None => self.settings.clone().into_any_element(),
+                            }),
+                    ),
             )
             .into_any_element()
     }
@@ -978,6 +987,7 @@ impl Render for MeraWorkbench {
                                     .flex()
                                     .flex_col()
                                     .overflow_hidden()
+                                    .rounded_b(px(RADIUS_SHELL_INNER))
                                     .when(agent_focus, |el| {
                                         el.bg(palette.surface).child(
                                             div()
@@ -1029,6 +1039,7 @@ impl Render for MeraWorkbench {
                                                                 .h(px(14.))
                                                                 .w_full()
                                                                 .flex_shrink_0()
+                                                                .rounded_t(px(RADIUS_SHELL_INNER))
                                                                 .cursor_grab()
                                                                 .bg(palette.ground)
                                                                 .border_b_1()
@@ -1072,6 +1083,8 @@ impl Render for MeraWorkbench {
                                                             div()
                                                                 .flex_1()
                                                                 .min_h_0()
+                                                                .rounded_b(px(RADIUS_SHELL_INNER))
+                                                                .overflow_hidden()
                                                                 .child(self.agent.clone()),
                                                         )
                                                         .child(
@@ -1159,7 +1172,13 @@ impl Render for MeraWorkbench {
                                                             MouseButton::Left,
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
-                                                        .child(self.inspector.clone()),
+                                                        .child(
+                                                            div()
+                                                                .size_full()
+                                                                .rounded(px(RADIUS_SHELL_INNER))
+                                                                .overflow_hidden()
+                                                                .child(self.inspector.clone()),
+                                                        ),
                                                 )
                                             },
                                         )
@@ -1214,7 +1233,13 @@ impl Render for MeraWorkbench {
                                 .border_color(palette.hair)
                                 .shadow_md()
                                 .overflow_hidden()
-                                .child(self.agent.clone()),
+                                .child(
+                                    div()
+                                        .size_full()
+                                        .rounded(px(RADIUS_SHELL_INNER))
+                                        .overflow_hidden()
+                                        .child(self.agent.clone()),
+                                ),
                         ),
                 )
             })

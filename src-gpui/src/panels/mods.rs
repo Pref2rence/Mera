@@ -670,6 +670,7 @@ impl Render for ModsPanel {
         div()
             .id("mods-panel-scroll")
             .size_full()
+            .rounded_b(px(crate::theme::RADIUS_SHELL_INNER))
             .bg(palette.ground)
             .overflow_y_scrollbar()
             .text_color(palette.fg)

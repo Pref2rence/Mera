@@ -24,7 +24,7 @@ use crate::panels::WhenBg as _;
 use crate::state::{BoardStore, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{
     CANVAS_GRID_SPACING, FONT_SIZE_CAPTION, FONT_SIZE_UI, INSPECTOR_WIDTH, MeraPalette, RADIUS_LG,
-    RADIUS_MD, RADIUS_SM, RADIUS_XS, ShellRoute,
+    RADIUS_MD, RADIUS_SHELL_INNER, RADIUS_SM, RADIUS_XS, ShellRoute,
 };
 use crate::thumbnails::{
     AssetLookupState, AssetRegistry, BoundedImageCache, CollectionLookupState,
@@ -2172,14 +2172,27 @@ impl Render for BoardCanvasPanel {
                 let dot_sz = (1.8 * viewport.zoom).clamp(1.2, 2.6);
 
                 let mut y = start_y;
+                let corner = RADIUS_SHELL_INNER;
                 while y < bh {
                     let mut x = start_x;
                     while x < bw {
-                        let dot_bounds = Bounds::new(
-                            point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
-                            size(px(dot_sz), px(dot_sz)),
-                        );
-                        window.paint_quad(fill(dot_bounds, dot_color));
+                        let in_bottom_left = x < corner && y > bh - corner && {
+                            let dx = corner - x;
+                            let dy = y - (bh - corner);
+                            dx * dx + dy * dy > corner * corner
+                        };
+                        let in_bottom_right = x > bw - corner && y > bh - corner && {
+                            let dx = x - (bw - corner);
+                            let dy = y - (bh - corner);
+                            dx * dx + dy * dy > corner * corner
+                        };
+                        if !in_bottom_left && !in_bottom_right {
+                            let dot_bounds = Bounds::new(
+                                point(bounds.origin.x + px(x), bounds.origin.y + px(y)),
+                                size(px(dot_sz), px(dot_sz)),
+                            );
+                            window.paint_quad(fill(dot_bounds, dot_color));
+                        }
                         x += screen_step;
                     }
                     y += screen_step;
@@ -2218,6 +2231,7 @@ impl Render for BoardCanvasPanel {
             .relative()
             .size_full()
             .overflow_hidden()
+            .rounded_b(px(RADIUS_SHELL_INNER))
             .bg(palette.ground)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))

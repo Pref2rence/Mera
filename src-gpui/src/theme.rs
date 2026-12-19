@@ -8,6 +8,7 @@ pub const RADIUS_SM: f32 = 8.0;
 pub const RADIUS_MD: f32 = 10.0;
 pub const RADIUS_LG: f32 = 12.0;
 pub const RADIUS_SHELL: f32 = 14.0;
+pub const RADIUS_SHELL_INNER: f32 = RADIUS_SHELL - 1.0;
 #[allow(dead_code)]
 pub const RADIUS_XL: f32 = 16.0;
 

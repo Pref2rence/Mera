@@ -131,6 +131,7 @@ impl Render for ProjectsPanel {
 
         div()
             .size_full()
+            .rounded_b(px(crate::theme::RADIUS_SHELL_INNER))
             .bg(palette.ground)
             .flex()
             .flex_col()

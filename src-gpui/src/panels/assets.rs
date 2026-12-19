@@ -279,6 +279,7 @@ impl Render for AssetsPanel {
 
         div()
             .size_full()
+            .rounded_b(px(crate::theme::RADIUS_SHELL_INNER))
             .bg(palette.ground)
             .px(px(28.))
             .py(px(20.))
