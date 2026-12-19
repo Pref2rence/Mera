@@ -97,6 +97,13 @@ impl AgentPanel {
             let epoch = store.read(cx).project_epoch();
             if epoch != this.epoch {
                 this.epoch = epoch;
+                store
+                    .read(cx)
+                    .bridge()
+                    .desktop_host()
+                    .workspace_arc()
+                    .task_service()
+                    .revoke_command_scope();
                 this.jobs = Default::default();
                 this.load_project_timeline(cx);
                 this.input
@@ -311,6 +318,13 @@ impl AgentPanel {
     }
 
     fn changed_scope(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        self.store
+            .read(cx)
+            .bridge()
+            .desktop_host()
+            .workspace_arc()
+            .task_service()
+            .revoke_command_scope();
         if !self.running {
             self.store.read(cx).bridge().disconnect_agent();
         }
@@ -585,6 +599,7 @@ impl AgentPanel {
                                 panel.elicitation = Some(PendingElicitation::new(form, decision));
                             }
                             Event::Finished(result) => {
+                                panel.refresh_open_jobs(cx);
                                 panel.timeline.end_streams();
                                 panel.persist_timeline(cx);
                                 panel.status = result.unwrap_or_else(|e| e).into();

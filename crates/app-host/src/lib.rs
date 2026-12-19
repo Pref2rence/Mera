@@ -27,6 +27,7 @@ pub mod file_history;
 pub mod library_ops;
 pub mod library_service;
 pub mod mod_manager;
+pub mod offline;
 pub mod operation_policy;
 pub mod operation_service;
 pub mod project_ops;

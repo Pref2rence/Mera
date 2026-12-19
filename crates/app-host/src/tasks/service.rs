@@ -32,6 +32,7 @@ pub struct TaskService {
     workers: Mutex<BTreeMap<ProjectId, Worker>>,
     slots: Arc<Semaphore>,
     closed: CancelToken,
+    approvals: std::sync::Mutex<tokio_util::sync::CancellationToken>,
 }
 
 impl TaskService {
@@ -42,7 +43,18 @@ impl TaskService {
             workers: Default::default(),
             slots: Arc::new(Semaphore::new(2)),
             closed: CancelToken::new(),
+            approvals: Default::default(),
         }
+    }
+
+    pub fn command_scope(&self) -> tokio_util::sync::CancellationToken {
+        self.approvals
+            .lock()
+            .expect("command approvals")
+            .child_token()
+    }
+    pub fn revoke_command_scope(&self) {
+        std::mem::take(&mut *self.approvals.lock().expect("command approvals")).cancel();
     }
 
     pub async fn submit(
@@ -51,8 +63,21 @@ impl TaskService {
         actor: CommandActor,
         kind: TaskKind,
     ) -> AppHostResult<TaskRecord> {
-        self.call(project, |reply| Message::Submit(actor, kind, reply))
+        self.call(project, |reply| Message::Submit(actor, kind, None, reply))
             .await
+    }
+
+    /// Consumes an in-memory approval. No script or sandbox authority is journaled.
+    pub async fn submit_approved(
+        &self,
+        actor: CommandActor,
+        grant: crate::offline::ApprovedCommand,
+    ) -> AppHostResult<TaskRecord> {
+        let project = grant.project.clone();
+        self.call(&project, |reply| {
+            Message::Submit(actor, TaskKind::OfflineShell, Some(Box::new(grant)), reply)
+        })
+        .await
     }
 
     pub async fn list(&self, project: &ProjectId) -> AppHostResult<Vec<TaskRecord>> {

@@ -133,10 +133,16 @@ File changes are outside canvas undo.
 MCP tool. Review every command and its working directory before granting
 one run. Mera runs `/bin/sh -c` in a separate offline Seatbelt process with
 a cleared environment, system tools and a disposable writable `$TMPDIR`.
-The agent's own `run_command` remains disabled. Command output goes to the
+The agent's own `run_command` remains disabled. Foreground output goes to the
 model and can include sensitive workspace files. Only run trusted commands.
-Use short foreground jobs. Limits are 768 command bytes, 15 seconds and
-16 KiB each for stdout and stderr. Background jobs are unsupported.
+Foreground execution is the default. For a background check, ask TARS to use
+`background: true`. The approval prompt explicitly identifies background
+execution. Mera returns a task ID and discards stdout and stderr. Check
+**Tasks** for completion or cancellation. Changing the project or access
+scope revokes command grants and can interrupt a running command. Closing
+Mera interrupts execution. Restarting never replays a command.
+Both modes limit scripts to 768 bytes, runtime to 15 seconds and captured
+stdout and stderr to 16 KiB each.
 The manual MCP server does not offer this tool.
 
 Canvas operations still require MCP approval in all modes. TARS
@@ -192,7 +198,8 @@ ACP connections. In the GPUI TARS panel, open **Tasks** and choose
 **Summarize board**. The drawer refreshes while work is pending and lets
 you cancel unfinished jobs. Reopen it or choose **Refresh** to reload
 project history. The TARS background count is a separate last reported
-value. MCP submission and background shell execution remain unavailable.
+value. Only the hosted Shell tool can submit approved background commands.
+The project journal stores status without command text, output or credentials.
 
 Each project has a single FIFO worker and a single writer for
 `projects/<id>/tasks.json`. A workspace runs at most two jobs at once.

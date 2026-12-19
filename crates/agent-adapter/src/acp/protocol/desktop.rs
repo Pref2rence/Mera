@@ -128,6 +128,7 @@ impl Live {
         tx: &mpsc::Sender<Event>,
     ) -> Result<Self> {
         let folders = gate.folders().await?;
+        let approvals = gate.workspace().task_service().command_scope();
         let data = gate.workspace().config().paths().base_path().to_path_buf();
         if !cfg!(target_os = "macos") {
             return Err("Hosted TARS requires macOS Seatbelt port isolation");
@@ -175,7 +176,8 @@ impl Live {
                 return Err(error);
             }
         };
-        if let Some(scope) = launch.commands.clone() {
+        if let Some(mut scope) = launch.commands.clone() {
+            scope.approvals = approvals;
             let _ = gate.commands.set(scope);
         }
         let client = Client {

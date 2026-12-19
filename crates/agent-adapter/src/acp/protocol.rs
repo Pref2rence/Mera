@@ -217,8 +217,13 @@ impl Client {
                 {
                     return Ok(cancelled);
                 }
+                let effect = if args["background"] == true {
+                    "Background task in Mera. Continues after this turn. Only the task ID goes to the model."
+                } else {
+                    "Output goes to the model."
+                };
                 format!(
-                    "Offline shell · {:?}\nRead-only files. Output goes to the model.\n{args:#}",
+                    "Offline shell · {:?}\nRead-only files. {effect}\n{args:#}",
                     self.launch.cwd
                 )
             }

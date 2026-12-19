@@ -292,3 +292,90 @@ async fn moved_project_is_not_recreated_or_written_through_a_link() {
     assert!(!path.exists());
     host.shutdown().await;
 }
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn approved_shell_is_one_use_and_never_replayed() {
+    use crate::offline::{ApprovedCommand, OfflineRoot};
+    let root = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let host = open(root.path()).await;
+    let project = ProjectId::new("default");
+    let folder = host
+        .project_service()
+        .add_folder(&project, cwd.path())
+        .await
+        .unwrap();
+    let service = host.task_service();
+    let grant = |script: &str| {
+        ApprovedCommand::new(
+            project.clone(),
+            OfflineRoot::new(cwd.path().canonicalize().unwrap(), vec![]).unwrap(),
+            vec![folder.clone()],
+            script.to_owned(),
+            service.command_scope(),
+        )
+        .unwrap()
+    };
+    assert!(
+        service
+            .submit(&project, actor(), TaskKind::OfflineShell)
+            .await
+            .is_err()
+    );
+    let task = service
+        .submit_approved(actor(), grant("echo private-marker"))
+        .await
+        .unwrap();
+    wait(&host, &task, TaskState::Completed).await;
+    let sleeping = service
+        .submit_approved(actor(), grant("sleep 12"))
+        .await
+        .unwrap();
+    wait(&host, &sleeping, TaskState::Running).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let queued = service
+        .submit_approved(actor(), grant("echo private-marker"))
+        .await
+        .unwrap();
+    let path = host
+        .project_service()
+        .project_dir(&project)
+        .join("tasks.json");
+    let crash = fs::read_to_string(&path).unwrap();
+    assert!(!crash.contains("private-marker"));
+    assert!(!crash.contains("sleep 12"));
+    assert_eq!(
+        service.cancel(&project, &queued.id).await.unwrap().state,
+        TaskState::Cancelled
+    );
+    let stopped = tokio::time::timeout(
+        Duration::from_secs(4),
+        service.cancel(&project, &sleeping.id),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(stopped.state, TaskState::Cancelled);
+    let blocker = service
+        .submit(&project, actor(), TaskKind::Wait)
+        .await
+        .unwrap();
+    let stale = service
+        .submit_approved(actor(), grant("true"))
+        .await
+        .unwrap();
+    service.revoke_command_scope();
+    service.cancel(&project, &blocker.id).await.unwrap();
+    assert_eq!(
+        wait(&host, &stale, TaskState::Failed).await.failure,
+        Some(TaskFailure::ApprovalExpired)
+    );
+    host.shutdown().await;
+    fs::write(path, crash).unwrap();
+    let restored = open(root.path()).await;
+    let rows = restored.task_service().list(&project).await.unwrap();
+    assert_eq!(rows[1].failure, Some(TaskFailure::Interrupted));
+    assert_eq!(rows[2].failure, Some(TaskFailure::ApprovalExpired));
+    restored.shutdown().await;
+}

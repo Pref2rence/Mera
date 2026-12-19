@@ -18,6 +18,12 @@ enum Action {
 }
 
 impl AgentPanel {
+    pub(super) fn refresh_open_jobs(&mut self, cx: &mut Context<Self>) {
+        if self.jobs.open {
+            self.update_jobs(Action::List, cx);
+        }
+    }
+
     pub(super) fn toggle_jobs(&mut self, cx: &mut Context<Self>) {
         self.jobs.open = !self.jobs.open;
         if self.jobs.open {
@@ -150,7 +156,11 @@ impl AgentPanel {
                                     .flex()
                                     .flex_col()
                                     .child(format!(
-                                        "Board summary · {:?} · {:?}",
+                                        "{} · {:?} · {:?}",
+                                        match row.kind {
+                                            TaskKind::BoardSummary => "Board summary",
+                                            TaskKind::OfflineShell => "Offline shell",
+                                        },
                                         row.actor.kind(),
                                         row.state
                                     ))
@@ -180,6 +190,7 @@ fn detail(row: &TaskRecord) -> String {
         (Some(TaskResult::BoardSummary { version, items }), _) => {
             format!("{items} items · v{version} · {elapsed} ms")
         }
+        (Some(TaskResult::OfflineShell), _) => format!("Exit 0 · {elapsed} ms"),
         (_, Some(error)) => format!("{error:?} · {elapsed} ms"),
         _ => format!("{elapsed} ms to last update"),
     }

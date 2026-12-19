@@ -32,11 +32,13 @@ toml = { workspace = true }
 tracing = { workspace = true }
 trash = { workspace = true }
 
+tempfile = { workspace = true }
+tokio-util = { workspace = true }
+
 [dev-dependencies]
 flate2 = { workspace = true }
 mod-sdk = { path = "../mod-sdk", features = ["testing"] }
 tar = { workspace = true }
-tempfile = { workspace = true }
 text-mod = { path = "../../mods/text" }
 tokio = { workspace = true, features = ["macros", "net", "rt", "rt-multi-thread"] }
 zip = { workspace = true }

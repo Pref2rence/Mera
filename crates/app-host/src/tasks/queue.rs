@@ -25,7 +25,12 @@ const LIMIT: usize = 256;
 
 type Reply<T> = oneshot::Sender<AppHostResult<T>>;
 pub(super) enum Message {
-    Submit(CommandActor, TaskKind, Reply<TaskRecord>),
+    Submit(
+        CommandActor,
+        TaskKind,
+        Option<Box<crate::offline::ApprovedCommand>>,
+        Reply<TaskRecord>,
+    ),
     Get(String, Reply<TaskRecord>),
     Cancel(String, Reply<TaskRecord>),
     List(Reply<Vec<TaskRecord>>),
@@ -45,6 +50,7 @@ pub(super) struct Queue {
     project: ProjectId,
     path: PathBuf,
     journal: Journal,
+    grants: std::collections::HashMap<String, Box<crate::offline::ApprovedCommand>>,
 }
 
 fn error(path: &Path, message: &str) -> AppHostError {
@@ -186,6 +192,7 @@ impl Queue {
             project: project.clone(),
             path,
             journal,
+            grants: Default::default(),
         })
     }
 
@@ -223,6 +230,7 @@ impl Queue {
                 };
                 let changed = !row.state.is_terminal();
                 if changed {
+                    self.grants.remove(&id);
                     row.state = TaskState::Cancelled;
                     row.updated_ms = now();
                 }
@@ -232,7 +240,11 @@ impl Queue {
                 }
                 let _ = reply.send(Ok(result));
             }
-            Message::Submit(actor, kind, reply) => {
+            Message::Submit(actor, kind, grant, reply) => {
+                if (kind == TaskKind::OfflineShell) != grant.is_some() {
+                    let _ = reply.send(Err(error(&self.path, "missing command approval")));
+                    return Ok(());
+                }
                 if !valid_actor(&actor) {
                     let _ = reply.send(Err(error(&self.path, "invalid task actor")));
                     return Ok(());
@@ -261,6 +273,9 @@ impl Queue {
                     result: None,
                     failure: None,
                 };
+                if let Some(grant) = grant {
+                    self.grants.insert(row.id.clone(), grant);
+                }
                 rows.push(row.clone());
                 self.save().await?;
                 let _ = reply.send(Ok(row));
@@ -292,7 +307,12 @@ impl Queue {
         // when the client that opened the queue has already disconnected.
         let mut recovered = false;
         for record in &mut self.journal.records {
-            if record.state == TaskState::Running {
+            if record.state == TaskState::Queued && record.kind == TaskKind::OfflineShell {
+                record.state = TaskState::Failed;
+                record.failure = Some(TaskFailure::ApprovalExpired);
+                record.updated_ms = now();
+                recovered = true;
+            } else if record.state == TaskState::Running {
                 record.state = TaskState::Failed;
                 record.failure = Some(TaskFailure::Interrupted);
                 record.updated_ms = now();
@@ -339,20 +359,51 @@ impl Queue {
             row.updated_ms = now();
             let task = row.clone();
             self.save().await?;
-            let execution = execute(boards, &task);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let grant = self.grants.remove(&task.id);
+            let project_path = self.path.with_file_name("project.json");
+            let execution = async {
+                if let Some(grant) = grant {
+                    grant.run(&project_path, cancel.clone()).await
+                } else {
+                    execute(boards, &task).await
+                }
+            };
             tokio::pin!(execution);
             loop {
-                let outcome = tokio::select! {
+                // Await supervisor cleanup before acknowledging cancellation or
+                // releasing the project lock. Board reads can simply be dropped.
+                let event = tokio::select! {
                     biased;
-                    _ = stop.cancelled() => Err(TaskFailure::Interrupted),
-                    result = &mut execution => result,
-                    msg = rx.recv() => {
-                        if let Some(msg) = msg {
-                            self.handle(msg).await?;
-                            if self.journal.records.iter().any(|r| r.id == task.id && r.state == TaskState::Cancelled) {
-                                break;
+                    _ = stop.cancelled() => None,
+                    result = &mut execution => Some(Ok(result)),
+                    message = rx.recv() => message.map(Err),
+                };
+                let outcome = match event {
+                    Some(Ok(result)) => result,
+                    Some(Err(message)) => {
+                        let cancelling =
+                            matches!(&message, Message::Cancel(id, _) if *id == task.id);
+                        if cancelling && task.kind == TaskKind::OfflineShell {
+                            cancel.cancel();
+                            let _ = execution.as_mut().await;
+                        }
+                        if let Err(error) = self.handle(message).await {
+                            if !cancelling && task.kind == TaskKind::OfflineShell {
+                                cancel.cancel();
+                                let _ = execution.as_mut().await;
                             }
-                            continue
+                            return Err(error);
+                        }
+                        if cancelling {
+                            break;
+                        }
+                        continue;
+                    }
+                    None => {
+                        if task.kind == TaskKind::OfflineShell {
+                            cancel.cancel();
+                            let _ = execution.as_mut().await;
                         }
                         Err(TaskFailure::Interrupted)
                     }
@@ -388,6 +439,7 @@ impl Queue {
 // execution future cancels them without leaving a detached process behind.
 async fn execute(boards: &BoardService, task: &TaskRecord) -> Result<TaskResult, TaskFailure> {
     match task.kind {
+        TaskKind::OfflineShell => Err(TaskFailure::ApprovalExpired),
         #[cfg(test)]
         TaskKind::Wait => std::future::pending().await,
         TaskKind::BoardSummary => {

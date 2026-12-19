@@ -233,9 +233,11 @@ pub(super) async fn prepare(
             policy.deny_paths.push(other.path().into());
         }
     }
-    let commands = (s.access == Access::Commands).then(|| {
-        super::CommandScope::new(cwd.clone(), folders, policy.deny_paths.clone(), home, stop)
-    });
+    let commands = (s.access == Access::Commands)
+        .then(|| {
+            super::CommandScope::new(cwd.clone(), folders, policy.deny_paths.clone(), home, stop)
+        })
+        .transpose()?;
     if s.access != Access::Edit {
         policy.read_only_paths.append(&mut policy.read_write_paths);
     }

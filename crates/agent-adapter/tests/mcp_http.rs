@@ -935,7 +935,7 @@ async fn hosted_tars() {
                 }
                 let msgs = req["messages"].as_array().unwrap();
                 let last = msgs.last().unwrap();
-                let shell=msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="shell probe";
+                let probe=&msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]; let shell=probe=="shell probe" || probe=="background probe";
                 let edit = msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="edit probe";
                 let (delta, reason) = if edit && last["role"]=="tool" && msgs[msgs.len()-2]["tool_calls"][0]["function"]["name"]=="read_file" {
                     let args=json!({"path":"created.txt","edits":[{"old_text":"accepted","new_text":"updated"}]});
@@ -961,6 +961,7 @@ async fn hosted_tars() {
                     let tools = req["tools"].as_array().unwrap();
                     assert!(tools.iter().any(|t| t["function"]["name"] == name));
                     let args = match remove {
+                        _ if probe=="background probe"=>json!({"command":"cat created.txt","background":true}),
                         _ if shell=>json!({"command":"cat created.txt"}),
                         _ if name=="read_file"=>json!({"path":"created.txt"}),
                         _ if name=="write_file"=>json!({"path":"created.txt","content":"accepted"}),
@@ -1014,7 +1015,12 @@ endpoint="http://{addr}/chat"
         .write_all(b"version=1\n[credentials.test]\napi_key='fake-test-only'\n")
         .unwrap();
     let settings = Settings {
-        folder: None,
+        folder: host
+            .project_service()
+            .folders(&project)
+            .await
+            .unwrap()
+            .pop(),
         access: Access::Read,
         app_data: h.base.clone(),
         binary: std::env::var_os("MERA_TARS_BIN").unwrap().into(),
@@ -1581,12 +1587,17 @@ endpoint="http://{addr}/chat"
     );
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 4);
     selected.access = Access::Commands;
-    for allow in [false, true] {
+    for (background, allow) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut turn = Turn::start(
             h.host.clone(),
             project.clone(),
             selected.clone(),
-            "shell probe".into(),
+            if background {
+                "background probe"
+            } else {
+                "shell probe"
+            }
+            .into(),
             Default::default(),
         );
         let mut reply = String::new();
@@ -1597,6 +1608,7 @@ endpoint="http://{addr}/chat"
                     assert!(
                         !asked
                             && preview.contains("Offline shell")
+                            && preview.contains("Background task") == background
                             && preview.contains("cat created.txt"),
                         "{preview}"
                     );
@@ -1612,7 +1624,14 @@ endpoint="http://{addr}/chat"
             }
         }
         assert!(asked);
-        assert_eq!(reply.contains("updated"), allow, "{reply}");
+        assert_eq!(reply.contains("updated"), allow && !background, "{reply}");
+        if background {
+            let rows = host.task_service().list(&project).await.unwrap();
+            assert_eq!(rows.len(), usize::from(allow));
+            if allow {
+                assert!(reply.contains(&rows[0].id), "{reply}");
+            }
+        }
     }
     let stale = selected.folder.take().unwrap();
     selected.folder = Some(mera_core::project::WorkspaceFolder::new(

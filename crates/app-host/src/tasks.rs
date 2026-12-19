@@ -15,12 +15,14 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskKind {
     BoardSummary,
+    OfflineShell,
     #[cfg(test)]
     Wait,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskResult {
+    OfflineShell,
     BoardSummary {
         version: DocumentVersion,
         items: usize,
@@ -31,6 +33,9 @@ pub enum TaskResult {
 pub enum TaskFailure {
     Interrupted,
     BoardUnavailable,
+    ApprovalExpired,
+    CommandFailed,
+    TimedOut,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
