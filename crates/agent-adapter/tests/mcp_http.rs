@@ -1021,6 +1021,9 @@ endpoint="http://{addr}/chat"
         home: home.path().into(),
     };
     let desktop = mera_agent_adapter::acp::Desktop::default();
+    use mera_agent_adapter::acp::Phase;
+    let activity = desktop.activity();
+    assert_eq!(activity.borrow().phase, Phase::Disconnected);
     let mut pid = None;
     let mut saved = None;
     for i in 0..4 {
@@ -1062,6 +1065,13 @@ endpoint="http://{addr}/chat"
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Tool(s) => println!("tool {s}"),
                 Event::Approval { preview, decision } => {
+                    {
+                        let state = activity.borrow();
+                        assert_eq!(state.phase, Phase::Running);
+                        assert_eq!(state.background, Some(0));
+                        assert_eq!(state.tools.len(), 1);
+                        assert!(state.tools[0].title.contains("board__"));
+                    }
                     let expected = if i == 3 {
                         "board__remove_items"
                     } else {
@@ -1084,6 +1094,16 @@ endpoint="http://{addr}/chat"
             fs::read_to_string(stores[0].as_ref().unwrap().path().join("mera-session")).unwrap();
         assert_eq!(saved.get_or_insert(id.clone()), &id);
         assert_eq!(asked, i != 2);
+        assert_eq!(
+            activity.borrow().phase,
+            if i == 2 {
+                Phase::Disconnected
+            } else {
+                Phase::Idle
+            }
+        );
+        assert!(activity.borrow().tools.is_empty());
+        assert_eq!(activity.borrow().background, None);
         let current = desktop.idle_process_id();
         match i {
             0 => pid = Some(current.expect("parked process")),
@@ -1154,6 +1174,7 @@ endpoint="http://{addr}/chat"
         .await
         .expect("idle proxy released");
         assert!(short.idle_process_id().is_none());
+        assert_eq!(short.activity().borrow().phase, Phase::Disconnected);
     }
     let browse = |action| {
         let mut turn = Turn::request(

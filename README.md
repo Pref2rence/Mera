@@ -115,6 +115,14 @@ fresh process on the next request. Cancellation or failure retires the
 connection. Mera never automatically resends an interrupted prompt.
 **Edit**, **Shell** and agents without the extension use one process per request.
 
+The TARS panel shows the ACP process state separately from the last turn
+result. **Disconnect** releases the idle process without deleting the chat.
+During a prompt, the panel tracks pending and running tools by call ID,
+plus completed and failed counts. It tracks up to 32 simultaneous calls.
+When both sides negotiate `tars.dev/sessionActivity`, the background count
+updates during prompts at 500 ms sampling intervals. Short tasks can be
+missed. The last session snapshot remains available under **Session**.
+
 Each turn uses one selected folder. **Read only** allows `read_file`.
 **Edit** grants the trusted TARS process OS write access to that
 folder and enables `write_file` and `edit_file` in ask mode. Review the

@@ -11,6 +11,7 @@ type Slot = Arc<tokio::sync::Mutex<Option<Live>>>;
 const MAX_IDLE: Duration = Duration::from_secs(120);
 
 pub struct Desktop {
+    reporter: activity::Reporter,
     idle_timeout: Duration,
     slot: Slot,
     generation: Mutex<CancellationToken>,
@@ -32,10 +33,15 @@ impl Desktop {
     /// Shorter leases are supported, including zero for a one-shot connection.
     pub fn with_idle_timeout(timeout: Duration) -> Self {
         Self {
+            reporter: Default::default(),
             slot: Default::default(),
             generation: Default::default(),
             idle_timeout: timeout.min(MAX_IDLE),
         }
+    }
+
+    pub fn activity(&self) -> tokio::sync::watch::Receiver<Activity> {
+        self.reporter.subscribe()
     }
 
     /// Retire the idle process or prevent the current request from keeping it.
@@ -72,6 +78,7 @@ impl Desktop {
         let generation = self.generation.lock().unwrap().clone();
         let cancel = stop.clone();
         let lease = Lease {
+            reporter: self.reporter.clone(),
             generation,
             timeout: self.idle_timeout,
         };
@@ -96,6 +103,7 @@ impl Desktop {
 }
 
 struct Lease {
+    reporter: activity::Reporter,
     generation: CancellationToken,
     timeout: Duration,
 }
@@ -116,7 +124,7 @@ impl Live {
     async fn start(
         gate: Arc<Gate>,
         settings: Settings,
-        generation: CancellationToken,
+        lease: Lease,
         tx: &mpsc::Sender<Event>,
     ) -> Result<Self> {
         let folders = gate.folders().await?;
@@ -179,6 +187,8 @@ impl Live {
             secret: token,
             session: None,
             replay: Default::default(),
+            reporter: lease.reporter,
+            activity: false,
             runtime: false,
             usage: None,
         };
@@ -189,7 +199,7 @@ impl Live {
             registry,
             settings,
             library,
-            generation,
+            generation: lease.generation,
             idle: Default::default(),
             next_id: 10,
         })
@@ -206,6 +216,7 @@ impl Live {
 
     async fn close(mut self) -> Result<()> {
         let mut c = self.client;
+        c.reporter.phase(Phase::Closing);
         c.gate.stop.cancel();
         self.registry.revoke(&c.secret);
         drop(c.input);
@@ -217,6 +228,7 @@ impl Live {
         if let Some(a) = self.adapter {
             let _ = timeout(Duration::from_secs(2), a.shutdown()).await;
         }
+        c.reporter.phase(Phase::Disconnected);
         if matches!(exit, Ok(Ok(status)) if status.success()) {
             Ok(())
         } else {
@@ -241,6 +253,7 @@ impl Live {
         let Action::Prompt(prompt) = action else {
             return Ok("Ready");
         };
+        client.reporter.phase(Phase::Running);
         let prompt = self.library.expand_skill(prompt);
         let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
         self.next_id += 1;
@@ -288,13 +301,20 @@ async fn run(
     if !reuse && let Some(old) = previous.take() {
         old.close().await?;
     }
+    let idle_timeout = lease.timeout;
     let mut live = match previous {
         Some(mut live) => {
             live.client.tx = tx.clone();
             live
         }
         None if cancel.is_cancelled() => return Ok("Cancelled"),
-        None => Live::start(gate.clone(), settings, lease.generation, tx).await?,
+        None => {
+            let reporter = lease.reporter.clone();
+            reporter.phase(Phase::Connecting);
+            Live::start(gate.clone(), settings, lease, tx)
+                .await
+                .inspect_err(|_| reporter.phase(Phase::Disconnected))?
+        }
     };
     let folders = live.client.launch.folders.clone();
     let monitor = async {
@@ -331,18 +351,19 @@ async fn run(
         && timeout(Duration::from_secs(2), client.snapshot(live.next_id + 1))
             .await
             .unwrap_or(false)
-        && !lease.timeout.is_zero()
+        && !idle_timeout.is_zero()
         && !cancel.is_cancelled()
         && live.settings.access == Access::Read
         && !live.generation.is_cancelled()
     {
+        live.client.reporter.phase(Phase::Idle);
         live.next_id += 1;
         live.idle = CancellationToken::new();
         tokio::spawn(watch_idle(
             slot.clone(),
             live.idle.clone(),
             live.generation.clone(),
-            lease.timeout,
+            idle_timeout,
         ));
         *current = Some(live);
     } else {

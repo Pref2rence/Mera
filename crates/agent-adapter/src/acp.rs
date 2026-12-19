@@ -2,6 +2,8 @@
 //! Tool grants expire at every turn boundary.
 pub(crate) mod command;
 pub use command::Scope as CommandScope;
+mod activity;
+pub use activity::{ActiveTool, Activity, Phase};
 mod controls;
 pub use controls::{SessionControls, SessionOption};
 mod launch;

@@ -1063,6 +1063,12 @@ impl HostBridge {
         Ok(turn)
     }
 
+    pub fn agent_activity(
+        &self,
+    ) -> tokio::sync::watch::Receiver<mera_agent_adapter::acp::Activity> {
+        self.agent.activity()
+    }
+
     pub fn disconnect_agent(&self) {
         self.agent.disconnect();
     }

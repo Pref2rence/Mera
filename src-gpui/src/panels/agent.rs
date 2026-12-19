@@ -11,7 +11,7 @@ use gpui_kit::{
     PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
     Subscription, Window, div, px,
 };
-use mera_agent_adapter::acp::{Access, Action, Conversation, Event};
+use mera_agent_adapter::acp::{Access, Action, Activity, Conversation, Event, Phase};
 use mera_core::project::WorkspaceFolder;
 
 use tokio::sync::oneshot;
@@ -20,6 +20,7 @@ pub struct OpenAgentSettings;
 impl gpui_kit::EventEmitter<OpenAgentSettings> for AgentPanel {}
 
 pub struct AgentPanel {
+    activity: Activity,
     model: String,
     store: Entity<BoardStore>,
     input: Entity<InputState>,
@@ -69,7 +70,25 @@ impl AgentPanel {
                 cx.notify();
             }
         });
+        let mut updates = store.read(cx).bridge().agent_activity();
+        let activity = updates.borrow_and_update().clone();
+        cx.spawn(async move |this, cx| {
+            while updates.changed().await.is_ok() {
+                let activity = updates.borrow_and_update().clone();
+                if this
+                    .update(cx, |panel, cx| {
+                        panel.activity = activity;
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
         let mut panel = Self {
+            activity,
             model: Self::model_label(&store, cx),
             selected: None,
             loading: false,
@@ -420,6 +439,84 @@ impl AgentPanel {
         .detach()
     }
 
+    fn activity_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = MeraPalette::for_theme(cx.theme());
+        let a = &self.activity;
+        let (label, color) = match a.phase {
+            Phase::Connecting => ("Connecting…", p.fg2),
+            Phase::Running => ("Running", p.agent),
+            Phase::Idle => ("Connected · Idle", p.ok),
+            Phase::Closing => ("Disconnecting…", p.fg2),
+            Phase::Disconnected => ("Disconnected", p.fg3),
+        };
+        let live = self.running && a.phase == Phase::Running;
+        let head = div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_color(color).child(format!("●  {label}")))
+            .when(live, |row| {
+                row.when_some(a.background, |row, count| {
+                    row.child(format!("Background · {count}"))
+                })
+            })
+            .when(!self.running && a.phase == Phase::Idle, |row| {
+                row.justify_between().child(
+                    Button::new("tars-disconnect")
+                        .small()
+                        .label("Disconnect")
+                        .tooltip("Release the idle TARS process. The next message reconnects.")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.store.read(cx).bridge().disconnect_agent()
+                        })),
+                )
+            });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .text_color(p.fg2)
+            .child(head)
+            .when(
+                live && (!a.tools.is_empty() || a.completed + a.failed > 0),
+                |col| {
+                    let more = if a.truncated { " · Partial list" } else { "" };
+                    col.child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .rounded(px(RADIUS_SM))
+                            .bg(p.ground)
+                            .p_2()
+                            .child(format!(
+                                "Tools · {} active · {} done · {} failed{more}",
+                                a.tools.len(),
+                                a.completed,
+                                a.failed
+                            ))
+                            .when(!a.tools.is_empty(), |card| {
+                                card.child(
+                                    div()
+                                        .id("active-tars-tools")
+                                        .max_h(px(76.))
+                                        .overflow_y_scrollbar()
+                                        .children(a.tools.iter().map(|tool| {
+                                            let state =
+                                                if tool.running { "Running" } else { "Pending" };
+                                            div()
+                                                .truncate()
+                                                .text_color(p.fg)
+                                                .child(format!("{state}  ·  {}", tool.title))
+                                        })),
+                                )
+                            }),
+                    )
+                },
+            )
+    }
+
     fn session_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(state) = &self.session else {
             return div().when(self.selected.is_some() && !self.running, |el| {
@@ -740,6 +837,7 @@ impl Render for AgentPanel {
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(OpenAgentSettings))),
                     ),
             )
+            .child(self.activity_row(cx))
             .child(controls)
             .child(conversations)
             .when(!self.picker, |el| el.child(self.session_controls(cx)))

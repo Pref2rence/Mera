@@ -1,5 +1,6 @@
 mod desktop;
 mod sessions;
+use super::activity;
 use super::runtime::{KEY, RuntimeSnapshot};
 use super::{Action, Event, Gate, Result, launch::Launch};
 pub use desktop::Desktop;
@@ -26,6 +27,8 @@ struct Client {
     session: Option<String>,
     replay: sessions::Replay,
     runtime: bool,
+    reporter: activity::Reporter,
+    activity: bool,
     usage: Option<(u64, u64)>,
 }
 
@@ -98,6 +101,14 @@ impl Client {
                     json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
                 };
                 self.write(reply).await?;
+            } else if matching
+                && method == "session/prompt"
+                && self.activity
+                && name == "_tars/session/activity"
+            {
+                if let Some(count) = params["backgroundTasks"].as_u64() {
+                    self.reporter.background(count);
+                }
             } else if matching && name == "session/update" {
                 let u = &params["update"];
                 if u["sessionUpdate"] == "usage_update" {
@@ -117,6 +128,14 @@ impl Client {
                 if method == "session/load" {
                     self.replay.push(u);
                     continue;
+                }
+                if method == "session/prompt"
+                    && matches!(
+                        u["sessionUpdate"].as_str(),
+                        Some("tool_call" | "tool_call_update")
+                    )
+                {
+                    self.reporter.tool(u);
                 }
                 let event = match u["sessionUpdate"].as_str() {
                     Some("compaction_update") => match u["status"].as_str() {
@@ -262,7 +281,7 @@ impl Client {
             .rpc(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{"_meta":{(KEY):1},"session":{"compaction":{}}}}),
+                json!({"protocolVersion":1,"clientCapabilities":{"_meta":{(KEY):1,(activity::KEY):1},"session":{"compaction":{}}}}),
             )
             .await?;
         if init["protocolVersion"] != 1
@@ -270,6 +289,7 @@ impl Client {
         {
             return Err("Need TARS ACP v1 with HTTP MCP support");
         }
+        self.activity = init["agentCapabilities"]["_meta"][activity::KEY] == 1;
         self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
         if matches!(action, Action::Inspect) {
             let caps = &init["agentCapabilities"];
@@ -284,6 +304,9 @@ impl Client {
             }
             if self.runtime {
                 sessions.push("runtime snapshot");
+            }
+            if self.activity {
+                sessions.push("live activity");
             }
             let mut prompts = vec!["text"];
             for (name, label) in [
