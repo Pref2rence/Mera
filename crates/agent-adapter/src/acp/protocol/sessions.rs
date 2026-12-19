@@ -278,7 +278,10 @@ impl Client {
             _ => saved(&path)?,
         };
         let mut controls = None;
-        if matches!(action, Action::Prompt(_) | Action::Configure { .. }) {
+        if matches!(
+            action,
+            Action::Prompt(_) | Action::PromptWithAttachments { .. } | Action::Configure { .. }
+        ) {
             if let Action::Configure { session, .. } = action
                 && previous.as_ref() != Some(session)
             {

@@ -454,6 +454,49 @@ impl BoardCanvasPanel {
         cx.notify();
     }
 
+    pub fn focus_items(&mut self, ids: &[BoardItemId], cx: &mut Context<Self>) {
+        if ids.is_empty() {
+            return;
+        }
+        let target_set: BTreeSet<BoardItemId> = ids.iter().cloned().collect();
+        let matched: Vec<BoardItem> = self
+            .store
+            .read(cx)
+            .items()
+            .iter()
+            .filter(|item| target_set.contains(item.id()))
+            .cloned()
+            .collect();
+        if matched.is_empty() {
+            return;
+        }
+        self.pending_initial_fit = false;
+        let b = self.bounds_cell.get();
+        let view_w = f32::from(b.size.width);
+        let view_h = f32::from(b.size.height);
+        self.viewport.fit_items(&matched, view_w, view_h);
+        let primary = matched.first().map(|item| item.id().clone());
+        let selected: BTreeSet<BoardItemId> =
+            matched.iter().map(|item| item.id().clone()).collect();
+        self.store.update(cx, |store, cx| {
+            store.select_set(selected, primary, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn viewport_world_to_screen(&self, wx: f32, wy: f32) -> (f32, f32) {
+        self.viewport.world_to_screen(wx, wy)
+    }
+
+    pub fn viewport_screen_to_world(&self, sx: f32, sy: f32) -> (f32, f32) {
+        self.viewport.screen_to_world(sx, sy)
+    }
+
+    pub fn bounds_size(&self) -> (f32, f32) {
+        let b = self.bounds_cell.get();
+        (f32::from(b.size.width), f32::from(b.size.height))
+    }
+
     pub fn zoom_by_step(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.pending_initial_fit = false;
         let b = self.bounds_cell.get();

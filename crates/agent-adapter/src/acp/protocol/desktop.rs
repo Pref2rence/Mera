@@ -272,13 +272,16 @@ impl Live {
             .await
             .map_err(|_| "TARS startup timed out")??;
         }
-        let Action::Prompt(prompt) = action else {
-            return Ok("Ready");
+        let (prompt, attachments) = match action {
+            Action::Prompt(prompt) => (prompt, Vec::new()),
+            Action::PromptWithAttachments { text, attachments } => (text, attachments),
+            _ => return Ok("Ready"),
         };
         *client.gate.session.lock().map_err(|_| INVALID)? = client.session.clone();
         client.reporter.phase(Phase::Running);
         let prompt = self.library.expand_skill(prompt);
-        let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
+        let blocks = prompt::to_wire_blocks(prompt, attachments);
+        let params = json!({"sessionId":client.session,"prompt":blocks});
         self.next_id += 1;
         client.launch.proxy.enabled.store(true, Ordering::Release);
         let msg = client.rpc(self.next_id, "session/prompt", params).await?;
@@ -301,17 +304,21 @@ async fn run(
     tx: &mpsc::Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<&'static str> {
-    if let Action::Prompt(prompt) = &action
-        && (prompt.trim().is_empty() || prompt.len() > 65536)
-    {
-        return Err("Enter a prompt up to 64 KiB");
+    match &action {
+        Action::Prompt(text) => prompt::validate_prompt(text, &[])?,
+        Action::PromptWithAttachments { text, attachments } => {
+            prompt::validate_prompt(text, attachments)?
+        }
+        _ => {}
     }
     let mut current = slot.lock().await;
     let mut previous = current.take();
     let reuse = if let Some(live) = previous.as_mut() {
         live.idle.cancel();
-        matches!(action, Action::Prompt(_))
-            && live.settings == settings
+        matches!(
+            action,
+            Action::Prompt(_) | Action::PromptWithAttachments { .. }
+        ) && live.settings == settings
             && gate.active_project() == gate.project
             && live.client.gate.project == gate.project
             && live.client.gate.topic == gate.topic

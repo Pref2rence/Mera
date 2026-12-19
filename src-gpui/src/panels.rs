@@ -1,5 +1,7 @@
 mod agent;
-pub use agent::{AgentPanel, AgentSurfaceRequest, OpenAgentSettings};
+pub use agent::{
+    AgentPanel, AgentSurfaceRequest, LocateBoardItems, OpenAgentSettings, PinReplyToCanvas,
+};
 mod agent_settings;
 pub use agent_settings::AgentSettings;
 mod assets;

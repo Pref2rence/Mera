@@ -7,6 +7,12 @@ const PREFS_FILENAME: &str = "gpui-preferences.json";
 pub const DEFAULT_AGENT_DOCK_WIDTH: u16 = 400;
 pub const MIN_AGENT_DOCK_WIDTH: u16 = 380;
 pub const MAX_AGENT_DOCK_WIDTH: u16 = 480;
+pub const DEFAULT_AGENT_CARD_WIDTH: f32 = 380.0;
+pub const DEFAULT_AGENT_CARD_HEIGHT: f32 = 460.0;
+pub const MIN_AGENT_CARD_WIDTH: f32 = 320.0;
+pub const MAX_AGENT_CARD_WIDTH: f32 = 640.0;
+pub const MIN_AGENT_CARD_HEIGHT: f32 = 300.0;
+pub const MAX_AGENT_CARD_HEIGHT: f32 = 760.0;
 
 /// Persisted user preferences for the GPUI desktop shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,6 +40,7 @@ pub enum PersistedAgentSurface {
     #[default]
     Dock,
     Focus,
+    Card,
     Collapsed,
 }
 
@@ -162,6 +169,12 @@ mod tests {
         let loaded = load_preferences(&dir);
         assert_eq!(loaded.agent_surface, PersistedAgentSurface::Focus);
         assert_eq!(loaded.agent_dock_width, MAX_AGENT_DOCK_WIDTH);
+
+        save_agent_surface_preference(&dir, PersistedAgentSurface::Card).expect("save card");
+        assert_eq!(
+            load_preferences(&dir).agent_surface,
+            PersistedAgentSurface::Card
+        );
 
         save_agent_dock_width_preference(&dir, 120.0).expect("save clamped low");
         assert_eq!(

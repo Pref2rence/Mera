@@ -11,7 +11,7 @@ use crate::state::BoardStore;
 use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{Input, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
@@ -21,9 +21,11 @@ use gpui_kit::{
     Subscription, Window, div, px,
 };
 use mera_agent_adapter::acp::{
-    Access, Action, Activity, Conversation, ElicitationResponse, Event, NoticeSeverity, Phase,
-    RuntimeSnapshot, SessionControls, TimelineItem,
+    Access, Action, Activity, Conversation, ElicitationResponse, Event, MAX_ATTACHMENTS_PER_PROMPT,
+    MAX_IMAGE_BYTES, NoticeSeverity, Phase, PromptAttachment, RuntimeSnapshot, SessionControls,
+    TimelineItem, encode_image_attachment,
 };
+use mera_core::model::{BoardItemId, HistoryEntryId};
 use mera_core::project::WorkspaceFolder;
 use std::path::Path;
 use tokio::sync::oneshot;
@@ -34,14 +36,23 @@ impl gpui_kit::EventEmitter<OpenAgentSettings> for AgentPanel {}
 pub struct AgentSurfaceRequest(pub PersistedAgentSurface);
 impl gpui_kit::EventEmitter<AgentSurfaceRequest> for AgentPanel {}
 
+pub struct LocateBoardItems(pub Vec<BoardItemId>);
+impl gpui_kit::EventEmitter<LocateBoardItems> for AgentPanel {}
+
+pub struct PinReplyToCanvas(pub String);
+impl gpui_kit::EventEmitter<PinReplyToCanvas> for AgentPanel {}
+
 pub struct AgentPanel {
     jobs: tasks::Drawer,
     activity: Activity,
     model: String,
     store: Entity<BoardStore>,
-    input: Entity<InputState>,
+    input: Entity<TextareaState>,
     epoch: u64,
     surface: PersistedAgentSurface,
+    minibar_expanded: bool,
+    attachments: Vec<PromptAttachment>,
+    attach_selection: bool,
     selected: Option<WorkspaceFolder>,
     folders: Vec<WorkspaceFolder>,
     loading: bool,
@@ -73,8 +84,10 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Ask TARS about this canvas…"));
+        let input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder("Ask TARS about this canvas… (Cmd/Ctrl+Enter to send)")
+        });
         let epoch = store.read(cx).project_epoch();
         let (app_data, project_id) = {
             let s = store.read(cx);
@@ -89,7 +102,13 @@ impl AgentPanel {
             timeline.load(project_timeline.active_items.clone());
         }
         let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(event, InputEvent::PressEnter { .. }) {
+            if matches!(
+                event,
+                InputEvent::PressEnter {
+                    secondary: true,
+                    ..
+                }
+            ) {
                 this.send(window, cx);
             }
         });
@@ -109,6 +128,8 @@ impl AgentPanel {
                 this.refresh_jobs(cx);
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                this.attachments.clear();
+                this.attach_selection = false;
                 this.status = "Ready".into();
                 this.approval = None;
                 if let Some(mut form) = this.elicitation.take() {
@@ -156,6 +177,9 @@ impl AgentPanel {
             input,
             epoch,
             surface,
+            minibar_expanded: true,
+            attachments: Vec::new(),
+            attach_selection: false,
             running: false,
             status: "Ready".into(),
             timeline,
@@ -483,14 +507,131 @@ impl AgentPanel {
         .detach();
     }
 
+    fn build_selection_attachment(&self, cx: &Context<Self>) -> Option<PromptAttachment> {
+        let store = self.store.read(cx);
+        let items = store.selected_items();
+        if items.is_empty() {
+            return None;
+        }
+        let mut lines = Vec::with_capacity(items.len() + 1);
+        lines.push(format!("Selected canvas items ({}):", items.len()));
+        for item in items.into_iter().take(24) {
+            let preview: String = crate::state::note_preview(item).chars().take(120).collect();
+            let pos = item.position();
+            let size = item.size();
+            lines.push(format!(
+                "- id={} pos=({}, {}) size=({}x{}) {}",
+                item.id().as_str(),
+                pos.x,
+                pos.y,
+                size.width,
+                size.height,
+                preview.replace('\n', " ")
+            ));
+        }
+        Some(PromptAttachment::TextResource {
+            uri: "mera://board/selection".into(),
+            text: lines.join("\n"),
+            mime_type: Some("text/plain".into()),
+        })
+    }
+
+    fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach images or files to prompt".into()),
+        });
+        let epoch = self.epoch;
+        cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch {
+                    return;
+                }
+                for path in paths {
+                    if panel.attachments.len() >= MAX_ATTACHMENTS_PER_PROMPT {
+                        panel.status = "Too many attachments (maximum 16)".into();
+                        break;
+                    }
+                    let name = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("file")
+                        .to_owned();
+                    let ext = path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let is_image = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp");
+                    if is_image {
+                        match std::fs::metadata(&path) {
+                            Ok(meta) if meta.len() <= MAX_IMAGE_BYTES as u64 => {
+                                match std::fs::read(&path)
+                                    .map_err(|_| "Could not read image file")
+                                    .and_then(|bytes| encode_image_attachment(name, &bytes))
+                                {
+                                    Ok(att) => panel.attachments.push(att),
+                                    Err(err) => panel.status = err.into(),
+                                }
+                            }
+                            Ok(_) => panel.status = "Image exceeds 5 MiB limit".into(),
+                            Err(_) => panel.status = "Could not access image file".into(),
+                        }
+                    } else {
+                        let uri = path_to_file_uri(&path);
+                        let mime_type = match ext.as_str() {
+                            "md" | "markdown" => Some("text/markdown".into()),
+                            "txt" | "log" => Some("text/plain".into()),
+                            "json" => Some("application/json".into()),
+                            "rs" | "ts" | "tsx" | "js" | "py" | "toml" => Some("text/plain".into()),
+                            _ => None,
+                        };
+                        panel.attachments.push(PromptAttachment::ResourceLink {
+                            uri,
+                            name,
+                            mime_type,
+                            description: None,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.input.read(cx).value().to_string();
-        if self.running || self.loading || prompt.trim().is_empty() {
+        let mut attachments = self.attachments.clone();
+        if self.attach_selection
+            && let Some(sel) = self.build_selection_attachment(cx)
+        {
+            attachments.push(sel);
+        }
+        if self.running || self.loading || (prompt.trim().is_empty() && attachments.is_empty()) {
             return;
         }
-        self.request(Action::Prompt(prompt), cx);
+        let action = if attachments.is_empty() {
+            Action::Prompt(prompt)
+        } else {
+            Action::PromptWithAttachments {
+                text: prompt,
+                attachments,
+            }
+        };
+        if self.surface == PersistedAgentSurface::Collapsed {
+            cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+        }
+        self.request(action, cx);
         if self.running {
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.attachments.clear();
+            self.attach_selection = false;
         }
     }
 
@@ -503,6 +644,14 @@ impl AgentPanel {
         let deleting = matches!(action, Action::Delete { .. });
         let user = match &action {
             Action::Prompt(text) => Some(text.clone()),
+            Action::PromptWithAttachments { text, attachments } => {
+                let labels: Vec<&str> = attachments.iter().map(PromptAttachment::label).collect();
+                if text.trim().is_empty() {
+                    Some(format!("[Attached: {}]", labels.join(", ")))
+                } else {
+                    Some(format!("{text}\n[Attached: {}]", labels.join(", ")))
+                }
+            }
             _ => None,
         };
         let store = self.store.read(cx);
@@ -609,10 +758,16 @@ impl AgentPanel {
                             Event::Approval { preview, decision } => {
                                 panel.status = "Approval required".into();
                                 panel.approval = Some((preview, decision));
+                                if panel.surface == PersistedAgentSurface::Collapsed {
+                                    cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                }
                             }
                             Event::Elicitation { form, decision } => {
                                 panel.status = "Input required".into();
                                 panel.elicitation = Some(PendingElicitation::new(form, decision));
+                                if panel.surface == PersistedAgentSurface::Collapsed {
+                                    cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                }
                             }
                             Event::Finished(result) => {
                                 panel.refresh_open_jobs(cx);
@@ -744,6 +899,28 @@ impl AgentPanel {
                                 .child(text),
                         )
                     })
+                    .child(
+                        Button::new("tars-card-toggle")
+                            .small()
+                            .label(if self.surface == PersistedAgentSurface::Card {
+                                "Dock"
+                            } else {
+                                "Card"
+                            })
+                            .tooltip(if self.surface == PersistedAgentSurface::Card {
+                                "Dock on right"
+                            } else {
+                                "Float as canvas card"
+                            })
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                let next = if panel.surface == PersistedAgentSurface::Card {
+                                    PersistedAgentSurface::Dock
+                                } else {
+                                    PersistedAgentSurface::Card
+                                };
+                                cx.emit(AgentSurfaceRequest(next));
+                            })),
+                    )
                     .child(
                         Button::new("tars-surface-toggle")
                             .small()
@@ -1062,11 +1239,26 @@ impl AgentPanel {
                         .child(text.clone()),
                 )
                 .into_any_element(),
-            TimelineItem::Assistant { text } => div()
-                .text_sm()
-                .text_color(p.fg)
-                .child(text.clone())
-                .into_any_element(),
+            TimelineItem::Assistant { text } => {
+                let pin_text = text.clone();
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().text_sm().text_color(p.fg).child(text.clone()))
+                    .child(
+                        div().flex().justify_start().child(
+                            Button::new(("pin-reply", index))
+                                .small()
+                                .label("Pin to canvas")
+                                .tooltip("Create a board note from this reply")
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.emit(PinReplyToCanvas(pin_text.clone()));
+                                })),
+                        ),
+                    )
+                    .into_any_element()
+            }
             TimelineItem::Thought { text } => {
                 let open = self.timeline.expanded_thoughts.contains(&index);
                 div()
@@ -1123,6 +1315,29 @@ impl AgentPanel {
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);
                 let tool_id = id.clone();
+                let links = timeline::extract_tool_links(detail.as_deref());
+                let matched_ids: Vec<BoardItemId> = {
+                    let store = self.store.read(cx);
+                    links
+                        .item_ids
+                        .iter()
+                        .filter_map(|raw| {
+                            store
+                                .items()
+                                .iter()
+                                .find(|item| item.id().as_str() == raw)
+                                .map(|item| item.id().clone())
+                        })
+                        .collect()
+                };
+                let can_undo = status_text == "completed"
+                    && (links.history_entry_id.is_some() || !matched_ids.is_empty())
+                    && self.store.read(cx).can_undo();
+                let undo_entry = links
+                    .history_entry_id
+                    .as_deref()
+                    .and_then(|raw| HistoryEntryId::try_new(raw).ok());
+                let locate_ids = matched_ids.clone();
 
                 div()
                     .rounded(px(RADIUS_SM))
@@ -1187,10 +1402,43 @@ impl AgentPanel {
                             )
                             .child(
                                 div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .flex_shrink_0()
-                                    .text_xs()
-                                    .text_color(status_color)
-                                    .child(status_text.to_owned()),
+                                    .when(!locate_ids.is_empty(), |row| {
+                                        row.child(
+                                            Button::new(("tool-locate", index))
+                                                .small()
+                                                .label("Locate")
+                                                .tooltip("Select and focus affected canvas items")
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    cx.emit(LocateBoardItems(locate_ids.clone()));
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                    })
+                                    .when(can_undo, |row| {
+                                        row.child(
+                                            Button::new(("tool-undo", index))
+                                                .small()
+                                                .label("Undo")
+                                                .tooltip("Undo this board change")
+                                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                                    let expected = undo_entry.clone();
+                                                    panel.store.update(cx, |store, cx| {
+                                                        store.undo_entry(expected, cx);
+                                                    });
+                                                    cx.stop_propagation();
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(status_color)
+                                            .child(status_text.to_owned()),
+                                    ),
                             ),
                     )
                     .when(open && has_body, |card| {
@@ -1603,7 +1851,53 @@ impl AgentPanel {
                     .flex()
                     .flex_col()
                     .gap_1p5()
-                    .child(Input::new(&self.input))
+                    .when(
+                        self.attach_selection || !self.attachments.is_empty(),
+                        |col| {
+                            let selection_count = self.store.read(cx).selection_count();
+                            let chips: Vec<_> = self
+                                .attachments
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, att)| {
+                                    let prefix = match att {
+                                        PromptAttachment::Image { .. } => "Img",
+                                        PromptAttachment::ResourceLink { .. } => "File",
+                                        PromptAttachment::TextResource { .. } => "Ctx",
+                                    };
+                                    let label: String = att.label().chars().take(24).collect();
+                                    Button::new(("remove-att", ix))
+                                        .small()
+                                        .label(format!("{prefix}: {label} ×"))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if ix < this.attachments.len() {
+                                                this.attachments.remove(ix);
+                                                cx.notify();
+                                            }
+                                        }))
+                                })
+                                .collect();
+                            col.child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .when(self.attach_selection && selection_count > 0, |row| {
+                                        row.child(
+                                            Button::new("remove-selection-chip")
+                                                .small()
+                                                .label(format!("Selection ({selection_count}) ×"))
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.attach_selection = false;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                    })
+                                    .children(chips),
+                            )
+                        },
+                    )
+                    .child(Textarea::new(&self.input).h(px(64.)))
                     .child(
                         div()
                             .flex()
@@ -1647,7 +1941,29 @@ impl AgentPanel {
                                     .gap_1()
                                     .flex_shrink_0()
                                     .when(idle, |row| {
-                                        row.child(
+                                        let sel_count = self.store.read(cx).selection_count();
+                                        row.when(sel_count > 0 && !self.attach_selection, |r| {
+                                            r.child(
+                                                Button::new("tars-attach-selection")
+                                                    .small()
+                                                    .label(format!("+Sel({sel_count})"))
+                                                    .tooltip("Attach current canvas selection")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.attach_selection = true;
+                                                        cx.notify();
+                                                    })),
+                                            )
+                                        })
+                                        .child(
+                                            Button::new("tars-attach-file")
+                                                .small()
+                                                .label("+")
+                                                .tooltip("Attach image or file")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.attach_files(cx);
+                                                })),
+                                        )
+                                        .child(
                                             Button::new("tars-prompts")
                                                 .small()
                                                 .label("/")
@@ -1687,6 +2003,109 @@ impl AgentPanel {
                     ),
             )
     }
+    fn render_minibar(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let dot_color = match self.activity.phase {
+            Phase::Connecting => p.fg2,
+            Phase::Running => p.agent,
+            Phase::Idle => p.ok,
+            Phase::Closing => p.fg2,
+            Phase::Disconnected => p.fg3,
+        };
+        if !self.minibar_expanded {
+            return div()
+                .id("tars-minibar-pill")
+                .px_3()
+                .py_1p5()
+                .rounded(px(999.))
+                .bg(p.surface)
+                .border_1()
+                .border_color(p.hair)
+                .shadow_md()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .hover(|s| s.bg(p.hover))
+                .on_click(cx.listener(|panel, _, _, cx| {
+                    panel.minibar_expanded = true;
+                    cx.notify();
+                }))
+                .child(div().text_xs().text_color(dot_color).child("●"))
+                .child(
+                    div()
+                        .text_xs()
+                        .font_semibold()
+                        .text_color(p.fg)
+                        .child("TARS"),
+                )
+                .into_any_element();
+        }
+        let idle = !self.running && !self.loading;
+        div()
+            .id("tars-minibar-bar")
+            .w(px(520.))
+            .max_w(px(640.))
+            .px_2p5()
+            .py_2()
+            .rounded(px(RADIUS_SM))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.hair)
+            .shadow_lg()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(div().text_xs().text_color(dot_color).child("●"))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Textarea::new(&self.input).h(px(34.))),
+            )
+            .when(idle, |row| {
+                row.child(
+                    Button::new("tars-minibar-send")
+                        .small()
+                        .primary()
+                        .label("Send")
+                        .on_click(cx.listener(|panel, _, window, cx| {
+                            panel.send(window, cx);
+                        })),
+                )
+            })
+            .when(self.running, |row| {
+                row.child(
+                    Button::new("tars-minibar-stop")
+                        .small()
+                        .label("Stop")
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.store.read(cx).bridge().stop_agent();
+                            panel.status = "Stopping…".into();
+                            cx.notify();
+                        })),
+                )
+            })
+            .child(
+                Button::new("tars-minibar-dock")
+                    .small()
+                    .label("↗")
+                    .tooltip("Open TARS dock")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                    })),
+            )
+            .child(
+                Button::new("tars-minibar-hide")
+                    .small()
+                    .label("–")
+                    .tooltip("Collapse MiniBar")
+                    .on_click(cx.listener(|panel, _, _, cx| {
+                        panel.minibar_expanded = false;
+                        cx.notify();
+                    })),
+            )
+            .into_any_element()
+    }
 }
 
 impl Render for AgentPanel {
@@ -1695,6 +2114,9 @@ impl Render for AgentPanel {
             pending.ensure_inputs(window, cx);
         }
         let p = MeraPalette::for_theme(cx.theme());
+        if self.surface == PersistedAgentSurface::Collapsed {
+            return self.render_minibar(&p, cx).into_any_element();
+        }
         let empty = self.timeline.items.is_empty();
         let show_status = !matches!(self.status.as_str(), "Ready" | "Working…");
         let mut timeline_elements = Vec::with_capacity(self.timeline.items.len());
@@ -1804,7 +2226,22 @@ impl Render for AgentPanel {
                 el.child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
             })
             .child(self.render_composer(&p, cx))
+            .into_any_element()
     }
+}
+
+fn path_to_file_uri(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    let mut out = String::from("file://");
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn runtime_summary(state: RuntimeSnapshot) -> String {

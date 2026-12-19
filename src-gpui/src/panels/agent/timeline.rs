@@ -197,6 +197,60 @@ impl TimelineState {
     }
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct ToolLinks {
+    pub item_ids: Vec<String>,
+    pub history_entry_id: Option<String>,
+}
+
+/// Extract affected board item IDs and optional history entry ID from a Mera MCP tool output.
+pub(super) fn extract_tool_links(detail: Option<&str>) -> ToolLinks {
+    let mut links = ToolLinks::default();
+    let Some(raw) = detail.map(str::trim).filter(|s| s.starts_with('{')) else {
+        return links;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return links;
+    };
+    fn collect_from(obj: &serde_json::Value, out: &mut ToolLinks) {
+        for key in ["board_item_id", "item_id"] {
+            if let Some(id) = obj
+                .get(key)
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                && !out.item_ids.iter().any(|existing| existing == id)
+            {
+                out.item_ids.push(id.to_owned());
+            }
+        }
+        for key in ["board_item_ids", "item_ids"] {
+            if let Some(arr) = obj.get(key).and_then(|v| v.as_array()) {
+                for id in arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if !out.item_ids.iter().any(|existing| existing == id) {
+                        out.item_ids.push(id.to_owned());
+                    }
+                }
+            }
+        }
+        if out.history_entry_id.is_none() {
+            out.history_entry_id = obj
+                .get("history_entry_id")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    collect_from(&value, &mut links);
+    if let Some(nested) = value.get("output") {
+        collect_from(nested, &mut links);
+    }
+    links
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -241,5 +295,16 @@ mod tests {
             TimelineItem::Tool { title, status: Some(status), detail: Some(detail), .. }
                 if title == "board__read" && status == "completed" && detail == "{\"ok\":true}"
         ));
+    }
+
+    #[test]
+    fn extracts_board_item_and_history_links_from_tool_output() {
+        let links = extract_tool_links(Some(
+            r#"{"board_item_id":"item-1","output":{"board_item_ids":["item-1","item-2"],"history_entry_id":"board-history:b1"}}"#,
+        ));
+        assert_eq!(links.item_ids, vec!["item-1", "item-2"]);
+        assert_eq!(links.history_entry_id.as_deref(), Some("board-history:b1"));
+        assert_eq!(extract_tool_links(Some("plain text")), ToolLinks::default());
+        assert_eq!(extract_tool_links(None), ToolLinks::default());
     }
 }

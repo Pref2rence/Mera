@@ -28,7 +28,9 @@ use crate::panels::{
     ProjectsPanel, ScriptsPanel, SettingsPanel, SidebarEvent, WhenBg as _, WorkbenchSidebar,
 };
 use crate::prefs::{
-    DEFAULT_AGENT_DOCK_WIDTH, PersistedAgentSurface, clamp_agent_dock_width, load_preferences,
+    DEFAULT_AGENT_CARD_HEIGHT, DEFAULT_AGENT_CARD_WIDTH, DEFAULT_AGENT_DOCK_WIDTH,
+    MAX_AGENT_CARD_HEIGHT, MAX_AGENT_CARD_WIDTH, MIN_AGENT_CARD_HEIGHT, MIN_AGENT_CARD_WIDTH,
+    PersistedAgentSurface, clamp_agent_dock_width, load_preferences,
     save_agent_dock_width_preference, save_agent_surface_preference,
 };
 use crate::state::BoardStore;
@@ -54,6 +56,10 @@ struct MeraWorkbench {
     agent_surface: PersistedAgentSurface,
     agent_dock_width: f32,
     agent_dock_resize: Option<(f32, f32)>,
+    agent_card_world: Option<(f32, f32)>,
+    agent_card_size: (f32, f32),
+    agent_card_drag: Option<(f32, f32, f32, f32)>,
+    agent_card_resize: Option<(f32, f32, f32, f32)>,
     inspector: Entity<InspectorPanel>,
     mods: Entity<ModsPanel>,
     scripts: Entity<ScriptsPanel>,
@@ -94,6 +100,7 @@ impl MeraWorkbench {
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let canvas_obs = cx.observe(&canvas, |_, _, cx| cx.notify());
         let agent_obs = cx.observe(&agent, |_, _, cx| cx.notify());
 
         let agent_sub = cx.subscribe_in(
@@ -110,6 +117,27 @@ impl MeraWorkbench {
                 this.set_agent_surface(event.0, cx);
             },
         );
+        let agent_locate_sub = cx.subscribe_in(
+            &agent,
+            window,
+            |this, _, event: &panels::LocateBoardItems, window, cx| {
+                if this.active_route != ShellRoute::Canvas {
+                    this.navigate_to(ShellRoute::Canvas, window, cx);
+                }
+                let ids = event.0.clone();
+                this.canvas.update(cx, |canvas, cx| {
+                    canvas.focus_items(&ids, cx);
+                });
+            },
+        );
+        let agent_pin_sub =
+            cx.subscribe(&agent, |this, _, event: &panels::PinReplyToCanvas, cx| {
+                let (cx_w, cy_w) = this.canvas.read(cx).viewport_center_world();
+                let content = event.0.clone();
+                this.store.update(cx, |store, cx| {
+                    store.add_note(cx_w - 140, cy_w - 70, content, cx);
+                });
+            });
 
         let sidebar_sub = cx.subscribe_in(
             &sidebar,
@@ -171,6 +199,10 @@ impl MeraWorkbench {
             agent_surface,
             agent_dock_width,
             agent_dock_resize: None,
+            agent_card_world: None,
+            agent_card_size: (DEFAULT_AGENT_CARD_WIDTH, DEFAULT_AGENT_CARD_HEIGHT),
+            agent_card_drag: None,
+            agent_card_resize: None,
             inspector,
             mods,
             scripts,
@@ -185,9 +217,12 @@ impl MeraWorkbench {
             settings_open: false,
             _subs: vec![
                 store_sub,
+                canvas_obs,
                 agent_obs,
                 agent_sub,
                 agent_surface_sub,
+                agent_locate_sub,
+                agent_pin_sub,
                 sidebar_sub,
                 canvas_sub,
                 inspector_sub,
@@ -271,6 +306,15 @@ impl MeraWorkbench {
         }
         self.agent_surface = surface;
         self.agent_dock_resize = None;
+        self.agent_card_drag = None;
+        self.agent_card_resize = None;
+        if surface == PersistedAgentSurface::Card && self.agent_card_world.is_none() {
+            let (wx, wy) = self.canvas.read(cx).viewport_center_world();
+            self.agent_card_world = Some((
+                wx as f32 - self.agent_card_size.0 * 0.5,
+                wy as f32 - self.agent_card_size.1 * 0.5,
+            ));
+        }
         self.agent.update(cx, |panel, cx| {
             panel.set_surface(surface, cx);
             if surface == PersistedAgentSurface::Collapsed {
@@ -619,7 +663,9 @@ impl MeraWorkbench {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let next = match this.agent_surface {
                                     PersistedAgentSurface::Collapsed => PersistedAgentSurface::Dock,
-                                    PersistedAgentSurface::Dock | PersistedAgentSurface::Focus => {
+                                    PersistedAgentSurface::Dock
+                                    | PersistedAgentSurface::Focus
+                                    | PersistedAgentSurface::Card => {
                                         PersistedAgentSurface::Collapsed
                                     }
                                 };
@@ -796,10 +842,40 @@ impl MeraWorkbench {
 impl Render for MeraWorkbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
+        let is_canvas = self.active_route == ShellRoute::Canvas;
         let agent_focus = self.agent_surface == PersistedAgentSurface::Focus;
-        let agent_dock = self.agent_surface == PersistedAgentSurface::Dock;
-        let show_inspector =
-            !agent_focus && self.active_route == ShellRoute::Canvas && self.inspector_open;
+        let agent_card_on_canvas = self.agent_surface == PersistedAgentSurface::Card && is_canvas;
+        let agent_minibar = self.agent_surface == PersistedAgentSurface::Collapsed && is_canvas;
+        let agent_dock = self.agent_surface == PersistedAgentSurface::Dock
+            || (self.agent_surface == PersistedAgentSurface::Card && !is_canvas);
+        let show_inspector = !agent_focus && is_canvas && self.inspector_open;
+        let card_pos = if agent_card_on_canvas {
+            let canvas = self.canvas.read(cx);
+            let (view_w, view_h) = canvas.bounds_size();
+            let (wx, wy) = self.agent_card_world.unwrap_or_else(|| {
+                let (cx_w, cy_w) = canvas.viewport_center_world();
+                (
+                    cx_w as f32 - self.agent_card_size.0 * 0.5,
+                    cy_w as f32 - self.agent_card_size.1 * 0.5,
+                )
+            });
+            let (sx, sy) = canvas.viewport_world_to_screen(wx, wy);
+            let (cw, ch) = self.agent_card_size;
+            let clamped_x = if view_w > 100. {
+                sx.clamp(16. - (cw - 96.), view_w - 96.)
+            } else {
+                24.
+            };
+            let clamped_y = if view_h > 100. {
+                sy.clamp(12., (view_h - 48.).max(12.))
+            } else {
+                24.
+            };
+            let _ = ch;
+            Some((clamped_x, clamped_y))
+        } else {
+            None
+        };
 
         div()
             .id("mera-workbench-root")
@@ -818,14 +894,40 @@ impl Render for MeraWorkbench {
                         this.agent_dock_width = next;
                         cx.notify();
                     }
+                } else if let Some((smx, smy, sx, sy)) = this.agent_card_drag {
+                    let mx: f32 = event.position.x.into();
+                    let my: f32 = event.position.y.into();
+                    let (wx, wy) = this
+                        .canvas
+                        .read(cx)
+                        .viewport_screen_to_world(sx + (mx - smx), sy + (my - smy));
+                    this.agent_card_world = Some((wx, wy));
+                    cx.notify();
+                } else if let Some((smx, smy, sw, sh)) = this.agent_card_resize {
+                    let mx: f32 = event.position.x.into();
+                    let my: f32 = event.position.y.into();
+                    let next_w = (sw + (mx - smx)).clamp(MIN_AGENT_CARD_WIDTH, MAX_AGENT_CARD_WIDTH);
+                    let next_h =
+                        (sh + (my - smy)).clamp(MIN_AGENT_CARD_HEIGHT, MAX_AGENT_CARD_HEIGHT);
+                    this.agent_card_size = (next_w, next_h);
+                    cx.notify();
                 }
             }))
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    let mut changed = false;
                     if this.agent_dock_resize.take().is_some() {
                         let app_data = this.store.read(cx).bridge().app_data_dir().to_owned();
                         let _ = save_agent_dock_width_preference(&app_data, this.agent_dock_width);
+                        changed = true;
+                    }
+                    if this.agent_card_drag.take().is_some()
+                        || this.agent_card_resize.take().is_some()
+                    {
+                        changed = true;
+                    }
+                    if changed {
                         cx.notify();
                     }
                 }),
@@ -894,9 +996,144 @@ impl Render for MeraWorkbench {
                                         )
                                     })
                                     .when(!agent_focus, |el| {
-                                        el.child(self.render_active_route()).when(
-                                            show_inspector,
-                                            |el| {
+                                        el.child(self.render_active_route())
+                                            .when_some(card_pos, |el, (cx_pos, cy_pos)| {
+                                                let (cw, ch) = self.agent_card_size;
+                                                el.child(
+                                                    div()
+                                                        .id("agent-canvas-card")
+                                                        .absolute()
+                                                        .left(px(cx_pos))
+                                                        .top(px(cy_pos))
+                                                        .w(px(cw))
+                                                        .h(px(ch))
+                                                        .rounded(px(RADIUS_SHELL))
+                                                        .bg(palette.surface)
+                                                        .border_1()
+                                                        .border_color(palette.hair)
+                                                        .shadow_lg()
+                                                        .overflow_hidden()
+                                                        .flex()
+                                                        .flex_col()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_mouse_up(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("agent-card-drag-handle")
+                                                                .h(px(14.))
+                                                                .w_full()
+                                                                .flex_shrink_0()
+                                                                .cursor_grab()
+                                                                .bg(palette.ground)
+                                                                .border_b_1()
+                                                                .border_color(palette.hair)
+                                                                .flex()
+                                                                .items_center()
+                                                                .justify_center()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this,
+                                                                              event: &MouseDownEvent,
+                                                                              _,
+                                                                              cx| {
+                                                                            let mx: f32 = event
+                                                                                .position
+                                                                                .x
+                                                                                .into();
+                                                                            let my: f32 = event
+                                                                                .position
+                                                                                .y
+                                                                                .into();
+                                                                            this.agent_card_drag =
+                                                                                Some((
+                                                                                    mx, my, cx_pos,
+                                                                                    cy_pos,
+                                                                                ));
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    ),
+                                                                )
+                                                                .child(
+                                                                    div()
+                                                                        .w(px(36.))
+                                                                        .h(px(3.))
+                                                                        .rounded(px(2.))
+                                                                        .bg(palette.fg3),
+                                                                ),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_h_0()
+                                                                .child(self.agent.clone()),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .id("agent-card-resize-handle")
+                                                                .absolute()
+                                                                .right(px(0.))
+                                                                .bottom(px(0.))
+                                                                .w(px(14.))
+                                                                .h(px(14.))
+                                                                .cursor_nwse_resize()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    cx.listener(
+                                                                        move |this,
+                                                                              event: &MouseDownEvent,
+                                                                              _,
+                                                                              cx| {
+                                                                            let mx: f32 = event
+                                                                                .position
+                                                                                .x
+                                                                                .into();
+                                                                            let my: f32 = event
+                                                                                .position
+                                                                                .y
+                                                                                .into();
+                                                                            this.agent_card_resize =
+                                                                                Some((
+                                                                                    mx, my, cw, ch,
+                                                                                ));
+                                                                            cx.stop_propagation();
+                                                                        },
+                                                                    ),
+                                                                ),
+                                                        ),
+                                                )
+                                            })
+                                            .when(agent_minibar, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("agent-minibar-overlay")
+                                                        .absolute()
+                                                        .left_0()
+                                                        .right_0()
+                                                        .bottom(px(16.))
+                                                        .flex()
+                                                        .justify_center()
+                                                        .child(
+                                                            div()
+                                                                .on_mouse_down(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .on_mouse_up(
+                                                                    MouseButton::Left,
+                                                                    |_, _, cx| cx.stop_propagation(),
+                                                                )
+                                                                .child(self.agent.clone()),
+                                                        ),
+                                                )
+                                            })
+                                            .when(show_inspector, |el| {
                                                 el.child(
                                                     div()
                                                         .id("floating-inspector-drawer")

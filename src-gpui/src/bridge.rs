@@ -1013,12 +1013,19 @@ impl HostBridge {
     }
 
     pub fn undo(&self) -> Result<bool, AppHostError> {
+        self.undo_entry(None)
+    }
+
+    pub fn undo_entry(
+        &self,
+        expected: Option<mera_core::model::HistoryEntryId>,
+    ) -> Result<bool, AppHostError> {
         let project_id = self.host.active_project_id();
         let workspace = self.host.workspace_arc();
         let res = self.runtime.block_on(workspace.board_service().undo(
             &project_id,
             CommandActor::new(CommandActorKind::Human),
-            None,
+            expected.as_ref(),
         ))?;
         Ok(res.is_some())
     }

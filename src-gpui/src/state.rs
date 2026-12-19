@@ -390,6 +390,13 @@ impl BoardStore {
         self.items.iter().find(|item| item.id() == id)
     }
 
+    pub fn selected_items(&self) -> Vec<&BoardItem> {
+        self.items
+            .iter()
+            .filter(|item| self.selected_ids.contains(item.id()))
+            .collect()
+    }
+
     pub fn event_log(&self) -> &VecDeque<String> {
         &self.event_log
     }
@@ -698,6 +705,14 @@ impl BoardStore {
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         self.dispatch_bg(cx, |bridge| bridge.undo().map(|_| ()));
+    }
+
+    pub fn undo_entry(
+        &mut self,
+        expected: Option<mera_core::model::HistoryEntryId>,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_bg(cx, move |bridge| bridge.undo_entry(expected).map(|_| ()));
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {

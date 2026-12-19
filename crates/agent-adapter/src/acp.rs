@@ -14,6 +14,11 @@ pub use library::{Instruction, Library};
 mod model;
 mod preferences;
 pub use preferences::ModelFields;
+mod prompt;
+pub use prompt::{
+    MAX_ATTACHMENTS_PER_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_PROMPT, PromptAttachment,
+    detect_image_mime, encode_image_attachment,
+};
 mod protocol;
 pub use protocol::Desktop;
 mod runtime;
@@ -44,6 +49,10 @@ pub enum Action {
     },
     List,
     Prompt(String),
+    PromptWithAttachments {
+        text: String,
+        attachments: Vec<PromptAttachment>,
+    },
     New,
     History(Option<String>),
     Rename {
