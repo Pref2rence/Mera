@@ -901,6 +901,15 @@ async fn hosted_tars() {
             assert_eq!(headers["authorization"],"Bearer fake-test-only");
             let signal = signal.clone();
             async move {
+                if req["model"]=="other-model" {
+                    if req["stream"]!=true {
+                        let summary=json!({"id":"summary","object":"chat.completion","choices":[{"index":0,"message":{"role":"assistant","content":"private summary"},"finish_reason":"stop"}]});
+                        return ([("content-type","application/json")],summary.to_string())
+                    }
+                    let answer=json!({"id":"local","choices":[{"index":0,"delta":{"content":"done"},"finish_reason":null}]});
+                    let end=json!({"id":"local","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":26000,"completion_tokens":10,"total_tokens":26010}});
+                    return ([("content-type","text/event-stream")],format!("data: {answer}\n\ndata: {end}\n\ndata: [DONE]\n\n"))
+                }
                 let msgs = req["messages"].as_array().unwrap();
                 let last = msgs.last().unwrap();
                 let shell=msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="shell probe";
@@ -967,6 +976,7 @@ default_profile="test"
 [profiles.test]
 provider="openai-chat"
 model="fixture"
+context_window=32000
 endpoint="http://{addr}/chat"
 "#
         ),
@@ -1020,6 +1030,7 @@ endpoint="http://{addr}/chat"
         let mut asked = false;
         loop {
             match turn.events.recv().await.unwrap() {
+                Event::Controls(_) | Event::Usage(..) | Event::Context(_) => {}
                 Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
                     panic!("unexpected replay")
                 }
@@ -1074,6 +1085,15 @@ endpoint="http://{addr}/chat"
             let mut history: Option<History> = None;
             loop {
                 match turn.events.recv().await.unwrap() {
+                    Event::Controls(state) => {
+                        assert_eq!(state.usage.unwrap().1, 32000);
+                        assert!(
+                            state
+                                .options
+                                .iter()
+                                .any(|o| o.key == "mode" && o.current == "ask")
+                        );
+                    }
                     Event::History(value) => history = Some(value),
                     Event::Finished(result) => {
                         result?;
@@ -1098,6 +1118,32 @@ endpoint="http://{addr}/chat"
             .is_empty()
     );
     assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    let mut progress = Vec::new();
+    for prompt in ["x".repeat(12000), "next".to_owned()] {
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            prompt,
+            Default::default(),
+        );
+        let mut used = 0;
+        loop {
+            match turn.events.recv().await.unwrap() {
+                Event::Controls(_) => {}
+                Event::Text(text) => assert_eq!(text, "done"),
+                Event::Usage(n, 32000) => used = n,
+                Event::Context(status) => progress.push(status),
+                Event::Finished(result) => {
+                    assert_eq!(result, Ok("Ready"));
+                    break;
+                }
+                _ => panic!("unexpected compaction event"),
+            }
+        }
+        assert!(used >= 26000, "usage {used}");
+    }
+    assert_eq!(progress, ["Compacting context…", "Context compacted"]);
     settings.activate_model(&original).unwrap();
     let mut inspect = Turn::request(
         h.host.clone(),
@@ -1129,6 +1175,52 @@ endpoint="http://{addr}/chat"
         "{}",
         first.transcript
     );
+    let configure = |session: String, key: &str, value: &str| {
+        let mut turn = Turn::request(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            Action::Configure {
+                session,
+                key: key.into(),
+                value: value.into(),
+            },
+            Default::default(),
+        );
+        async move {
+            let mut controls = None;
+            loop {
+                match turn.events.recv().await.unwrap() {
+                    Event::Controls(c) => controls = Some(c),
+                    Event::Finished(done) => {
+                        done?;
+                        return Ok::<_, &str>(controls.unwrap());
+                    }
+                    _ => panic!("unexpected settings event"),
+                }
+            }
+        }
+    };
+    let sid = saved.clone().unwrap();
+    assert!(configure("stale".into(), "mode", "ask").await.is_err());
+    assert!(configure(sid.clone(), "mode", "full-access").await.is_err());
+    let read = configure(sid.clone(), "mode", "read-only").await.unwrap();
+    assert_eq!(read.usage.unwrap().1, 32000);
+    let off = configure(sid.clone(), "thought_level", "off")
+        .await
+        .unwrap();
+    assert!(
+        off.options
+            .iter()
+            .any(|o| o.key == "mode" && o.current == "read-only")
+    );
+    let ask = configure(sid.clone(), "mode", "ask").await.unwrap();
+    assert!(
+        ask.options
+            .iter()
+            .any(|o| o.key == "thought_level" && o.current == "off")
+    );
+    configure(sid, "thought_level", "default").await.unwrap();
     let new = browse(Action::New).await.unwrap();
     assert_eq!(new.sessions.len(), 2);
     assert_ne!(new.current, saved);

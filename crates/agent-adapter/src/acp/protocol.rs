@@ -22,6 +22,7 @@ struct Client<'a> {
     secret: &'a str,
     session: Option<String>,
     replay: sessions::Replay,
+    usage: Option<(u64, u64)>,
 }
 
 impl Client<'_> {
@@ -68,6 +69,9 @@ impl Client<'_> {
                     "session/new" => {
                         "Could not create session. Check TARS profile, model and credentials."
                     }
+                    "session/set_config_option" => {
+                        "Could not save TARS settings. Reload the conversation."
+                    }
                     "session/list" => "Cannot list TARS conversations",
                     "session/load" => "Cannot load conversation history",
                     "session/resume" => "Could not resume saved TARS session",
@@ -92,11 +96,32 @@ impl Client<'_> {
                 self.write(reply).await?;
             } else if matching && name == "session/update" {
                 let u = &params["update"];
+                if u["sessionUpdate"] == "usage_update" {
+                    if let (Some(used), Some(size)) = (u["used"].as_u64(), u["size"].as_u64())
+                        && size > 0
+                    {
+                        self.usage = Some((used, size));
+                        if method == "session/prompt" {
+                            self.tx
+                                .send(Event::Usage(used, size))
+                                .await
+                                .map_err(|_| IO_ERROR)?;
+                        }
+                    }
+                    continue;
+                }
                 if method == "session/load" {
                     self.replay.push(u);
                     continue;
                 }
                 let event = match u["sessionUpdate"].as_str() {
+                    Some("compaction_update") => match u["status"].as_str() {
+                        Some("in_progress") => Some(Event::Context("Compacting context…")),
+                        Some("completed") => Some(Event::Context("Context compacted")),
+                        Some("failed") => Some(Event::Context("Context compaction failed")),
+                        Some("cancelled") => Some(Event::Context("Context compaction cancelled")),
+                        _ => None,
+                    },
                     Some("agent_message_chunk") => u["content"]["text"]
                         .as_str()
                         .map(|s| Event::Text(s.to_owned())),
@@ -217,7 +242,7 @@ impl Client<'_> {
             .rpc(
                 1,
                 "initialize",
-                json!({"protocolVersion":1,"clientCapabilities":{}}),
+                json!({"protocolVersion":1,"clientCapabilities":{"session":{"compaction":{}}}}),
             )
             .await?;
         if init["protocolVersion"] != 1
@@ -293,6 +318,7 @@ pub(super) async fn execute(
         secret,
         session: None,
         replay: Default::default(),
+        usage: None,
     };
     let request = async {
         timeout(Duration::from_secs(30), client.open(launch, url, &action))

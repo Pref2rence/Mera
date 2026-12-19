@@ -16,6 +16,8 @@ use tokio::net::TcpListener;
 pub(super) struct Model {
     pub(super) endpoint: Url,
     pub(super) name: String,
+    pub(super) context_window: Option<u32>,
+    pub(super) auto_compact: bool,
     pub(super) provider: String,
     pub(super) key: String,
 }
@@ -72,10 +74,30 @@ impl Model {
             .get("credential")
             .and_then(|v| v.as_str())
             .unwrap_or(default);
+        let model = field("model")?;
+        let context_window = item
+            .get("model_limits")
+            .and_then(|limits| limits.get(model))
+            .and_then(|m| m.get("context_window"))
+            .or_else(|| item.get("context_window"))
+            .map(|v| {
+                v.as_integer()
+                    .and_then(|n| u32::try_from(n).ok())
+                    .filter(|n| *n > 0)
+                    .ok_or("Invalid context window")
+            })
+            .transpose()?;
+        let auto_compact = item
+            .get("auto_compact")
+            .map(|v| v.as_bool().ok_or("Invalid auto_compact"))
+            .transpose()?
+            .unwrap_or(true);
         Ok((
             super::ModelFields {
+                context_window,
+                auto_compact,
                 endpoint: endpoint.into(),
-                model: field("model")?.into(),
+                model: model.into(),
                 provider: provider.into(),
             },
             id,
@@ -105,6 +127,8 @@ impl Model {
         Ok(Self {
             endpoint: Url::parse(&fields.endpoint).map_err(|_| "Invalid model endpoint")?,
             name: fields.model,
+            context_window: fields.context_window,
+            auto_compact: fields.auto_compact,
             provider: fields.provider,
             key: key.into(),
         })
@@ -151,11 +175,15 @@ impl Model {
                 .map_err(|_| "Cannot reserve model proxy port")?;
         }
         let dir = tempfile::tempdir().map_err(|_| "Cannot create agent profile")?;
-        let config = format!(
+        let mut config = format!(
             "version=1\ndefault_profile='mera'\n[profiles.mera]\nprovider='{}'\nmodel={}\nendpoint='http://127.0.0.1:{port}/model'\napi_key_env='MERA_MODEL_TOKEN'\n",
             self.provider,
             toml::Value::String(self.name.clone())
         );
+        if let Some(size) = self.context_window {
+            config.push_str(&format!("context_window={size}\n"));
+        }
+        config.push_str(&format!("auto_compact={}\n", self.auto_compact));
         fs::write(dir.path().join("config.toml"), config)
             .map_err(|_| "Cannot project model configuration")?;
         let token = hex::encode(rand::random::<[u8; 32]>());
@@ -245,6 +273,8 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("port");
         let model = || Model {
+            context_window: None,
+            auto_compact: true,
             endpoint: format!("http://{addr}/chat").parse().unwrap(),
             provider: "openai-chat".into(),
             name: "test".into(),

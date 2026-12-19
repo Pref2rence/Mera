@@ -20,6 +20,8 @@ pub struct AgentSettings {
     endpoint: Entity<InputState>,
     key: Entity<InputState>,
     responses: bool,
+    context_window: Entity<InputState>,
+    auto_compact: bool,
     import: bool,
     saved: bool,
     checking: bool,
@@ -48,6 +50,8 @@ impl AgentSettings {
                 ModelFields {
                     provider: "openai-responses".into(),
                     model: String::new(),
+                    context_window: None,
+                    auto_compact: true,
                     endpoint: String::new(),
                 },
             )
@@ -73,6 +77,14 @@ impl AgentSettings {
                 "/absolute/path/to/tars",
             ),
             model: field(fields.model, "Model ID"),
+            context_window: field(
+                fields
+                    .context_window
+                    .map(|v| v.to_string())
+                    .unwrap_or_default(),
+                "Optional token limit",
+            ),
+            auto_compact: fields.auto_compact,
             endpoint: field(fields.endpoint, "https://api.openai.com/v1/responses"),
             responses: fields.provider == "openai-responses",
             import: false,
@@ -100,6 +112,14 @@ impl AgentSettings {
                     .update(cx, |i, cx| i.set_value(f.model, window, cx));
                 self.endpoint
                     .update(cx, |i, cx| i.set_value(f.endpoint, window, cx));
+                self.auto_compact = f.auto_compact;
+                self.context_window.update(cx, |i, cx| {
+                    i.set_value(
+                        f.context_window.map(|v| v.to_string()).unwrap_or_default(),
+                        window,
+                        cx,
+                    )
+                });
                 self.responses = f.provider == "openai-responses";
                 self.key = Self::empty_key(window, cx, true);
                 self.import = true;
@@ -186,7 +206,21 @@ impl AgentSettings {
             cx.notify();
             return;
         }
+        let limit = self.context_window.read(cx).value();
+        let context_window = match limit.trim() {
+            "" => None,
+            s => match s.parse::<u32>() {
+                Ok(n) if n > 0 => Some(n),
+                _ => {
+                    self.message = "Enter a positive token limit or leave it blank.";
+                    cx.notify();
+                    return;
+                }
+            },
+        };
         let fields = ModelFields {
+            context_window,
+            auto_compact: self.auto_compact,
             provider: if self.responses {
                 "openai-responses"
             } else {
@@ -297,15 +331,53 @@ impl Render for AgentSettings {
         } else {
             "API key"
         };
-        let form=div().rounded(px(RADIUS_SM)).border_1().border_color(p.hair_strong).bg(p.surface).p_3().flex().flex_col().gap_3()
+        let compact = Button::new("auto-compact")
+            .small()
+            .when(self.auto_compact, |b| b.primary())
+            .label(if self.auto_compact {
+                "Auto compact · On"
+            } else {
+                "Auto compact · Off"
+            })
+            .tooltip("With a known limit, TARS can summarize older messages using the model")
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.auto_compact = !this.auto_compact;
+                cx.notify();
+            }));
+        let form = div()
+            .rounded(px(RADIUS_SM))
+            .border_1()
+            .border_color(p.hair_strong)
+            .bg(p.surface)
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_3()
             .child(binary)
-            .child(div().flex().items_end().gap_3()
-                .child(field("Model",&self.model))
-                .child(div().flex().gap_1().children(providers)))
-            .child(field("Endpoint   ·   Full POST URL",&self.endpoint))
-            .child(field(key_title,&self.key))
-            .child(div().text_xs().text_color(p.fg2)
-                .child("Mera keeps your key outside the agent sandbox. Changing endpoint or protocol requires a new key."));
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_3()
+                    .child(field("Model", &self.model))
+                    .child(div().flex().gap_1().children(providers)),
+            )
+            .child(field("Endpoint   ·   Full POST URL", &self.endpoint))
+            .child(field(key_title, &self.key))
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .gap_3()
+                    .child(field(
+                        "Context window   ·   New conversations",
+                        &self.context_window,
+                    ))
+                    .child(compact),
+            )
+            .child(div().text_xs().text_color(p.fg2).child(
+                "Keys stay outside the sandbox. Changing endpoint or protocol requires a new key.",
+            ));
         let actions = div()
             .flex()
             .gap_3()

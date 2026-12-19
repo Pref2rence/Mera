@@ -15,6 +15,8 @@ use toml::Value;
 pub struct ModelFields {
     pub provider: String,
     pub model: String,
+    pub context_window: Option<u32>,
+    pub auto_compact: bool,
     pub endpoint: String,
 }
 
@@ -23,6 +25,8 @@ impl From<&Model> for ModelFields {
         Self {
             provider: m.provider.clone(),
             model: m.name.clone(),
+            context_window: m.context_window,
+            auto_compact: m.auto_compact,
             endpoint: m.endpoint.to_string(),
         }
     }
@@ -199,10 +203,19 @@ impl Settings {
             quote(&fields.model),
             quote(&fields.endpoint)
         );
+        let mut text = text;
+        if let Some(size) = fields.context_window {
+            text.push_str(&format!("context_window={size}\n"));
+        }
+        text.push_str(&format!("auto_compact={}\n", fields.auto_compact));
         let config: Value = toml::from_str(&text).map_err(|_| "Invalid settings")?;
         let model = Model::from_config(&config, secret.path())?;
         for item in &others {
-            if self.fields(item)? == ModelFields::from(&model) {
+            let other = self.fields(item)?;
+            if other.model == model.name
+                && other.provider == model.provider
+                && other.endpoint == model.endpoint.as_str()
+            {
                 return Err("Model already saved for this endpoint and protocol");
             }
         }
@@ -321,6 +334,8 @@ mod tests {
         let mut f = ModelFields {
             provider: "openai-responses".into(),
             model: "test".into(),
+            context_window: Some(32000),
+            auto_compact: false,
             endpoint: "https://example.org/responses".into(),
         };
         let save = |f: &ModelFields, key: &str| s.save(&s.binary, f, key, false);

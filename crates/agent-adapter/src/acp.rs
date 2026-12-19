@@ -2,6 +2,8 @@
 //! expire with the turn. Only the project-scoped TARS store survives.
 pub(crate) mod command;
 pub use command::Scope as CommandScope;
+mod controls;
+pub use controls::{SessionControls, SessionOption};
 mod launch;
 mod model;
 mod preferences;
@@ -24,6 +26,11 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub enum Action {
     Inspect,
+    Configure {
+        session: String,
+        key: String,
+        value: String,
+    },
     List,
     Prompt(String),
     New,
@@ -55,6 +62,9 @@ pub enum Event {
     Capabilities(Capabilities),
     Conversations(Vec<Conversation>, Option<String>),
     History(History),
+    Controls(SessionControls),
+    Usage(u64, u64),
+    Context(&'static str),
     Text(String),
     Tool(String),
     Approval {

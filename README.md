@@ -119,6 +119,18 @@ repeat tool calls. If a saved conversation cannot load, use **History** to
 select another or choose **New**.
 If a request fails, inspect the canvas before retrying.
 
+Choose **Session** in an open conversation to change TARS permissions or
+reasoning effort. Use **New** to set them before the first prompt. TARS
+saves these settings per conversation. Mera offers only **read-only** and
+**ask** within the selected sandbox. Neither expands host access. Reasoning
+choices come from TARS and may vary in support at the model endpoint.
+
+In **Settings → Agent**, set the model's **Context window** in tokens and
+choose **Auto compact** for new conversations. Existing conversations keep
+their saved limits. Leave the window blank if unknown. TARS reports estimated
+usage when available. Automatic compaction may use the model to summarize
+older messages. The panel shows progress during the turn.
+
 To exercise the complete Rust adapter with a local model fixture, set
 `MERA_TARS_BIN` and run
 `cargo test -p mera-agent-adapter --test mcp_http hosted_tars -- --ignored`.

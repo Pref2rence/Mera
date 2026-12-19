@@ -33,6 +33,8 @@ pub struct AgentPanel {
     sessions: Vec<Conversation>,
     current: Option<String>,
     picker: bool,
+    session: Option<mera_agent_adapter::acp::SessionControls>,
+    expanded: bool,
     scroll: ScrollHandle,
     approval: Option<(String, oneshot::Sender<bool>)>,
     _subs: Vec<Subscription>,
@@ -78,6 +80,8 @@ impl AgentPanel {
             sessions: vec![],
             current: None,
             picker: false,
+            session: None,
+            expanded: false,
             scroll: ScrollHandle::new(),
             approval: None,
             _subs: vec![enter, projects],
@@ -135,6 +139,8 @@ impl AgentPanel {
     fn changed_scope(&mut self, cx: &mut Context<Self>) {
         self.history.clear();
         self.current = None;
+        self.session = None;
+        self.expanded = false;
         self.sessions.clear();
         self.picker = false;
         if self.active {
@@ -243,6 +249,7 @@ impl AgentPanel {
         if self.running || self.loading {
             return;
         }
+        let configuring = matches!(action, Action::Configure { .. });
         let user = match &action {
             Action::Prompt(text) => Some(text.clone()),
             _ => None,
@@ -272,6 +279,8 @@ impl AgentPanel {
             self.status = "Working…".into();
             self.history
                 .push_str(&format!("\nYou   {prompt}\n\nTARS   "));
+        } else if configuring {
+            self.status = "Saving session settings…".into();
         } else {
             self.status = "Loading conversations…".into();
         }
@@ -286,6 +295,24 @@ impl AgentPanel {
                         }
                         match event {
                             Event::Capabilities(_) => {}
+                            Event::Controls(mut state) => {
+                                if let Some(old) = &panel.session
+                                    && old.id == state.id
+                                    && state.usage.is_none()
+                                {
+                                    state.usage = old.usage
+                                }
+                                panel.current = Some(state.id.clone());
+                                panel.session = Some(state);
+                            }
+                            Event::Usage(used, size) => {
+                                if let Some(state) = &mut panel.session {
+                                    state.usage = Some((used, size))
+                                }
+                            }
+                            Event::Context(message) => {
+                                panel.history.push_str(&format!("\n› {message}\n"))
+                            }
                             Event::Conversations(sessions, current) => {
                                 panel.sessions = sessions;
                                 panel.current = current;
@@ -294,6 +321,9 @@ impl AgentPanel {
                             Event::History(history) => {
                                 panel.sessions = history.sessions;
                                 panel.current = history.current;
+                                if panel.current.is_none() {
+                                    panel.session = None;
+                                }
                                 panel.history = history.transcript;
                                 panel.picker = false;
                             }
@@ -333,6 +363,102 @@ impl AgentPanel {
         .detach()
     }
 
+    fn session_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(state) = &self.session else {
+            return div().when(self.selected.is_some() && !self.running, |el| {
+                el.text_xs()
+                    .child("Choose New to set permissions and reasoning before sending.")
+            });
+        };
+        let p = MeraPalette::for_theme(cx.theme());
+        let summary = state
+            .options
+            .iter()
+            .map(|o| o.current.as_str())
+            .collect::<Vec<_>>()
+            .join(" · ");
+        let usage = state.usage.map(|(used, size)| {
+            format!(
+                "Context ~{used} / {size} tokens · {:.0}%",
+                100. * used as f64 / size as f64
+            )
+        });
+        let idle = !self.running && !self.loading;
+        let header = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .child(format!("TARS · {summary}")),
+            )
+            .when(idle, |row| {
+                row.child(
+                    Button::new("session-options")
+                        .small()
+                        .label(if self.expanded { "Done" } else { "Session" })
+                        .on_click(cx.listener(|panel, _, _, cx| {
+                            panel.expanded = !panel.expanded;
+                            cx.notify();
+                        })),
+                )
+            });
+        let rows = state.options.iter().map(|option| {
+            let key = option.key;
+            let title = if key == "mode" {
+                "Permissions · within the workspace sandbox"
+            } else {
+                "Reasoning effort"
+            };
+            let buttons = option.choices.iter().enumerate().map(|(ix, value)| {
+                let session = state.id.clone();
+                let value = value.clone();
+                Button::new((key, ix))
+                    .small()
+                    .when(value == option.current, |b| b.primary())
+                    .label(value.clone())
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        let action = Action::Configure {
+                            session: session.clone(),
+                            key: key.to_owned(),
+                            value: value.clone(),
+                        };
+                        panel.request(action, cx);
+                    }))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(title)
+                .child(div().flex().flex_wrap().gap_1().children(buttons))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .text_xs()
+            .text_color(p.fg2)
+            .child(header)
+            .when_some(usage, |row, usage| row.child(usage))
+            .when(self.expanded && idle, |col| {
+                let options = div()
+                    .p_2()
+                    .rounded(px(RADIUS_SM))
+                    .bg(p.surface)
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .children(rows);
+                col.child(options.when(state.usage.is_none(), |el| {
+                    el.child("Usage unavailable. Set a context window for new chats in Settings.")
+                }))
+            })
+    }
+
     fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
         if let Some((_, tx)) = self.approval.take() {
             let _ = tx.send(allow);
@@ -358,7 +484,11 @@ impl Render for AgentPanel {
             .child(div().font_semibold().text_color(p.agent).child("TARS"))
             .child(div().text_xs().text_color(p.fg3).child(project));
         let intro=div().p_3().rounded(px(RADIUS_SM)).bg(p.agent_soft).text_color(p.fg)
-            .child("Ask TARS to arrange notes or inspect your canvas. Review each Mera tool call before it runs. Add a trusted workspace folder to get started.");
+            .child(if self.selected.is_none() {
+                "Add a trusted workspace folder to get started."
+            } else {
+                "Ask TARS to inspect your canvas or arrange notes. Review each Mera tool call before it runs."
+            });
         let session_title = self
             .sessions
             .iter()
@@ -534,6 +664,7 @@ impl Render for AgentPanel {
             )
             .child(controls)
             .child(conversations)
+            .when(!self.picker, |el| el.child(self.session_controls(cx)))
             .when(self.picker, |el| {
                 el.child(
                     div()

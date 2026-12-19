@@ -1,5 +1,5 @@
 use super::{Action, Client, Event, INVALID, Result, Value, json};
-use crate::acp::{Conversation, History};
+use crate::acp::{Conversation, History, SessionControls};
 use std::{fs, io::Write, path::Path};
 
 #[derive(Default)]
@@ -123,24 +123,64 @@ impl Client<'_> {
             Action::New | Action::History(Some(_)) => saved(&path).unwrap_or_default(),
             _ => saved(&path)?,
         };
-        if matches!(action, Action::Prompt(_)) {
-            if let Some(id) = previous {
+        let mut controls = None;
+        if matches!(action, Action::Prompt(_) | Action::Configure { .. }) {
+            if let Action::Configure { session, .. } = action
+                && previous.as_ref() != Some(session)
+            {
+                return Err("Conversation changed. Reload settings.");
+            }
+            let mut state = if let Some(id) = previous {
                 params["sessionId"] = json!(id);
-                self.rpc(2, "session/resume", params).await?;
-                self.session = Some(id);
+                self.session = Some(id.clone());
+                SessionControls::parse(&id, &self.rpc(2, "session/resume", params).await?)?
             } else {
-                let id = session_id(&self.rpc(2, "session/new", params).await?)?;
+                let result = self.rpc(2, "session/new", params).await?;
+                let id = session_id(&result)?;
+                let state = SessionControls::parse(&id, &result)?;
                 save(&path, &id)?;
                 self.session = Some(id);
+                state
+            };
+            if let Action::Configure {
+                session,
+                key,
+                value,
+            } = action
+            {
+                if !state.allows(key, value) {
+                    return Err("Unsupported TARS session setting");
+                }
+                let response = self
+                    .rpc(
+                        6,
+                        "session/set_config_option",
+                        json!({"sessionId":session,"configId":key,"value":value}),
+                    )
+                    .await?;
+                state = SessionControls::parse(session, &response)?;
+                if !state
+                    .options
+                    .iter()
+                    .any(|o| o.key == key && o.current == *value)
+                {
+                    return Err("TARS did not apply the requested setting");
+                }
             }
-            return Ok(());
+            state.usage = self.usage;
+            return self
+                .tx
+                .send(Event::Controls(state))
+                .await
+                .map_err(|_| "Panel closed");
         }
 
         let fresh = matches!(action, Action::New);
         if fresh {
-            self.session = Some(session_id(
-                &self.rpc(2, "session/new", params.clone()).await?,
-            )?);
+            let result = self.rpc(2, "session/new", params.clone()).await?;
+            let id = session_id(&result)?;
+            controls = Some(SessionControls::parse(&id, &result)?);
+            self.session = Some(id);
         }
         let sessions = self.conversations().await?;
         let chosen = match action {
@@ -157,11 +197,23 @@ impl Client<'_> {
             if !fresh {
                 self.session = Some(id.clone());
                 params["sessionId"] = json!(id);
-                self.rpc(5, "session/load", params).await?;
+                let response = self.rpc(5, "session/load", params).await?;
+                controls = Some(SessionControls::parse(id, &response)?);
+                // TARS sends initial usage after the load response. Drain through
+                // a read-only RPC before closing this short-lived connection.
+                self.rpc(7, "session/list", json!({"cwd":self.launch.cwd}))
+                    .await?;
             }
             if previous.as_ref() != Some(id) {
                 save(&path, id)?;
             }
+        }
+        if let Some(mut state) = controls {
+            state.usage = self.usage;
+            self.tx
+                .send(Event::Controls(state))
+                .await
+                .map_err(|_| "Panel closed")?;
         }
         self.tx
             .send(Event::History(History {
