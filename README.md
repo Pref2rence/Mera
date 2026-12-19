@@ -233,6 +233,16 @@ ID in the same timeline snapshot. A retry keeps the original destination.
 If saving fails, **Refresh** in Tasks retries delivery while the record is
 retained. Manual jobs and older jobs without a topic remain in Tasks.
 
+In **Tasks**, choose **Enable daily** to schedule one read-only board
+summary per day for this project. It runs at 09:00 in the system time
+zone recorded when you enable it. The schedule starts disabled. Disable
+and re-enable it to adopt a new time zone. Mera shows the next date and
+most recent skipped date. It skips occurrences missed while closed, ones
+at least a minute late after sleep, and ones without space in the queue.
+**Disable daily** stops future occurrences. Cancel already queued work
+separately. Daily summaries run locally without a model call, shell
+command, or permission grant.
+
 Each project has a single FIFO worker and a single writer for
 `projects/<id>/tasks.json`. A workspace runs at most two jobs at once.
 A queue holds up to 256 records, evicting the oldest terminal record when

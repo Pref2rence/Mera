@@ -1,4 +1,4 @@
-use super::{TaskFailure, TaskKind, TaskRecord, TaskResult};
+use super::{DailySummary, TaskFailure, TaskKind, TaskRecord, TaskResult};
 use crate::{
     AppHostError, AppHostResult, BoardService,
     document_store::{read_document, write_document},
@@ -34,12 +34,17 @@ pub(super) enum Message {
     ),
     Get(String, Reply<TaskRecord>),
     Cancel(String, Option<CommandActor>, Reply<TaskRecord>),
+    Daily(Reply<Option<DailySummary>>),
+    SetDaily(Option<DailySummary>, Reply<()>),
+    Tick,
     List(Reply<Vec<TaskRecord>>),
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Journal {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    daily: Option<DailySummary>,
     version: u32,
     next: u64,
     records: Vec<TaskRecord>,
@@ -173,6 +178,7 @@ impl Queue {
             .await?
             .unwrap_or(Journal {
                 version: 1,
+                daily: None,
                 next: 1,
                 records: vec![],
             });
@@ -216,11 +222,72 @@ impl Queue {
         Ok(())
     }
 
+    async fn tick(&mut self, stamp: jiff::Timestamp, recovering: bool) -> AppHostResult<()> {
+        let Some(daily) = &mut self.journal.daily else {
+            return Ok(());
+        };
+        if daily.next > stamp {
+            return Ok(());
+        }
+        let due = daily.next.as_millisecond();
+        let rows = &mut self.journal.records;
+        let id = format!("daily-{due}");
+        let full = rows.len() >= LIMIT && !rows.iter().any(|r| r.state.is_terminal());
+        let skip = recovering || full || stamp.as_millisecond().saturating_sub(due) >= 60_000;
+        daily
+            .advance(stamp, skip)
+            .map_err(|_| error(&self.path, "cannot advance daily summary"))?;
+        if !skip && !rows.iter().any(|r| r.id == id) {
+            if rows.len() >= LIMIT
+                && let Some(i) = rows.iter().position(|r| r.state.is_terminal())
+            {
+                rows.remove(i);
+            }
+            rows.push(TaskRecord {
+                id,
+                project: self.project.clone(),
+                actor: CommandActor::new(mera_core::command::CommandActorKind::System)
+                    .with_id("daily-summary"),
+                request: None,
+                origin: None,
+                kind: TaskKind::BoardSummary,
+                state: TaskState::Queued,
+                created_ms: stamp.as_millisecond(),
+                updated_ms: stamp.as_millisecond(),
+                result: None,
+                failure: None,
+            });
+        }
+        self.save().await
+    }
+
+    fn timer(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let due = self.journal.daily.as_ref().map(|s| s.next.as_millisecond());
+        async move {
+            let Some(due) = due else {
+                return std::future::pending().await;
+            };
+            let ms = due.saturating_sub(now()).clamp(0, 30_000);
+            if ms > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(ms as u64)).await;
+            }
+        }
+    }
+
     // A failed commit terminates this owner. The next request must reopen
     // the durable version rather than observe speculative in-memory state.
     async fn handle(&mut self, message: Message) -> AppHostResult<()> {
         let rows = &mut self.journal.records;
         match message {
+            Message::Daily(reply) => {
+                let _ = reply.send(Ok(self.journal.daily.clone()));
+            }
+            Message::SetDaily(schedule, reply) => {
+                self.journal.daily = schedule;
+                self.save().await?;
+                let _ = reply.send(Ok(()));
+            }
+            Message::Tick => self.tick(jiff::Timestamp::now(), false).await?,
             Message::List(reply) => {
                 let _ = reply.send(Ok(rows.clone()));
             }
@@ -361,6 +428,7 @@ impl Queue {
         if recovered {
             self.save().await?;
         }
+        self.tick(jiff::Timestamp::now(), true).await?;
         'work: loop {
             // Keep our place in the workspace semaphore while queries arrive.
             // Drop the waiter if the last queued task is cancelled.
@@ -375,6 +443,7 @@ impl Queue {
                 tokio::select! {
                     biased;
                     _ = stop.cancelled() => return Ok(()),
+                    _=self.timer()=>self.tick(jiff::Timestamp::now(),false).await?,
                     slot = &mut permit, if pending => break slot.expect("workspace semaphore stays open"),
                     message = rx.recv() => {
                         let Some(message) = message else {return Ok(())};
@@ -416,6 +485,7 @@ impl Queue {
                     biased;
                     _ = stop.cancelled() => None,
                     result = &mut execution => Some(Ok(result)),
+                    _=self.timer()=>Some(Err(Message::Tick)),
                     message = rx.recv() => message.map(Err),
                 };
                 let outcome = match event {
@@ -498,4 +568,48 @@ async fn execute(boards: &BoardService, task: &TaskRecord) -> Result<TaskResult,
             })
         }
     }
+}
+
+#[tokio::test]
+async fn daily_occurrence_and_cursor_commit_together() {
+    use crate::{WorkspaceHost, WorkspaceScope};
+    let dir = tempfile::tempdir().unwrap();
+    let host = WorkspaceHost::try_with_defaults(WorkspaceScope::new("daily"), dir.path())
+        .await
+        .unwrap();
+    let project = ProjectId::new("default");
+    let paths = host.project_service().paths().clone();
+    host.shutdown().await;
+    let open = || Queue::open(&paths, &project, tokio::sync::watch::channel(()).0);
+    let mut q = open().await.unwrap();
+    let before = "2026-11-01T13:59:59Z".parse().unwrap();
+    let due = "2026-11-01T14:00:00Z".parse().unwrap();
+    q.journal.daily = Some(DailySummary::new("America/New_York".into(), before).unwrap());
+    q.tick(before, false).await.unwrap();
+    assert!(q.journal.records.is_empty());
+    q.tick(due, false).await.unwrap();
+    drop(q);
+    let mut q = open().await.unwrap();
+    q.tick(due, false).await.unwrap();
+    assert_eq!(q.journal.records.len(), 1);
+    assert_eq!(
+        q.journal.records[0].id,
+        format!("daily-{}", due.as_millisecond())
+    );
+    assert_eq!(q.journal.records[0].kind, TaskKind::BoardSummary);
+    q.tick("2026-11-05T15:00:00Z".parse().unwrap(), true)
+        .await
+        .unwrap();
+    drop(q);
+    let q = open().await.unwrap();
+    assert_eq!(q.journal.records.len(), 1);
+    let daily = q.journal.daily.unwrap();
+    assert_eq!(
+        daily.next,
+        "2026-11-06T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    assert_eq!(
+        daily.last_skipped,
+        Some("2026-11-05T14:00:00Z".parse().unwrap())
+    );
 }

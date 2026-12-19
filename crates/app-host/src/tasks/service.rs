@@ -138,6 +138,29 @@ impl TaskService {
         .await
     }
 
+    pub async fn daily_summary(
+        &self,
+        project: &ProjectId,
+    ) -> AppHostResult<Option<super::DailySummary>> {
+        self.call(project, Message::Daily).await
+    }
+    /// Passing None disables future occurrences without cancelling accepted work.
+    pub async fn set_daily_summary(
+        &self,
+        project: &ProjectId,
+        zone: Option<String>,
+    ) -> AppHostResult<()> {
+        let schedule = zone
+            .map(|zone| super::DailySummary::new(zone, jiff::Timestamp::now()))
+            .transpose()
+            .map_err(|_| AppHostError::Io {
+                path: self.paths.project_dir(project.as_str()),
+                message: "invalid daily summary time zone".into(),
+            })?;
+        self.call(project, |reply| Message::SetDaily(schedule, reply))
+            .await
+    }
+
     pub async fn list(&self, project: &ProjectId) -> AppHostResult<Vec<TaskRecord>> {
         self.call(project, Message::List).await
     }
@@ -250,4 +273,70 @@ impl Drop for TaskService {
     fn drop(&mut self) {
         self.closed.cancel();
     }
+}
+
+#[tokio::test]
+async fn daily_tick_wakes_idle_worker_and_disable_survives_reopen() {
+    use crate::{WorkspaceHost, WorkspaceScope};
+    let dir = tempfile::tempdir().unwrap();
+    let project = ProjectId::new("default");
+    let open = || WorkspaceHost::try_with_defaults(WorkspaceScope::new("daily-test"), dir.path());
+    let host = open().await.unwrap();
+    let service = host.task_service();
+    assert!(service.daily_summary(&project).await.unwrap().is_none());
+    assert!(
+        service
+            .set_daily_summary(&project, Some("Invalid/Zone".into()))
+            .await
+            .is_err()
+    );
+    let mut changes = service.subscribe();
+    let due =
+        jiff::Timestamp::from_millisecond(jiff::Timestamp::now().as_millisecond() + 100).unwrap();
+    let schedule = super::DailySummary {
+        zone: "UTC".into(),
+        next: due,
+        last_skipped: None,
+    };
+    service
+        .call(&project, |reply| Message::SetDaily(Some(schedule), reply))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            changes.changed().await.unwrap();
+            let rows = service.list(&project).await.unwrap();
+            if rows.iter().any(|row| row.state.is_terminal()) {
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].state, mera_core::task::TaskState::Completed);
+                assert!(rows[0].origin.is_none());
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    let next = service.daily_summary(&project).await.unwrap().unwrap();
+    assert!(next.next > due);
+    host.shutdown().await;
+    let host = open().await.unwrap();
+    assert_eq!(
+        host.task_service().daily_summary(&project).await.unwrap(),
+        Some(next)
+    );
+    host.task_service()
+        .set_daily_summary(&project, None)
+        .await
+        .unwrap();
+    host.shutdown().await;
+    let host = open().await.unwrap();
+    assert!(
+        host.task_service()
+            .daily_summary(&project)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(host.task_service().list(&project).await.unwrap().len(), 1);
+    host.shutdown().await;
 }

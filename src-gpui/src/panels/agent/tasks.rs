@@ -5,6 +5,8 @@ use mera_core::command::{CommandActor, CommandActorKind};
 #[derive(Default)]
 pub(super) struct Drawer {
     pub(super) open: bool,
+    local_zone: Option<String>,
+    daily: Option<mera_app_host::tasks::DailySummary>,
     rows: Vec<TaskRecord>,
     busy: bool,
     failed: bool,
@@ -14,6 +16,7 @@ pub(super) struct Drawer {
 enum Action {
     List,
     Submit,
+    Daily(Option<String>),
     Cancel(String),
 }
 
@@ -96,9 +99,17 @@ impl AgentPanel {
         let workspace = bridge.desktop_host().workspace_arc();
         self.jobs.busy = true;
         cx.notify();
-        let request = bridge
-            .runtime()
-            .spawn(async move { request_jobs(workspace.task_service(), project, action).await });
+        let request = bridge.runtime().spawn(async move {
+            let local = jiff::tz::TimeZone::try_system()
+                .ok()
+                .and_then(|tz| tz.iana_name().map(str::to_owned));
+            let tasks = workspace.task_service();
+            let rows = request_jobs(tasks, project.clone(), action).await?;
+            tasks
+                .daily_summary(&project)
+                .await
+                .map(|daily| (rows, daily, local))
+        });
         cx.spawn(async move |this, cx| {
             let result = request.await;
             _ = this.update(cx, |panel, cx| {
@@ -107,7 +118,9 @@ impl AgentPanel {
                 }
                 panel.jobs.busy = false;
                 panel.jobs.failed = match result {
-                    Ok(Ok(rows)) => {
+                    Ok(Ok((rows, daily, local))) => {
+                        panel.jobs.local_zone = local;
+                        panel.jobs.daily = daily;
                         panel.jobs.rows = rows;
                         panel.receive_jobs(cx);
                         false
@@ -121,6 +134,70 @@ impl AgentPanel {
             });
         })
         .detach();
+    }
+
+    fn daily_controls(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        let daily = self.jobs.daily.as_ref();
+        let enabled = daily.is_some();
+        let local = self.jobs.local_zone.clone();
+        let zone = daily
+            .map(|d| d.zone.clone())
+            .or_else(|| local.clone())
+            .unwrap_or_else(|| "Zone unavailable".into());
+        let date = |stamp: jiff::Timestamp| {
+            stamp
+                .in_tz(&zone)
+                .map(|z| z.date().to_string())
+                .unwrap_or_else(|_| "unavailable".into())
+        };
+        let next = daily
+            .map(|d| format!("Next {} · 09:00", date(d.next)))
+            .unwrap_or_else(|| "Daily summary · 09:00".into());
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(next)
+                            .child(div().text_color(p.fg2).child(zone.clone())),
+                    )
+                    .child(
+                        Button::new("daily-board")
+                            .small()
+                            .label(if enabled {
+                                "Disable daily"
+                            } else {
+                                "Enable daily"
+                            })
+                            .tooltip(
+                                "Daily board summary while Mera is open. Missed runs are skipped.",
+                            )
+                            .disabled(
+                                self.jobs.busy || self.jobs.failed || (!enabled && local.is_none()),
+                            )
+                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                panel.update_jobs(
+                                    Action::Daily(if enabled { None } else { local.clone() }),
+                                    cx,
+                                )
+                            })),
+                    ),
+            )
+            .when_some(daily.and_then(|d| d.last_skipped), |col, t| {
+                col.child(
+                    div()
+                        .text_color(p.warn)
+                        .child(format!("Last skipped · {}", date(t))),
+                )
+            })
     }
 
     pub(super) fn render_jobs(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
@@ -160,6 +237,7 @@ impl AgentPanel {
                             ),
                     ),
             )
+            .child(self.daily_controls(p, cx))
             .when_some(self.activity.background, |col, n| {
                 col.child(format!("TARS · {n} background (last report)"))
             })
@@ -246,6 +324,7 @@ async fn request_jobs(
                 )
                 .await?;
         }
+        Action::Daily(zone) => tasks.set_daily_summary(&project, zone).await?,
         Action::Cancel(id) => {
             tasks.cancel(&project, &id).await?;
         }

@@ -1,5 +1,7 @@
 //! Persistent host-owned work. Each project has one writer and FIFO worker.
 //! Only typed, restart-safe requests can be recovered from disk.
+mod daily;
+pub use daily::DailySummary;
 mod queue;
 mod service;
 
