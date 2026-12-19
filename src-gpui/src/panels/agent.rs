@@ -1,5 +1,6 @@
 mod form;
 mod store;
+mod tasks;
 mod timeline;
 
 use self::form::PendingElicitation;
@@ -34,6 +35,7 @@ pub struct AgentSurfaceRequest(pub PersistedAgentSurface);
 impl gpui_kit::EventEmitter<AgentSurfaceRequest> for AgentPanel {}
 
 pub struct AgentPanel {
+    jobs: tasks::Drawer,
     activity: Activity,
     model: String,
     store: Entity<BoardStore>,
@@ -95,6 +97,7 @@ impl AgentPanel {
             let epoch = store.read(cx).project_epoch();
             if epoch != this.epoch {
                 this.epoch = epoch;
+                this.jobs = Default::default();
                 this.load_project_timeline(cx);
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -134,6 +137,7 @@ impl AgentPanel {
         })
         .detach();
         let mut panel = Self {
+            jobs: Default::default(),
             activity,
             model: Self::model_label(&store, cx),
             selected: None,
@@ -732,10 +736,21 @@ impl AgentPanel {
                             })),
                     )
                     .child(
+                        Button::new("project-tasks")
+                            .small()
+                            .label(if self.jobs.open {
+                                "Hide tasks"
+                            } else {
+                                "Tasks"
+                            })
+                            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_jobs(cx))),
+                    )
+                    .child(
                         Button::new("tars-menu-toggle")
                             .small()
                             .label(if self.menu_open { "Done" } else { "⋯" })
                             .on_click(cx.listener(|panel, _, _, cx| {
+                                panel.jobs.open = false;
                                 panel.menu_open = !panel.menu_open;
                                 cx.notify();
                             })),
@@ -1630,7 +1645,7 @@ impl Render for AgentPanel {
             .gap_2()
             .text_sm()
             .text_color(p.fg)
-            .child(self.render_header(&p, cx))
+            .child(self.render_header(&p, cx)).when(self.jobs.open, |col| col.child(self.render_jobs(&p,cx)))
             .when(self.menu_open, |col| {
                 col.child(self.render_menu_drawer(&p, cx))
             })

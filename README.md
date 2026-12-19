@@ -188,8 +188,11 @@ To exercise the complete Rust adapter with a local model fixture, set
 `WorkspaceHost::task_service()` supports submit, list, get and cancel for
 project tasks. The first supported job, `BoardSummary`, records the board
 version and item count at execution time. This host API is independent of
-ACP connections. The desktop task center, MCP submission and background
-shell execution are not available yet.
+ACP connections. In the GPUI TARS panel, open **Tasks** and choose
+**Summarize board**. The drawer refreshes while work is pending and lets
+you cancel unfinished jobs. Reopen it or choose **Refresh** to reload
+project history. The TARS background count is a separate last reported
+value. MCP submission and background shell execution remain unavailable.
 
 Each project has a single FIFO worker and a single writer for
 `projects/<id>/tasks.json`. A workspace runs at most two jobs at once.
