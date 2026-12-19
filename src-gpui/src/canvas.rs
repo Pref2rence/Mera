@@ -1197,6 +1197,9 @@ impl BoardCanvasPanel {
             can_redo,
         } = hud;
 
+        let view_w = f32::from(self.bounds_cell.get().size.width);
+        let (stack_hud, compact_hud) = hud_layout(view_w, self.inspector_open);
+
         let divider = || div().w(px(1.)).h(px(16.)).mx_0p5().bg(palette.hair);
 
         let left_pill = div()
@@ -1310,7 +1313,11 @@ impl BoardCanvasPanel {
                             .text_xs()
                             .font_medium()
                             .text_color(palette.accent)
-                            .child(format!("{selection_count} selected")),
+                            .child(if compact_hud {
+                                format!("{selection_count} sel")
+                            } else {
+                                format!("{selection_count} selected")
+                            }),
                     )
                     .child(
                         div()
@@ -1424,20 +1431,38 @@ impl BoardCanvasPanel {
                     .child("Fit"),
             );
 
+        let (first_pill, second_pill) = if stack_hud {
+            (right_pill.into_any_element(), left_pill.into_any_element())
+        } else {
+            (left_pill.into_any_element(), right_pill.into_any_element())
+        };
         div()
             .absolute()
             .bottom(px(16.))
             .left_0()
             .right_0()
-            .when(self.inspector_open, |el| el.pr(px(INSPECTOR_WIDTH + 16.0)))
+            .px_2()
+            .when(self.inspector_open, |el| el.pr(px(INSPECTOR_WIDTH + 24.0)))
             .flex()
-            .justify_center()
-            .items_center()
-            .gap_3()
-            .child(left_pill)
-            .child(right_pill)
+            .when(stack_hud, |el| el.flex_col().items_center().gap_1p5())
+            .when(!stack_hud, |el| el.justify_center().items_center().gap_3())
+            .child(first_pill)
+            .child(second_pill)
             .into_any_element()
     }
+}
+
+fn hud_layout(view_w: f32, inspector_open: bool) -> (bool, bool) {
+    if view_w <= 1.0 {
+        return (false, false);
+    }
+    let avail = view_w
+        - if inspector_open {
+            INSPECTOR_WIDTH + 24.0
+        } else {
+            16.0
+        };
+    (avail < 580.0, avail < 430.0)
 }
 
 fn lock_badge(palette: &MeraPalette, icon_px: f32) -> AnyElement {
