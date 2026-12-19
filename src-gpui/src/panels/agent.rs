@@ -8,17 +8,20 @@ use self::store::ProjectTimeline;
 use self::timeline::TimelineState;
 use crate::prefs::PersistedAgentSurface;
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{
+    FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_FULL, RADIUS_SM, RADIUS_XL, RADIUS_XS,
+};
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, ParentElement as _,
-    PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Window, div, px,
+    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
+    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
 use mera_agent_adapter::acp::{
     Access, Action, Activity, Conversation, ElicitationResponse, Event, MAX_ATTACHMENTS_PER_PROMPT,
@@ -48,6 +51,7 @@ pub struct AgentPanel {
     model: String,
     store: Entity<BoardStore>,
     input: Entity<TextareaState>,
+    input_focused: bool,
     epoch: u64,
     surface: PersistedAgentSurface,
     minibar_expanded: bool,
@@ -86,8 +90,7 @@ impl AgentPanel {
         cx: &mut Context<Self>,
     ) -> Self {
         let input = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Ask TARS about this canvas… (Cmd/Ctrl+Enter to send)")
+            TextareaState::new(window, cx).placeholder("Ask anything about this canvas…")
         });
         let epoch = store.read(cx).project_epoch();
         let (app_data, project_id) = {
@@ -102,17 +105,34 @@ impl AgentPanel {
         if !project_timeline.active_items.is_empty() {
             timeline.load(project_timeline.active_items.clone());
         }
-        let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
-            if matches!(
-                event,
-                InputEvent::PressEnter {
-                    secondary: true,
-                    ..
-                }
-            ) {
-                this.send(window, cx);
-            }
-        });
+        let enter =
+            cx.subscribe_in(
+                &input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter {
+                        secondary: true, ..
+                    } => {
+                        this.send(window, cx);
+                    }
+                    InputEvent::Focus => {
+                        if !this.input_focused {
+                            this.input_focused = true;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Blur => {
+                        if this.input_focused {
+                            this.input_focused = false;
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Change => {
+                        cx.notify();
+                    }
+                    _ => {}
+                },
+            );
         let projects = cx.observe_in(&store, window, |this, store, window, cx| {
             let epoch = store.read(cx).project_epoch();
             if epoch != this.epoch {
@@ -177,6 +197,7 @@ impl AgentPanel {
             access: Access::Read,
             store,
             input,
+            input_focused: false,
             epoch,
             surface,
             minibar_expanded: true,
@@ -830,21 +851,56 @@ impl AgentPanel {
         }
     }
 
+    fn render_brand_mark(p: &MeraPalette) -> impl IntoElement {
+        const SIZE: f32 = 34.0;
+        const CENTER: f32 = SIZE * 0.5;
+        let mut mark = div().relative().w(px(SIZE)).h(px(SIZE)).flex_shrink_0();
+        for i in 0..12 {
+            let angle = (i as f32) * std::f32::consts::TAU / 12.0;
+            let r = 13.0;
+            let d = if i % 2 == 0 { 3.0 } else { 2.5 };
+            let x = CENTER + angle.cos() * r - d * 0.5;
+            let y = CENTER + angle.sin() * r - d * 0.5;
+            mark = mark.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(d))
+                    .h(px(d))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(p.fg2.opacity(0.35 + 0.55 * (i as f32 / 12.0))),
+            );
+        }
+        for i in 0..8 {
+            let angle = (i as f32) * std::f32::consts::TAU / 8.0 + 0.25;
+            let r = 7.5;
+            let d = 2.0;
+            let x = CENTER + angle.cos() * r - d * 0.5;
+            let y = CENTER + angle.sin() * r - d * 0.5;
+            mark = mark.child(
+                div()
+                    .absolute()
+                    .left(px(x))
+                    .top(px(y))
+                    .w(px(d))
+                    .h(px(d))
+                    .rounded(px(RADIUS_FULL))
+                    .bg(p.fg3.opacity(0.55)),
+            );
+        }
+        mark
+    }
+
     fn render_header(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let a = &self.activity;
         let (dot_color, phase_label) = match a.phase {
             Phase::Connecting => (p.fg2, "Connecting"),
             Phase::Running => (p.agent, "Running"),
-            Phase::Idle => (p.ok, "Idle"),
+            Phase::Idle => (p.ok, ""),
             Phase::Closing => (p.fg2, "Closing"),
             Phase::Disconnected => (p.fg3, ""),
         };
-        let project = self
-            .store
-            .read(cx)
-            .active_project()
-            .map(|proj| proj.name.clone())
-            .unwrap_or_default();
         let active_pill = if self.running && a.phase == Phase::Running {
             let mut parts = Vec::new();
             if !a.tools.is_empty() {
@@ -858,6 +914,20 @@ impl AgentPanel {
             (!phase_label.is_empty()).then(|| phase_label.to_owned())
         };
 
+        let icon_btn = |id: &'static str,
+                        icon: IconName,
+                        tooltip: &'static str,
+                        active: bool,
+                        on_click: fn(&mut Self, &mut Context<Self>)| {
+            Button::new(id)
+                .xsmall()
+                .ghost()
+                .icon(Icon::new(icon).size(px(14.)))
+                .tooltip(tooltip)
+                .when(active, |b| b.text_color(p.fg))
+                .on_click(cx.listener(move |panel, _, _, cx| on_click(panel, cx)))
+        };
+
         div()
             .flex()
             .items_center()
@@ -869,11 +939,34 @@ impl AgentPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_1p5()
                     .min_w_0()
-                    .child(div().text_xs().text_color(dot_color).child("●"))
-                    .child(div().font_semibold().text_color(p.fg).child("TARS"))
-                    .child(div().truncate().text_xs().text_color(p.fg3).child(project))
+                    .child(
+                        div()
+                            .w(px(6.))
+                            .h(px(6.))
+                            .flex_shrink_0()
+                            .rounded(px(RADIUS_FULL))
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(FONT_SIZE_UI))
+                            .font_semibold()
+                            .text_color(p.fg)
+                            .child("TARS"),
+                    )
+                    .child(icon_btn(
+                        "tars-menu-toggle",
+                        IconName::Ellipsis,
+                        "Session, model & tools",
+                        self.menu_open,
+                        |panel, cx| {
+                            panel.jobs.open = false;
+                            panel.menu_open = !panel.menu_open;
+                            cx.notify();
+                        },
+                    ))
                     .when(!self.mcp, |row| {
                         row.child(
                             div()
@@ -881,9 +974,21 @@ impl AgentPanel {
                                 .py(px(1.))
                                 .rounded(px(RADIUS_XS))
                                 .bg(p.ground)
-                                .text_xs()
-                                .text_color(p.fg2)
+                                .text_size(px(FONT_SIZE_CAPTION))
+                                .text_color(p.fg3)
                                 .child("MCP off"),
+                        )
+                    })
+                    .when_some(active_pill, |row, text| {
+                        row.child(
+                            div()
+                                .px_1p5()
+                                .py(px(2.))
+                                .rounded(px(RADIUS_FULL))
+                                .bg(if self.running { p.agent_soft } else { p.ground })
+                                .text_size(px(FONT_SIZE_CAPTION))
+                                .text_color(if self.running { p.agent } else { p.fg2 })
+                                .child(text),
                         )
                     }),
             )
@@ -891,98 +996,68 @@ impl AgentPanel {
                 div()
                     .flex()
                     .items_center()
-                    .gap_1()
+                    .gap(px(2.))
                     .flex_shrink_0()
-                    .when_some(active_pill, |row, text| {
-                        row.child(
-                            div()
-                                .px_1p5()
-                                .py(px(2.))
-                                .rounded(px(RADIUS_XS))
-                                .bg(if self.running { p.agent_soft } else { p.ground })
-                                .text_xs()
-                                .text_color(if self.running { p.agent } else { p.fg2 })
-                                .child(text),
-                        )
-                    })
-                    .child(
-                        Button::new("tars-card-toggle")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.surface == PersistedAgentSurface::Card {
-                                "Dock"
+                    .child(icon_btn(
+                        "project-tasks",
+                        IconName::ListTodo,
+                        if self.jobs.open {
+                            "Hide tasks"
+                        } else {
+                            "Tasks"
+                        },
+                        self.jobs.open,
+                        |panel, cx| panel.toggle_jobs(cx),
+                    ))
+                    .child(icon_btn(
+                        "tars-card-toggle",
+                        IconName::PictureInPicture2,
+                        if self.surface == PersistedAgentSurface::Card {
+                            "Dock on right"
+                        } else {
+                            "Float as canvas card"
+                        },
+                        self.surface == PersistedAgentSurface::Card,
+                        |panel, cx| {
+                            let next = if panel.surface == PersistedAgentSurface::Card {
+                                PersistedAgentSurface::Dock
                             } else {
-                                "Card"
-                            })
-                            .tooltip(if self.surface == PersistedAgentSurface::Card {
-                                "Dock on right"
+                                PersistedAgentSurface::Card
+                            };
+                            cx.emit(AgentSurfaceRequest(next));
+                        },
+                    ))
+                    .child(icon_btn(
+                        "tars-surface-toggle",
+                        if self.surface == PersistedAgentSurface::Focus {
+                            IconName::Minimize2
+                        } else {
+                            IconName::Maximize2
+                        },
+                        if self.surface == PersistedAgentSurface::Focus {
+                            "Dock on right"
+                        } else {
+                            "Focus mode"
+                        },
+                        self.surface == PersistedAgentSurface::Focus,
+                        |panel, cx| {
+                            let next = if panel.surface == PersistedAgentSurface::Focus {
+                                PersistedAgentSurface::Dock
                             } else {
-                                "Float as canvas card"
-                            })
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                let next = if panel.surface == PersistedAgentSurface::Card {
-                                    PersistedAgentSurface::Dock
-                                } else {
-                                    PersistedAgentSurface::Card
-                                };
-                                cx.emit(AgentSurfaceRequest(next));
-                            })),
-                    )
-                    .child(
-                        Button::new("tars-surface-toggle")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.surface == PersistedAgentSurface::Focus {
-                                "↙"
-                            } else {
-                                "↗"
-                            })
-                            .tooltip(if self.surface == PersistedAgentSurface::Focus {
-                                "Dock on right"
-                            } else {
-                                "Focus mode"
-                            })
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                let next = if panel.surface == PersistedAgentSurface::Focus {
-                                    PersistedAgentSurface::Dock
-                                } else {
-                                    PersistedAgentSurface::Focus
-                                };
-                                cx.emit(AgentSurfaceRequest(next));
-                            })),
-                    )
-                    .child(
-                        Button::new("project-tasks")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.jobs.open {
-                                "Hide tasks"
-                            } else {
-                                "Tasks"
-                            })
-                            .on_click(cx.listener(|panel, _, _, cx| panel.toggle_jobs(cx))),
-                    )
-                    .child(
-                        Button::new("tars-menu-toggle")
-                            .xsmall()
-                            .ghost()
-                            .label(if self.menu_open { "Done" } else { "⋯" })
-                            .on_click(cx.listener(|panel, _, _, cx| {
-                                panel.jobs.open = false;
-                                panel.menu_open = !panel.menu_open;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("tars-collapse")
-                            .xsmall()
-                            .ghost()
-                            .label("×")
-                            .tooltip("Hide TARS panel")
-                            .on_click(cx.listener(|_, _, _, cx| {
-                                cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Collapsed));
-                            })),
-                    ),
+                                PersistedAgentSurface::Focus
+                            };
+                            cx.emit(AgentSurfaceRequest(next));
+                        },
+                    ))
+                    .child(icon_btn(
+                        "tars-collapse",
+                        IconName::ChevronsRight,
+                        "Hide TARS panel",
+                        false,
+                        |_, cx| {
+                            cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Collapsed));
+                        },
+                    )),
             )
     }
 
@@ -1942,156 +2017,299 @@ impl AgentPanel {
                         ),
                 )
             })
-            .child(
-                div()
-                    .p_2()
-                    .rounded(px(RADIUS_SM))
-                    .bg(p.surface)
-                    .border_1()
-                    .border_color(p.hair)
-                    .flex()
-                    .flex_col()
-                    .gap_1p5()
-                    .when(
-                        self.attach_selection || !self.attachments.is_empty(),
-                        |col| {
-                            let selection_count = self.store.read(cx).selection_count();
-                            let chips: Vec<_> = self
-                                .attachments
-                                .iter()
-                                .enumerate()
-                                .map(|(ix, att)| {
-                                    let prefix = match att {
-                                        PromptAttachment::Image { .. } => "Img",
-                                        PromptAttachment::ResourceLink { .. } => "File",
-                                        PromptAttachment::TextResource { .. } => "Ctx",
-                                    };
-                                    let label: String = att.label().chars().take(24).collect();
-                                    Button::new(("remove-att", ix))
-                                        .small()
-                                        .label(format!("{prefix}: {label} ×"))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if ix < this.attachments.len() {
-                                                this.attachments.remove(ix);
-                                                cx.notify();
-                                            }
-                                        }))
-                                })
-                                .collect();
-                            col.child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .when(self.attach_selection && selection_count > 0, |row| {
-                                        row.child(
-                                            Button::new("remove-selection-chip")
-                                                .small()
-                                                .label(format!("Selection ({selection_count}) ×"))
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.attach_selection = false;
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    })
-                                    .children(chips),
-                            )
-                        },
-                    )
-                    .child(Textarea::new(&self.input).appearance(false).h(px(64.)))
-                    .child(
+            .child({
+                let selection_count = self.store.read(cx).selection_count();
+                let has_folder = self.selected.is_some();
+                let has_pills = selection_count > 0 || !self.attachments.is_empty() || has_folder;
+                let has_content = !self.input.read(cx).value().trim().is_empty()
+                    || !self.attachments.is_empty()
+                    || (self.attach_selection && selection_count > 0);
+                let model_unconfigured = self.model == "Set up a model";
+
+                let att_chips: Vec<_> = self
+                    .attachments
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, att)| {
+                        let icon = match att {
+                            PromptAttachment::Image { .. } => IconName::FileImage,
+                            PromptAttachment::ResourceLink { .. }
+                            | PromptAttachment::TextResource { .. } => IconName::FileText,
+                        };
+                        let label: String = att.label().chars().take(22).collect();
                         div()
+                            .id(("remove-att", ix))
+                            .h(px(26.))
+                            .px_2p5()
+                            .rounded(px(RADIUS_FULL))
+                            .border_1()
+                            .border_color(p.hair)
+                            .bg(p.ground)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.hover))
                             .flex()
                             .items_center()
-                            .justify_between()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .child(
-                                        Button::new("tars-scope-toggle")
-                                            .xsmall()
-                                            .ghost()
-                                            .label(scope_label)
+                            .gap_1p5()
+                            .text_size(px(FONT_SIZE_CAPTION))
+                            .text_color(p.fg2)
+                            .child(Icon::new(icon).size(px(12.)).text_color(p.fg3))
+                            .child(div().max_w(px(150.)).truncate().child(label))
+                            .child(Icon::new(IconName::X).size(px(11.)).text_color(p.fg3))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if ix < this.attachments.len() {
+                                    this.attachments.remove(ix);
+                                    cx.notify();
+                                }
+                            }))
+                    })
+                    .collect();
+
+                div()
+                    .px_3p5()
+                    .pt_2p5()
+                    .pb_2p5()
+                    .rounded(px(RADIUS_XL))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if self.input_focused {
+                        p.accent_line
+                    } else {
+                        p.hair_strong
+                    })
+                    .shadow_xs()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(has_pills, |col| {
+                        col.child(
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .gap_1p5()
+                                .when(selection_count > 0, |row| {
+                                    let attached = self.attach_selection;
+                                    row.child(
+                                        div()
+                                            .id("tars-selection-chip")
+                                            .h(px(26.))
+                                            .px_2p5()
+                                            .rounded(px(RADIUS_FULL))
+                                            .border_1()
+                                            .border_color(if attached {
+                                                p.accent_line
+                                            } else {
+                                                p.hair
+                                            })
+                                            .bg(if attached { p.accent_tint } else { p.ground })
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                if attached {
+                                                    s.bg(p.accent_tint)
+                                                } else {
+                                                    s.bg(p.hover)
+                                                }
+                                            })
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(px(FONT_SIZE_CAPTION))
+                                            .text_color(if attached { p.accent } else { p.fg2 })
+                                            .when(attached, |el| el.font_medium())
+                                            .child(Icon::new(IconName::LayoutGrid).size(px(12.)))
+                                            .child(format!("Selection ({selection_count})"))
+                                            .when(attached, |el| {
+                                                el.child(
+                                                    Icon::new(IconName::X)
+                                                        .size(px(11.))
+                                                        .text_color(p.accent),
+                                                )
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.attach_selection = !this.attach_selection;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                                .when(has_folder, |row| {
+                                    row.child(
+                                        div()
+                                            .id("tars-scope-chip")
+                                            .h(px(26.))
+                                            .px_2p5()
+                                            .rounded(px(RADIUS_FULL))
+                                            .border_1()
+                                            .border_color(p.hair)
+                                            .bg(p.ground)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(p.hover))
+                                            .flex()
+                                            .items_center()
+                                            .gap_1p5()
+                                            .text_size(px(FONT_SIZE_CAPTION))
+                                            .text_color(p.fg2)
+                                            .child(
+                                                Icon::new(IconName::FolderOpen)
+                                                    .size(px(12.))
+                                                    .text_color(p.fg3),
+                                            )
+                                            .child(
+                                                div()
+                                                    .max_w(px(160.))
+                                                    .truncate()
+                                                    .child(scope_label.clone()),
+                                            )
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.folder_open = !this.folder_open;
                                                 cx.notify();
                                             })),
                                     )
-                                    .child(
-                                        div()
-                                            .id("tars-model-link")
-                                            .truncate()
-                                            .cursor_pointer()
-                                            .text_xs()
-                                            .text_color(p.fg3)
-                                            .hover(|s| s.text_color(p.fg))
-                                            .child(self.model.clone())
-                                            .on_click(cx.listener(|_, _, _, cx| {
-                                                cx.emit(OpenAgentSettings);
-                                            })),
-                                    ),
-                            )
+                                })
+                                .children(att_chips),
+                        )
+                    })
+                    .child(Textarea::new(&self.input).appearance(false).h(px(56.)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
                             .child(
                                 div()
                                     .flex()
                                     .items_center()
-                                    .gap_1()
-                                    .flex_shrink_0()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .flex_1()
                                     .when(idle, |row| {
-                                        let sel_count = self.store.read(cx).selection_count();
-                                        row.when(sel_count > 0 && !self.attach_selection, |r| {
-                                            r.child(
-                                                Button::new("tars-attach-selection")
-                                                    .xsmall()
-                                                    .ghost()
-                                                    .label(format!("+Sel({sel_count})"))
-                                                    .tooltip("Attach current canvas selection")
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.attach_selection = true;
-                                                        cx.notify();
-                                                    })),
-                                            )
-                                        })
-                                        .child(
+                                        row.child(
                                             Button::new("tars-attach-file")
                                                 .xsmall()
                                                 .ghost()
-                                                .label("+")
+                                                .icon(Icon::new(IconName::Plus).size(px(15.)))
                                                 .tooltip("Attach image or file")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.attach_files(cx);
                                                 })),
                                         )
                                         .child(
+                                            Button::new("tars-scope-toggle")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(
+                                                    Icon::new(if has_folder {
+                                                        IconName::FolderOpen
+                                                    } else {
+                                                        IconName::Folder
+                                                    })
+                                                    .size(px(14.)),
+                                                )
+                                                .tooltip(if has_folder {
+                                                    "Change workspace folder or access"
+                                                } else {
+                                                    "Add workspace folder (optional)"
+                                                })
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.folder_open = !this.folder_open;
+                                                    cx.notify();
+                                                })),
+                                        )
+                                        .child(
                                             Button::new("tars-prompts")
                                                 .xsmall()
                                                 .ghost()
-                                                .label("/")
+                                                .icon(Icon::new(IconName::Slash).size(px(13.)))
                                                 .tooltip("Insert skill or command")
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.toggle_prompts(cx);
                                                 })),
                                         )
-                                        .child(
-                                            Button::new("tars-send")
-                                                .xsmall()
-                                                .primary()
-                                                .label("Send")
+                                    })
+                                    .when(model_unconfigured, |row| {
+                                        row.child(
+                                            div()
+                                                .id("tars-model-link")
+                                                .ml_1p5()
+                                                .truncate()
+                                                .cursor_pointer()
+                                                .text_size(px(FONT_SIZE_CAPTION))
+                                                .text_color(p.fg3)
+                                                .hover(|s| s.text_color(p.fg))
+                                                .child("Set up model")
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(OpenAgentSettings);
+                                                })),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .flex_shrink_0()
+                                    .when(!model_unconfigured, |row| {
+                                        row.child(
+                                            div()
+                                                .id("tars-model-link")
+                                                .max_w(px(120.))
+                                                .truncate()
+                                                .cursor_pointer()
+                                                .text_size(px(FONT_SIZE_CAPTION))
+                                                .text_color(p.fg4)
+                                                .hover(|s| s.text_color(p.fg2))
+                                                .child(self.model.clone())
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(OpenAgentSettings);
+                                                })),
+                                        )
+                                    })
+                                    .when(idle, |row| {
+                                        row.child(
+                                            div()
+                                                .id("tars-send")
+                                                .w(px(30.))
+                                                .h(px(30.))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_FULL))
+                                                .bg(if has_content { p.accent } else { p.tile })
+                                                .text_color(if has_content {
+                                                    p.on_accent
+                                                } else {
+                                                    p.fg3
+                                                })
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    if has_content {
+                                                        s.bg(p.accent_hover)
+                                                    } else {
+                                                        s.bg(p.active).text_color(p.fg2)
+                                                    }
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .on_click(cx.listener(|this, _, window, cx| {
                                                     this.send(window, cx);
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::ArrowUp).size(px(15.))),
                                         )
                                     })
                                     .when(self.running, |row| {
                                         row.child(
-                                            Button::new("tars-cancel")
-                                                .small()
-                                                .label("Stop")
+                                            div()
+                                                .id("tars-cancel")
+                                                .w(px(30.))
+                                                .h(px(30.))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_FULL))
+                                                .bg(p.fg)
+                                                .text_color(p.surface)
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .on_click(cx.listener(|this, _, _, cx| {
                                                     this.store.read(cx).bridge().stop_agent();
                                                     this.approval = None;
@@ -2101,12 +2319,13 @@ impl AgentPanel {
                                                     }
                                                     this.status = "Stopping…".into();
                                                     cx.notify();
-                                                })),
+                                                }))
+                                                .child(Icon::new(IconName::Square).size(px(11.))),
                                         )
                                     }),
                             ),
-                    ),
-            )
+                    )
+            })
     }
     fn render_minibar(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let dot_color = match self.activity.phase {
@@ -2146,21 +2365,34 @@ impl AgentPanel {
                 .into_any_element();
         }
         let idle = !self.running && !self.loading;
+        let has_content = !self.input.read(cx).value().trim().is_empty();
         div()
             .id("tars-minibar-bar")
             .w(px(520.))
             .max_w(px(640.))
-            .px_2p5()
+            .pl_3p5()
+            .pr_2()
             .py_2()
-            .rounded(px(RADIUS_SM))
+            .rounded(px(RADIUS_XL))
             .bg(p.surface)
             .border_1()
-            .border_color(p.hair)
+            .border_color(if self.input_focused {
+                p.accent_line
+            } else {
+                p.hair_strong
+            })
             .shadow_lg()
             .flex()
             .items_center()
             .gap_2()
-            .child(div().text_xs().text_color(dot_color).child("●"))
+            .child(
+                div()
+                    .w(px(6.))
+                    .h(px(6.))
+                    .flex_shrink_0()
+                    .rounded(px(RADIUS_FULL))
+                    .bg(dot_color),
+            )
             .child(
                 div()
                     .flex_1()
@@ -2169,32 +2401,51 @@ impl AgentPanel {
             )
             .when(idle, |row| {
                 row.child(
-                    Button::new("tars-minibar-send")
-                        .small()
-                        .primary()
-                        .label("Send")
+                    div()
+                        .id("tars-minibar-send")
+                        .w(px(28.))
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_FULL))
+                        .bg(if has_content { p.accent } else { p.tile })
+                        .text_color(if has_content { p.on_accent } else { p.fg3 })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .on_click(cx.listener(|panel, _, window, cx| {
                             panel.send(window, cx);
-                        })),
+                        }))
+                        .child(Icon::new(IconName::ArrowUp).size(px(14.))),
                 )
             })
             .when(self.running, |row| {
                 row.child(
-                    Button::new("tars-minibar-stop")
-                        .small()
-                        .label("Stop")
+                    div()
+                        .id("tars-minibar-stop")
+                        .w(px(28.))
+                        .h(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(RADIUS_FULL))
+                        .bg(p.fg)
+                        .text_color(p.surface)
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .on_click(cx.listener(|panel, _, _, cx| {
                             panel.store.read(cx).bridge().stop_agent();
                             panel.status = "Stopping…".into();
                             cx.notify();
-                        })),
+                        }))
+                        .child(Icon::new(IconName::Square).size(px(10.))),
                 )
             })
             .child(
                 Button::new("tars-minibar-dock")
                     .xsmall()
                     .ghost()
-                    .label("↗")
+                    .icon(Icon::new(IconName::Maximize2).size(px(13.)))
                     .tooltip("Open TARS dock")
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
@@ -2204,7 +2455,7 @@ impl AgentPanel {
                 Button::new("tars-minibar-hide")
                     .xsmall()
                     .ghost()
-                    .label("–")
+                    .icon(Icon::new(IconName::Minus).size(px(13.)))
                     .tooltip("Collapse MiniBar")
                     .on_click(cx.listener(|panel, _, _, cx| {
                         panel.minibar_expanded = false;
@@ -2225,10 +2476,157 @@ impl Render for AgentPanel {
             return self.render_minibar(&p, cx).into_any_element();
         }
         let empty = self.timeline.items.is_empty();
+        let hero_empty = empty && self.approval.is_none() && self.elicitation.is_none();
         let show_status = !matches!(self.status.as_str(), "Ready" | "Working…");
         let mut timeline_elements = Vec::with_capacity(self.timeline.items.len());
         for (ix, item) in self.timeline.items.iter().enumerate() {
             timeline_elements.push(self.render_timeline_item(ix, item, &p, cx));
+        }
+
+        if hero_empty {
+            let is_card = self.surface == PersistedAgentSurface::Card;
+            let folder_attached = self.selected.is_some();
+            let starters: Vec<(&'static str, Option<&'static str>)> = if folder_attached {
+                vec![
+                    (
+                        "Summarize what's on this board",
+                        Some("Summarize what's currently on this board."),
+                    ),
+                    (
+                        "Organize selected cards into a clear layout",
+                        Some("Organize the selected cards into a neat, readable layout."),
+                    ),
+                    (
+                        "Review files in the linked folder",
+                        Some("Give me a brief overview of the linked workspace folder."),
+                    ),
+                    (
+                        "Draft next steps as canvas notes",
+                        Some("Draft concise next steps as new notes on the canvas."),
+                    ),
+                ]
+            } else {
+                vec![
+                    (
+                        "Summarize what's on this board",
+                        Some("Summarize what's currently on this board."),
+                    ),
+                    (
+                        "Organize selected cards into a clear layout",
+                        Some("Organize the selected cards into a neat, readable layout."),
+                    ),
+                    (
+                        "Draft next steps as canvas notes",
+                        Some("Draft concise next steps as new notes on the canvas."),
+                    ),
+                    ("Add a workspace folder for code access", None),
+                ]
+            };
+
+            let starter_rows: Vec<_> = starters
+                .into_iter()
+                .enumerate()
+                .map(|(ix, (label, prompt))| {
+                    let text = SharedString::from(label);
+                    div()
+                        .id(("tars-starter", ix))
+                        .w_full()
+                        .px_2()
+                        .py_1p5()
+                        .rounded(px(RADIUS_SM))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(p.hover).text_color(p.fg))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_size(px(FONT_SIZE_UI))
+                        .text_color(p.fg2)
+                        .child(
+                            Icon::new(IconName::ArrowRight)
+                                .size(px(13.))
+                                .text_color(p.fg3),
+                        )
+                        .child(div().truncate().child(text))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(p_text) = prompt {
+                                this.input
+                                    .update(cx, |input, cx| input.set_value(p_text, window, cx));
+                                let focus = this.input.read(cx).focus_handle(cx);
+                                window.focus(&focus, cx);
+                                cx.notify();
+                            } else {
+                                this.folder(cx);
+                            }
+                        }))
+                })
+                .collect();
+
+            return div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .px_3()
+                .pb_3()
+                .pt_1p5()
+                .gap_2()
+                .text_sm()
+                .text_color(p.fg)
+                .child(self.render_header(&p, cx))
+                .when(self.jobs.open, |col| col.child(self.render_jobs(&p, cx)))
+                .when(self.menu_open, |col| {
+                    col.child(self.render_menu_drawer(&p, cx))
+                })
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .px_1()
+                        .pb(if is_card { px(8.) } else { px(28.) })
+                        .child(
+                            div()
+                                .w_full()
+                                .max_w(px(500.))
+                                .flex()
+                                .flex_col()
+                                .gap_3p5()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .items_center()
+                                        .gap_2p5()
+                                        .child(Self::render_brand_mark(&p))
+                                        .child(
+                                            div()
+                                                .text_size(px(if is_card { 16. } else { 19. }))
+                                                .font_semibold()
+                                                .text_color(p.fg)
+                                                .child("What are you building?"),
+                                        ),
+                                )
+                                .child(self.render_composer(&p, cx))
+                                .when(show_status, |el| {
+                                    el.child(
+                                        div()
+                                            .px_1()
+                                            .text_size(px(FONT_SIZE_CAPTION))
+                                            .text_color(p.fg2)
+                                            .child(self.status.clone()),
+                                    )
+                                })
+                                .when(!is_card, |el| {
+                                    el.child(
+                                        div().flex().flex_col().gap(px(2.)).children(starter_rows),
+                                    )
+                                }),
+                        ),
+                )
+                .into_any_element();
         }
 
         div()
@@ -2241,7 +2639,8 @@ impl Render for AgentPanel {
             .gap_2()
             .text_sm()
             .text_color(p.fg)
-            .child(self.render_header(&p, cx)).when(self.jobs.open, |col| col.child(self.render_jobs(&p,cx)))
+            .child(self.render_header(&p, cx))
+            .when(self.jobs.open, |col| col.child(self.render_jobs(&p, cx)))
             .when(self.menu_open, |col| {
                 col.child(self.render_menu_drawer(&p, cx))
             })
@@ -2256,35 +2655,6 @@ impl Render for AgentPanel {
                     .flex_col()
                     .gap_2p5()
                     .py_1()
-                    .when(empty, |col| {
-                        col.justify_center().items_center().child(
-                            div()
-                                .p_4()
-                                .flex()
-                                .flex_col()
-                                .items_center()
-                                .gap_2()
-                                .child(div().font_semibold().text_color(p.agent).child("TARS"))
-                                .child(div().text_xs().text_color(p.fg2).child(
-                                    if self.selected.is_none() {
-                                        "Canvas only · Ask TARS about this board, or add a folder for code access."
-                                    } else {
-                                        "Ask TARS to inspect your canvas or organize notes."
-                                    },
-                                ))
-                                .when(self.selected.is_none() && !self.running, |el| {
-                                    el.child(
-                                        Button::new("tars-empty-folder")
-                                            .small()
-                                            .ghost()
-                                            .label("Add folder (optional)")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.folder(cx)),
-                                            ),
-                                    )
-                                }),
-                        )
-                    })
                     .children(timeline_elements),
             )
             .when_some(self.approval.as_ref(), |el, (preview, _)| {
