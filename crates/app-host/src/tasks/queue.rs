@@ -29,10 +29,11 @@ pub(super) enum Message {
         CommandActor,
         TaskKind,
         Option<Box<crate::offline::ApprovedCommand>>,
+        Option<(String, tokio_util::sync::CancellationToken)>,
         Reply<TaskRecord>,
     ),
     Get(String, Reply<TaskRecord>),
-    Cancel(String, Reply<TaskRecord>),
+    Cancel(String, Option<CommandActor>, Reply<TaskRecord>),
     List(Reply<Vec<TaskRecord>>),
 }
 
@@ -223,8 +224,11 @@ impl Queue {
                         .ok_or_else(|| error(&self.path, "unknown task")),
                 );
             }
-            Message::Cancel(id, reply) => {
-                let Some(row) = rows.iter_mut().find(|r| r.id == id) else {
+            Message::Cancel(id, owner, reply) => {
+                let Some(row) = rows
+                    .iter_mut()
+                    .find(|r| r.id == id && owner.as_ref().is_none_or(|a| a == &r.actor))
+                else {
                     let _ = reply.send(Err(error(&self.path, "unknown task")));
                     return Ok(());
                 };
@@ -240,7 +244,7 @@ impl Queue {
                 }
                 let _ = reply.send(Ok(result));
             }
-            Message::Submit(actor, kind, grant, reply) => {
+            Message::Submit(actor, kind, grant, submission, reply) => {
                 if (kind == TaskKind::OfflineShell) != grant.is_some() {
                     let _ = reply.send(Err(error(&self.path, "missing command approval")));
                     return Ok(());
@@ -249,6 +253,29 @@ impl Queue {
                     let _ = reply.send(Err(error(&self.path, "invalid task actor")));
                     return Ok(());
                 }
+                let request = if let Some((key, stop)) = submission {
+                    if stop.is_cancelled() || reply.is_closed() {
+                        let _ = reply.send(Err(error(&self.path, "submission cancelled")));
+                        return Ok(());
+                    }
+                    let key: [u8; 32] = Sha256::digest(key.as_bytes()).into();
+                    let payload = grant.as_ref().map_or([0; 32], |g| g.fingerprint());
+                    if let Some(old) = rows
+                        .iter()
+                        .find(|r| r.actor == actor && r.request.is_some_and(|(k, _)| k == key))
+                    {
+                        let result = if old.kind == kind && old.request == Some((key, payload)) {
+                            Ok(old.clone())
+                        } else {
+                            Err(error(&self.path, "request ID already used"))
+                        };
+                        let _ = reply.send(result);
+                        return Ok(());
+                    }
+                    Some((key, payload))
+                } else {
+                    None
+                };
                 if rows.len() >= LIMIT {
                     let Some(index) = rows.iter().position(|r| r.state.is_terminal()) else {
                         let _ = reply.send(Err(error(&self.path, "project queue full")));
@@ -264,6 +291,7 @@ impl Queue {
                 let id = format!("{:x}-{seq}", stamp.as_nanosecond());
                 let row = TaskRecord {
                     id,
+                    request,
                     project: self.project.clone(),
                     actor,
                     kind,
@@ -382,8 +410,7 @@ impl Queue {
                 let outcome = match event {
                     Some(Ok(result)) => result,
                     Some(Err(message)) => {
-                        let cancelling =
-                            matches!(&message, Message::Cancel(id, _) if *id == task.id);
+                        let cancelling = matches!(&message, Message::Cancel(id,owner, _) if *id == task.id && owner.as_ref().is_none_or(|a|a==&task.actor));
                         if cancelling && task.kind == TaskKind::OfflineShell {
                             cancel.cancel();
                             let _ = execution.as_mut().await;

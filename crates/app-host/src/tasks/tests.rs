@@ -328,6 +328,24 @@ async fn approved_shell_is_one_use_and_never_replayed() {
         .await
         .unwrap();
     wait(&host, &task, TaskState::Completed).await;
+    let keyed = |script: &str| {
+        service.submit_hosted(
+            &project,
+            actor(),
+            "shell-request",
+            Some(grant(script)),
+            Default::default(),
+        )
+    };
+    let first = keyed("true").await.unwrap();
+    assert_eq!(first.id, keyed("true").await.unwrap().id);
+    assert!(keyed("false").await.is_err());
+    assert!(
+        service
+            .submit_hosted(&project, actor(), "shell-request", None, Default::default())
+            .await
+            .is_err()
+    );
     let sleeping = service
         .submit_approved(actor(), grant("sleep 12"))
         .await
@@ -375,7 +393,47 @@ async fn approved_shell_is_one_use_and_never_replayed() {
     fs::write(path, crash).unwrap();
     let restored = open(root.path()).await;
     let rows = restored.task_service().list(&project).await.unwrap();
-    assert_eq!(rows[1].failure, Some(TaskFailure::Interrupted));
-    assert_eq!(rows[2].failure, Some(TaskFailure::ApprovalExpired));
+    assert_eq!(rows[2].failure, Some(TaskFailure::Interrupted));
+    assert_eq!(rows[3].failure, Some(TaskFailure::ApprovalExpired));
+    restored.shutdown().await;
+}
+
+#[tokio::test]
+async fn hosted_request_is_atomic_scoped_and_survives_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let host = open(root.path()).await;
+    let a = ProjectId::new("default");
+    let b = create(&host, "other").await;
+    let service = host.task_service();
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    assert!(
+        service
+            .submit_hosted(&a, actor(), "cancelled", None, stop)
+            .await
+            .is_err()
+    );
+    let submit = || service.submit_hosted(&a, actor(), "key", None, Default::default());
+    let (first, retry) = tokio::join!(submit(), submit());
+    let id = first.unwrap().id;
+    assert_eq!(retry.unwrap().id, id);
+    assert_eq!(service.list(&a).await.unwrap().len(), 1);
+    assert!(service.get(&b, &id).await.is_err());
+    assert_ne!(
+        service
+            .submit_hosted(&b, actor(), "key", None, Default::default())
+            .await
+            .unwrap()
+            .id,
+        id
+    );
+    host.shutdown().await;
+    let restored = open(root.path()).await;
+    let retry = restored
+        .task_service()
+        .submit_hosted(&a, actor(), "key", None, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(retry.id, id);
     restored.shutdown().await;
 }

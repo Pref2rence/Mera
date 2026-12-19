@@ -1,5 +1,6 @@
 //! The MCP server handler: one `ServerHandler` over the operation table.
 
+mod tasks;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -104,6 +105,13 @@ impl OperationMcpServer {
                 None,
             ));
         }
+        if self.host.task_turn().is_some()
+            && tasks::NAMES
+                .iter()
+                .any(|name| projection.operation_for(name).is_some())
+        {
+            return Err(ErrorData::internal_error("Conflicting task tool", None));
+        }
         Ok((binding, project, workspace, projection))
     }
 }
@@ -133,6 +141,9 @@ impl ServerHandler for OperationMcpServer {
         if self.host.command_scope().is_some() {
             tools.push(command::tool());
         }
+        if self.host.task_turn().is_some() {
+            tools.extend(tasks::tools());
+        }
         Ok(ListToolsResult::with_all_items(tools))
     }
 
@@ -149,6 +160,28 @@ impl ServerHandler for OperationMcpServer {
         };
         if !self.host.authorize_tool(tool, &input) {
             return Ok(tool_error("No matching approval for this operation".into()));
+        }
+        if tasks::NAMES.contains(&tool)
+            && let Some(stop) = self.host.task_turn()
+        {
+            if project != self.host.active_project() {
+                return Ok(tool_error("Project changed".into()));
+            }
+            return Ok(
+                match tasks::dispatch(
+                    workspace.task_service(),
+                    &project,
+                    tool,
+                    &input,
+                    stop,
+                    context.ct.clone(),
+                )
+                .await
+                {
+                    Ok(output) => CallToolResult::structured(output).into(),
+                    Err(message) => tool_error(message.into()),
+                },
+            );
         }
         if tool == command::NAME
             && let Some(scope) = self.host.command_scope()

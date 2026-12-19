@@ -23,6 +23,11 @@ pub trait HostContext: Send + Sync {
     /// The project a connection that follows the active project resolves to.
     fn active_project(&self) -> ProjectId;
 
+    /// Only the hosted approval gate can expose project tasks.
+    fn task_turn(&self) -> Option<tokio_util::sync::CancellationToken> {
+        None
+    }
+
     /// Only a hosted, explicitly enabled turn can supply an offline runner.
     fn command_scope(&self) -> Option<&crate::acp::CommandScope> {
         None

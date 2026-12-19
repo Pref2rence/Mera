@@ -142,6 +142,20 @@ impl ApprovedCommand {
         })
     }
 
+    pub(crate) fn fingerprint(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        Sha256::digest(
+            serde_json::to_vec(&(
+                &self.command,
+                &self.root.cwd,
+                self.root.identity,
+                &self.folders,
+            ))
+            .expect("validated UTF-8 command scope"),
+        )
+        .into()
+    }
+
     pub(crate) async fn run(
         self,
         path: &Path,

@@ -196,6 +196,7 @@ async fn tools_list_projects_board_operations_with_asset_import_and_library_add(
     let client = harness.connect(&token).await;
     let tools = client.list_tools(None).await.expect("tools/list").tools;
 
+    assert!(!tools.iter().any(|t| t.name.starts_with("task_")));
     let add = tools
         .iter()
         .find(|tool| tool.name == "board__add_notes")
@@ -935,13 +936,14 @@ async fn hosted_tars() {
                 }
                 let msgs = req["messages"].as_array().unwrap();
                 let last = msgs.last().unwrap();
-                let probe=&msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]; let shell=probe=="shell probe" || probe=="background probe";
+                let probe=&msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]; let task=probe.as_str().and_then(|s|s.strip_prefix("job "));
+                let shell=probe=="shell probe" || probe=="background probe";
                 let edit = msgs.iter().rev().find(|m|m["role"]=="user").unwrap()["content"]=="edit probe";
                 let (delta, reason) = if edit && last["role"]=="tool" && msgs[msgs.len()-2]["tool_calls"][0]["function"]["name"]=="read_file" {
                     let args=json!({"path":"created.txt","edits":[{"old_text":"accepted","new_text":"updated"}]});
                     (json!({"tool_calls":[{"index":0,"type":"function","id":format!("edit_{}",msgs.len()),"function":{"name":"edit_file","arguments":args.to_string()}}]}),"tool_calls")
                 } else if last["role"] == "tool" {
-                    if shell { (json!({"content":last["content"]}),"stop") }else{(json!({"content":"done"}), "stop")}
+                    if shell || task.is_some() { (json!({"content":last["content"]}),"stop") }else{(json!({"content":"done"}), "stop")}
                 } else if last["content"] == "cancel probe" {
                     signal.notify_one();
                     tokio::time::sleep(std::time::Duration::from_secs(10)).await;
@@ -950,10 +952,14 @@ async fn hosted_tars() {
                     let tools=req["tools"].as_array().unwrap();
                     let has=|name:&str|tools.iter().any(|t|t["function"]["name"]==name);
                     assert!(!has("run_command"));
-                    assert_eq!(has("mcp_mera_offline_shell"),shell);
+                    assert_eq!(has("mcp_mera_offline_shell"),shell || task.is_some());
                     for tool in ["write_file","edit_file"] {assert_eq!(has(tool),edit || last["content"]=="file probe");}
                     let remove = last["content"].as_str().unwrap().strip_prefix("Remove ");
-                    let name = if shell {"mcp_mera_offline_shell"} else if edit {"read_file"} else if last["content"]=="file probe" {"write_file"} else if remove.is_some() {
+                    let name = if let Some(job)=task {
+                        match job.split_whitespace().next().unwrap(){
+                            "submit"=>"mcp_mera_task_submit","list"=>"mcp_mera_task_list","get"=>"mcp_mera_task_get","cancel"=>"mcp_mera_task_cancel",_=>unreachable!()
+                        }
+                    }else if shell {"mcp_mera_offline_shell"} else if edit {"read_file"} else if last["content"]=="file probe" {"write_file"} else if remove.is_some() {
                         "mcp_mera_board__remove_items"
                     } else {
                         "mcp_mera_board__add_notes"
@@ -961,7 +967,10 @@ async fn hosted_tars() {
                     let tools = req["tools"].as_array().unwrap();
                     assert!(tools.iter().any(|t| t["function"]["name"] == name));
                     let args = match remove {
-                        _ if probe=="background probe"=>json!({"command":"cat created.txt","background":true}),
+                        _ if task==Some("list")=>json!({}),
+                        _ if task==Some("submit")=>json!({"requestId":"summary-1"}),
+                        _ if task.is_some()=>json!({"taskId":task.unwrap().split_whitespace().nth(1).unwrap()}),
+                        _ if probe=="background probe"=>json!({"command":"cat created.txt && sleep 12","background":true,"requestId":"shell-1"}),
                         _ if shell=>json!({"command":"cat created.txt"}),
                         _ if name=="read_file"=>json!({"path":"created.txt"}),
                         _ if name=="write_file"=>json!({"path":"created.txt","content":"accepted"}),
@@ -1633,6 +1642,60 @@ endpoint="http://{addr}/chat"
             }
         }
     }
+    // Each call opens a new ACP connection. Keep the shell busy so the summary queues.
+    let shell_id = host.task_service().list(&project).await.unwrap()[0]
+        .id
+        .clone();
+    let mut summary_id = String::new();
+    for action in ["submit", "submit", "list", "get", "cancel"] {
+        let prompt = match action {
+            "get" | "cancel" => format!("job {action} {summary_id}"),
+            _ => format!("job {action}"),
+        };
+        let mut turn = Turn::start(
+            h.host.clone(),
+            project.clone(),
+            selected.clone(),
+            prompt,
+            Default::default(),
+        );
+        let mut reply = String::new();
+        let mut asked = false;
+        while let Some(event) = turn.events.recv().await {
+            match event {
+                Event::Approval { preview, decision } => {
+                    assert!(
+                        !asked && preview.contains(&format!("task_{action}")),
+                        "{preview}"
+                    );
+                    asked = true;
+                    decision.send(true).unwrap();
+                }
+                Event::Text(text) => reply.push_str(&text),
+                Event::Finished(done) => {
+                    assert_eq!(done, Ok("Ready"));
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let rows = host.task_service().list(&project).await.unwrap();
+        assert_eq!(rows.len(), 2, "{reply}");
+        if summary_id.is_empty() {
+            summary_id = rows[1].id.clone();
+        }
+        assert!(asked && reply.contains(&summary_id), "{action} {reply}");
+        if action == "cancel" {
+            assert!(reply.contains("Cancelled"), "{reply}");
+        }
+        if action == "list" {
+            assert!(reply.contains(&shell_id), "{reply}");
+        }
+    }
+    host.task_service()
+        .cancel(&project, &shell_id)
+        .await
+        .unwrap();
     let stale = selected.folder.take().unwrap();
     selected.folder = Some(mera_core::project::WorkspaceFolder::new(
         stale.id().clone(),

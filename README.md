@@ -136,7 +136,7 @@ a cleared environment, system tools and a disposable writable `$TMPDIR`.
 The agent's own `run_command` remains disabled. Foreground output goes to the
 model and can include sensitive workspace files. Only run trusted commands.
 Foreground execution is the default. For a background check, ask TARS to use
-`background: true`. The approval prompt explicitly identifies background
+`background: true` with a unique `requestId`. The approval prompt explicitly identifies background
 execution. Mera returns a task ID and discards stdout and stderr. Check
 **Tasks** for completion or cancellation. Changing the project or access
 scope revokes command grants and can interrupt a running command. Closing
@@ -200,6 +200,26 @@ you cancel unfinished jobs. Reopen it or choose **Refresh** to reload
 project history. The TARS background count is a separate last reported
 value. Only the hosted Shell tool can submit approved background commands.
 The project journal stores status without command text, output or credentials.
+
+When Mera MCP is enabled, hosted TARS can request four additional tools.
+Each call requires approval. The manual MCP endpoint does not expose them.
+TARS can see its own jobs across conversations in the current project.
+Human-created jobs remain private to the desktop.
+
+| Tool | Input | Result |
+| --- | --- | --- |
+| `task_submit` | `requestId` | Queue a board summary and return the persisted task ID |
+| `task_list` | None | Latest 32 TARS tasks, newest first |
+| `task_get` | `taskId` | Current state, board result or failure |
+| `task_cancel` | `taskId` | Cancel pending or running work, preserving terminal results |
+
+For submissions and background Shell requests, use 1–64 ASCII letters,
+digits, underscores or hyphens as the request ID. Retry the same request
+with the same ID after a lost response. Mera matches the project, actor,
+request ID and payload across restarts. A different payload with the same
+ID is rejected. The journal keeps digests with the task until eviction.
+After eviction, reuse can create a new job. Stopping a prompt does not
+cancel an accepted job. Use **Tasks** or approve `task_cancel`.
 
 Each project has a single FIFO worker and a single writer for
 `projects/<id>/tasks.json`. A workspace runs at most two jobs at once.

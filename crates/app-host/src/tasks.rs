@@ -42,6 +42,8 @@ pub enum TaskFailure {
 #[serde(deny_unknown_fields)]
 pub struct TaskRecord {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request: Option<([u8; 32], [u8; 32])>,
     pub project: ProjectId,
     pub actor: CommandActor,
     pub kind: TaskKind,

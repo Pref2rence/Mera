@@ -63,8 +63,10 @@ impl TaskService {
         actor: CommandActor,
         kind: TaskKind,
     ) -> AppHostResult<TaskRecord> {
-        self.call(project, |reply| Message::Submit(actor, kind, None, reply))
-            .await
+        self.call(project, |reply| {
+            Message::Submit(actor, kind, None, None, reply)
+        })
+        .await
     }
 
     /// Consumes an in-memory approval. No script or sandbox authority is journaled.
@@ -75,7 +77,51 @@ impl TaskService {
     ) -> AppHostResult<TaskRecord> {
         let project = grant.project.clone();
         self.call(&project, |reply| {
-            Message::Submit(actor, TaskKind::OfflineShell, Some(Box::new(grant)), reply)
+            Message::Submit(
+                actor,
+                TaskKind::OfflineShell,
+                Some(Box::new(grant)),
+                None,
+                reply,
+            )
+        })
+        .await
+    }
+
+    /// Project and actor scope the request. Only the queue writer can accept it.
+    pub async fn submit_hosted(
+        &self,
+        project: &ProjectId,
+        actor: CommandActor,
+        request_id: &str,
+        command: Option<crate::offline::ApprovedCommand>,
+        stop: tokio_util::sync::CancellationToken,
+    ) -> AppHostResult<TaskRecord> {
+        if command.as_ref().is_some_and(|c| &c.project != project)
+            || request_id.is_empty()
+            || request_id.len() > 64
+            || !request_id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+        {
+            return Err(AppHostError::Io {
+                path: self.paths.project_dir(project.as_str()),
+                message: "invalid task request".into(),
+            });
+        }
+        let kind = if command.is_some() {
+            TaskKind::OfflineShell
+        } else {
+            TaskKind::BoardSummary
+        };
+        self.call(project, |reply| {
+            Message::Submit(
+                actor,
+                kind,
+                command.map(Box::new),
+                Some((request_id.to_owned(), stop)),
+                reply,
+            )
         })
         .await
     }
@@ -90,8 +136,20 @@ impl TaskService {
     }
 
     pub async fn cancel(&self, project: &ProjectId, id: &str) -> AppHostResult<TaskRecord> {
-        self.call(project, |reply| Message::Cancel(id.to_owned(), reply))
+        self.call(project, |reply| Message::Cancel(id.to_owned(), None, reply))
             .await
+    }
+
+    pub async fn cancel_owned(
+        &self,
+        project: &ProjectId,
+        id: &str,
+        owner: CommandActor,
+    ) -> AppHostResult<TaskRecord> {
+        self.call(project, |reply| {
+            Message::Cancel(id.to_owned(), Some(owner), reply)
+        })
+        .await
     }
 
     async fn call<T>(

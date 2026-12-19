@@ -182,6 +182,9 @@ impl HostContext for Gate {
     fn active_project(&self) -> ProjectId {
         self.host.active_project()
     }
+    fn task_turn(&self) -> Option<CancellationToken> {
+        Some(self.stop.clone())
+    }
     fn command_scope(&self) -> Option<&command::Scope> {
         self.commands.get()
     }
