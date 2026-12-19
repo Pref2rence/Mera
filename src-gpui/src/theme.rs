@@ -9,8 +9,8 @@ pub const RADIUS_MD: f32 = 10.0;
 pub const RADIUS_LG: f32 = 12.0;
 pub const RADIUS_SHELL: f32 = 14.0;
 pub const RADIUS_SHELL_INNER: f32 = RADIUS_SHELL - 1.0;
-#[allow(dead_code)]
 pub const RADIUS_XL: f32 = 16.0;
+pub const RADIUS_FULL: f32 = 9999.0;
 
 pub const SIDEBAR_WIDTH: f32 = 264.0;
 pub const INSPECTOR_WIDTH: f32 = 364.0;
@@ -47,8 +47,9 @@ impl ShellRoute {
 
 pub const FONT_SIZE_UI: f32 = 13.0;
 pub const FONT_SIZE_CAPTION: f32 = 12.0;
-#[allow(dead_code)]
 pub const FONT_SIZE_BODY_SM: f32 = 14.0;
+pub const FONT_SIZE_DISPLAY_SM: f32 = 20.0;
+pub const FONT_SIZE_HEADLINE_LG: f32 = 24.0;
 pub const FONT_SIZE_MONO: f32 = 12.0;
 
 pub const CANVAS_GRID_SPACING: f32 = 20.0;
@@ -186,10 +187,10 @@ fn color_opt(value: &'static str) -> Option<SharedString> {
 fn mera_theme_colors(mode: ThemeMode) -> ThemeConfigColors {
     let mut c = ThemeConfigColors::default();
     if mode.is_dark() {
-        c.background = color_opt("#191818");
+        c.background = color_opt("#1e1d1d");
         c.foreground = color_opt("#edecea");
-        c.border = color_opt("#ffffff1f");
-        c.input = color_opt("#ffffff1f");
+        c.border = color_opt("#ffffff13");
+        c.input = color_opt("#ffffff13");
         c.caret = color_opt("#93c2a6");
         c.ring = color_opt("#93c2a6");
         c.selection = color_opt("#93c2a647");
@@ -261,10 +262,10 @@ fn mera_theme_colors(mode: ThemeMode) -> ThemeConfigColors {
         c.switch = color_opt("#3a3939");
         c.switch_thumb = color_opt("#edecea");
     } else {
-        c.background = color_opt("#f2f1f1");
+        c.background = color_opt("#ffffff");
         c.foreground = color_opt("#151515");
-        c.border = color_opt("#1515151f");
-        c.input = color_opt("#1515151f");
+        c.border = color_opt("#15151513");
+        c.input = color_opt("#15151513");
         c.caret = color_opt("#4b6f5b");
         c.ring = color_opt("#4b6f5b");
         c.selection = color_opt("#4b6f5b42");

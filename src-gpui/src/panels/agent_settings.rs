@@ -1,9 +1,14 @@
 mod library;
 use super::AgentPanel;
-use crate::theme::{MeraPalette, RADIUS_SM};
+use super::settings::{
+    SettingsSection, segmented_item, segmented_track, setting_row, settings_card,
+    settings_section_heading,
+};
+use crate::theme::{FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_LG, RADIUS_SM};
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -98,6 +103,14 @@ impl AgentSettings {
             message: "",
         }
     }
+
+    pub fn set_library_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if self.editor.open != open {
+            self.editor.open = open;
+            cx.notify();
+        }
+    }
+
     fn empty_key(window: &mut Window, cx: &mut Context<Self>, saved: bool) -> Entity<InputState> {
         cx.new(|cx| {
             InputState::new(window, cx)
@@ -109,6 +122,7 @@ impl AgentSettings {
                 })
         })
     }
+
     fn import(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match Settings::cli_default() {
             Ok(f) => {
@@ -133,6 +147,7 @@ impl AgentSettings {
         }
         cx.notify();
     }
+
     fn check(&mut self, cx: &mut Context<Self>) {
         let mut turn = match self.agent.read(cx).check_connection(cx) {
             Ok(t) => t,
@@ -175,6 +190,7 @@ impl AgentSettings {
         })
         .detach();
     }
+
     fn change(&mut self, index: usize, remove: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(fields) = self.others.as_ref().and_then(|v| v.get(index)) else {
             return;
@@ -204,6 +220,7 @@ impl AgentSettings {
         }
         cx.notify();
     }
+
     fn save(&mut self, add: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.agent.read(cx).busy() {
             self.message = "Wait for TARS to finish before saving.";
@@ -263,6 +280,7 @@ impl AgentSettings {
         cx.notify();
     }
 }
+
 impl Render for AgentSettings {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = MeraPalette::for_theme(cx.theme());
@@ -270,153 +288,216 @@ impl Render for AgentSettings {
             return div()
                 .id("agent-library")
                 .size_full()
+                .bg(p.ground)
                 .overflow_y_scrollbar()
-                .p_4()
-                .text_sm()
-                .text_color(p.fg)
-                .child(self.library_view(cx));
+                .child(div().w_full().px_8().py_6().child(self.library_view(cx)));
         }
-        let field = |title: &'static str, input: &Entity<InputState>| {
-            div()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .flex_1()
-                .min_w_0()
-                .child(div().font_medium().child(title))
-                .child(Input::new(input))
-        };
-        let locked = std::env::var_os("MERA_TARS_BIN").is_some();
-        let heading =
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            div()
-                                .font_semibold()
-                                .text_color(p.agent)
-                                .child("TARS  ·  Default agent"),
-                        )
-                        .child(div().text_xs().text_color(p.fg2).child(
-                            "Applies to all projects. Each model has its own conversations.",
-                        )),
-                )
-                .when(!self.checking, |row| {
-                    row.child(
-                        Button::new("agent-library-open")
-                            .small()
-                            .label("Skills & MCP")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.editor.open = true;
-                                cx.notify()
-                            })),
-                    )
+
+        let field =
+            |title: &'static str, hint: Option<&'static str>, input: &Entity<InputState>| {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .flex_1()
+                    .min_w_0()
                     .child(
-                        Button::new("import-default")
-                            .small()
-                            .label("Import TARS default")
-                            .on_click(cx.listener(|this, _, w, cx| this.import(w, cx))),
+                        div()
+                            .flex()
+                            .items_baseline()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SIZE_UI))
+                                    .font_medium()
+                                    .text_color(p.fg)
+                                    .child(title),
+                            )
+                            .when_some(hint, |row, h| {
+                                row.child(
+                                    div()
+                                        .text_size(px(FONT_SIZE_CAPTION))
+                                        .text_color(p.fg3)
+                                        .child(h),
+                                )
+                            }),
                     )
-                });
-        let binary = div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(div().font_medium().child(if locked {
-                "TARS executable   ·   Set by MERA_TARS_BIN"
-            } else {
-                "Trusted TARS executable   ·   ACP v1"
-            }))
-            .child(Input::new(&self.binary).disabled(locked));
-        let providers = ["Responses", "Chat Completions"]
-            .into_iter()
-            .enumerate()
-            .map(|(ix, label)| {
-                Button::new(("agent-provider", ix))
-                    .small()
-                    .when(self.responses == (ix == 0), |b| b.primary())
-                    .label(label)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.responses = ix == 0;
-                        cx.notify();
-                    }))
-            });
-        let key_title = if self.import {
-            "API key   ·   Import from TARS"
+                    .child(Input::new(input))
+            };
+
+        let locked = std::env::var_os("MERA_TARS_BIN").is_some();
+        let this_resp = cx.entity().clone();
+        let this_chat = cx.entity().clone();
+        let provider_toggle = segmented_track(
+            &p,
+            [
+                segmented_item(
+                    ("agent-provider", 0usize),
+                    "Responses",
+                    self.responses,
+                    false,
+                    &p,
+                    move |_, _, cx| {
+                        this_resp.update(cx, |this, cx| {
+                            this.responses = true;
+                            cx.notify();
+                        });
+                    },
+                ),
+                segmented_item(
+                    ("agent-provider", 1usize),
+                    "Chat Completions",
+                    !self.responses,
+                    false,
+                    &p,
+                    move |_, _, cx| {
+                        this_chat.update(cx, |this, cx| {
+                            this.responses = false;
+                            cx.notify();
+                        });
+                    },
+                ),
+            ],
+        );
+
+        let key_title = "API key";
+        let key_hint = if self.import {
+            Some("Import from ~/.tars on save")
         } else if self.saved {
-            "API key   ·   Stored locally"
+            Some("Stored locally outside sandbox")
         } else {
-            "API key"
+            Some("Keys stay outside the sandbox")
         };
-        let compact = Button::new("auto-compact")
-            .small()
-            .when(self.auto_compact, |b| b.primary())
-            .label(if self.auto_compact {
-                "Auto compact · On"
-            } else {
-                "Auto compact · Off"
-            })
-            .tooltip("With a known limit, TARS can summarize older messages using the model")
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.auto_compact = !this.auto_compact;
+
+        let compact_switch = Switch::new("auto-compact")
+            .checked(self.auto_compact)
+            .on_change(cx.listener(|this, checked, _, cx| {
+                this.auto_compact = *checked;
                 cx.notify();
             }));
-        let form = div()
-            .rounded(px(RADIUS_SM))
-            .border_1()
-            .border_color(p.hair_strong)
-            .bg(p.surface)
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_3()
-            .child(binary)
-            .child(
+
+        let connection_card = settings_card(
+            &p,
+            [
                 div()
+                    .px_5()
+                    .py_3p5()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .justify_between()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SIZE_UI))
+                                            .font_medium()
+                                            .text_color(p.fg)
+                                            .child("Trusted TARS executable"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SIZE_CAPTION))
+                                            .text_color(p.fg3)
+                                            .child(if locked {
+                                                "Set by MERA_TARS_BIN"
+                                            } else {
+                                                "ACP v1"
+                                            }),
+                                    ),
+                            )
+                            .child(Input::new(&self.binary).disabled(locked)),
+                    )
+                    .child(field("Model", None, &self.model))
+                    .child(field("Endpoint", Some("Full POST URL"), &self.endpoint))
+                    .child(field(key_title, key_hint, &self.key))
+                    .into_any_element(),
+                setting_row(
+                    &p,
+                    "API protocol",
+                    Some("Changing endpoint or protocol requires entering a new key.".into()),
+                    provider_toggle,
+                ),
+                div()
+                    .px_5()
+                    .py_3()
                     .flex()
                     .items_end()
-                    .gap_3()
-                    .child(field("Model", &self.model))
-                    .child(div().flex().gap_1().children(providers)),
-            )
-            .child(field("Endpoint   ·   Full POST URL", &self.endpoint))
-            .child(field(key_title, &self.key))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .gap_3()
+                    .gap_4()
                     .child(field(
-                        "Context window   ·   New conversations",
+                        "Context window",
+                        Some("New conversations"),
                         &self.context_window,
                     ))
-                    .child(compact),
-            )
-            .child(div().text_xs().text_color(p.fg2).child(
-                "Keys stay outside the sandbox. Changing endpoint or protocol requires a new key.",
-            ));
+                    .into_any_element(),
+                setting_row(
+                    &p,
+                    "Auto compact",
+                    Some("Summarize older messages when approaching the token limit.".into()),
+                    compact_switch,
+                ),
+            ],
+        );
+
+        let header_row = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .gap_4()
+            .pr_10()
+            .child(settings_section_heading(
+                &p,
+                SettingsSection::AgentModel.heading(),
+                Some("Applies to all workspaces. Each model keeps its own history.".into()),
+            ))
+            .when(!self.checking, |row| {
+                row.child(
+                    div().pt_0p5().flex_shrink_0().child(
+                        Button::new("import-default")
+                            .small()
+                            .ghost()
+                            .label("Import TARS default")
+                            .on_click(cx.listener(|this, _, w, cx| this.import(w, cx))),
+                    ),
+                )
+            });
+
         let actions = div()
             .flex()
-            .gap_3()
+            .gap_2p5()
             .items_center()
             .justify_between()
             .child(
                 div()
                     .flex_1()
-                    .text_xs()
-                    .text_color(p.agent)
-                    .child(self.message),
+                    .min_w_0()
+                    .text_size(px(FONT_SIZE_CAPTION))
+                    .text_color(if self.message.is_empty() {
+                        p.fg3
+                    } else {
+                        p.fg2
+                    })
+                    .child(if self.message.is_empty() {
+                        "Files start read-only. Canvas tools always require approval."
+                    } else {
+                        self.message
+                    }),
             )
             .when(!self.checking && self.saved, |row| {
                 row.child(
                     Button::new("check-agent")
-                        .label("Check TARS")
+                        .small()
+                        .ghost()
+                        .label("Check connection")
                         .tooltip("Test saved settings with the selected folder. No model request.")
                         .on_click(cx.listener(|this, _, _, cx| this.check(cx))),
                 )
@@ -424,6 +505,8 @@ impl Render for AgentSettings {
             .when(!self.checking && self.others.is_some(), |row| {
                 row.child(
                     Button::new("add-model")
+                        .small()
+                        .ghost()
                         .label("Save as new")
                         .tooltip("Keep the current model and activate this one")
                         .on_click(cx.listener(|this, _, w, cx| this.save(true, w, cx))),
@@ -432,69 +515,113 @@ impl Render for AgentSettings {
             .when(!self.checking, |row| {
                 row.child(
                     Button::new("save-agent")
+                        .small()
                         .primary()
                         .label("Save settings")
                         .on_click(cx.listener(|this, _, w, cx| this.save(false, w, cx))),
                 )
             });
-        let models = self.others.iter().flatten().enumerate().map(|(ix, m)| {
-            let confirm = self.removing == Some(ix);
-            div()
-                .flex()
-                .gap_2()
-                .items_center()
-                .border_t_1()
-                .border_color(p.hair_strong)
-                .pt_2()
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().truncate().font_medium().child(m.model.clone()))
-                        .child(
-                            div()
-                                .text_xs()
-                                .truncate()
-                                .text_color(p.fg2)
-                                .child(format!("{}   ·   {}", m.provider, m.endpoint)),
-                        ),
-                )
-                .when(!self.checking, |row| {
-                    row.child(
-                        Button::new(("use-model", ix))
-                            .small()
-                            .label(if confirm { "Cancel" } else { "Use model" })
-                            .tooltip(if confirm {
-                                "Keep this model"
-                            } else {
-                                "Switch to saved settings and discard unsaved edits"
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if confirm {
-                                    this.removing = None;
-                                    this.message = "";
-                                    cx.notify()
-                                } else {
-                                    this.change(ix, false, w, cx)
-                                }
-                            })),
+
+        let other_models_section = self
+            .others
+            .as_ref()
+            .filter(|v| !v.is_empty())
+            .map(|models| {
+                let rows = models.iter().enumerate().map(|(ix, m)| {
+                    let confirm = self.removing == Some(ix);
+                    setting_row(
+                        &p,
+                        m.model.clone(),
+                        Some(format!("{} · {}", m.provider, m.endpoint).into()),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .when(!self.checking, |row| {
+                                row.child(
+                                    Button::new(("use-model", ix))
+                                        .small()
+                                        .ghost()
+                                        .label(if confirm { "Cancel" } else { "Use" })
+                                        .tooltip(if confirm {
+                                            "Keep this model"
+                                        } else {
+                                            "Switch to saved settings and discard unsaved edits"
+                                        })
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            if confirm {
+                                                this.removing = None;
+                                                this.message = "";
+                                                cx.notify();
+                                            } else {
+                                                this.change(ix, false, w, cx);
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new(("remove-model", ix))
+                                        .small()
+                                        .ghost()
+                                        .label(if confirm { "Confirm" } else { "Remove" })
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            this.change(ix, true, w, cx);
+                                        })),
+                                )
+                            }),
                     )
+                });
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
                     .child(
-                        Button::new(("remove-model", ix))
-                            .small()
-                            .label(if confirm { "Confirm removal" } else { "Remove" })
-                            .on_click(
-                                cx.listener(move |this, _, w, cx| this.change(ix, true, w, cx)),
-                            ),
+                        div()
+                            .text_size(px(FONT_SIZE_UI))
+                            .font_medium()
+                            .text_color(p.fg)
+                            .child("Other saved models"),
                     )
-                })
-        });
-        div().id("agent-options").size_full().overflow_y_scrollbar().p_4().text_sm().text_color(p.fg)
-            .child(div().flex().flex_col().gap_3().child(heading).child(form)
-                .child(actions)
-                .when_some(self.capabilities.clone(),|col,info|col.child(div().rounded(px(RADIUS_SM)).p_3().bg(p.surface).text_xs().child(info)))
-                .when(self.others.as_ref().is_some_and(|v|!v.is_empty()),|col|col.child(div().font_semibold().child("Other saved models")).children(models))
-                .child(div().text_xs().text_color(p.fg2)
-                    .child("Files start read-only. Choose a folder, edit access or offline shell on the canvas. Each canvas tool needs approval.")))
+                    .child(settings_card(&p, rows))
+            });
+
+        div()
+            .id("agent-options")
+            .size_full()
+            .bg(p.ground)
+            .overflow_y_scrollbar()
+            .child(
+                div()
+                    .w_full()
+                    .px_8()
+                    .py_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(header_row)
+                    .child(connection_card)
+                    .child(actions)
+                    .when_some(self.capabilities.clone(), |col, info| {
+                        col.child(
+                            div()
+                                .rounded(px(RADIUS_LG))
+                                .border_1()
+                                .border_color(p.hair)
+                                .bg(p.surface)
+                                .px_5()
+                                .py_3p5()
+                                .text_size(px(FONT_SIZE_CAPTION))
+                                .text_color(p.fg2)
+                                .child(info),
+                        )
+                    })
+                    .when_some(other_models_section, |col, sec| col.child(sec))
+                    .child(
+                        div()
+                            .rounded(px(RADIUS_SM))
+                            .text_size(px(FONT_SIZE_CAPTION))
+                            .text_color(p.fg3)
+                            .child("Choose a workspace folder, edit access, or offline shell from the TARS composer on the canvas."),
+                    ),
+            )
     }
 }

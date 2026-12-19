@@ -907,7 +907,8 @@ impl AgentPanel {
                     })
                     .child(
                         Button::new("tars-card-toggle")
-                            .small()
+                            .xsmall()
+                            .ghost()
                             .label(if self.surface == PersistedAgentSurface::Card {
                                 "Dock"
                             } else {
@@ -929,7 +930,8 @@ impl AgentPanel {
                     )
                     .child(
                         Button::new("tars-surface-toggle")
-                            .small()
+                            .xsmall()
+                            .ghost()
                             .label(if self.surface == PersistedAgentSurface::Focus {
                                 "↙"
                             } else {
@@ -951,7 +953,8 @@ impl AgentPanel {
                     )
                     .child(
                         Button::new("project-tasks")
-                            .small()
+                            .xsmall()
+                            .ghost()
                             .label(if self.jobs.open {
                                 "Hide tasks"
                             } else {
@@ -961,7 +964,8 @@ impl AgentPanel {
                     )
                     .child(
                         Button::new("tars-menu-toggle")
-                            .small()
+                            .xsmall()
+                            .ghost()
                             .label(if self.menu_open { "Done" } else { "⋯" })
                             .on_click(cx.listener(|panel, _, _, cx| {
                                 panel.jobs.open = false;
@@ -971,7 +975,8 @@ impl AgentPanel {
                     )
                     .child(
                         Button::new("tars-collapse")
-                            .small()
+                            .xsmall()
+                            .ghost()
                             .label("×")
                             .tooltip("Hide TARS panel")
                             .on_click(cx.listener(|_, _, _, cx| {
@@ -1993,7 +1998,7 @@ impl AgentPanel {
                             )
                         },
                     )
-                    .child(Textarea::new(&self.input).h(px(64.)))
+                    .child(Textarea::new(&self.input).appearance(false).h(px(64.)))
                     .child(
                         div()
                             .flex()
@@ -2009,7 +2014,8 @@ impl AgentPanel {
                                     .flex_1()
                                     .child(
                                         Button::new("tars-scope-toggle")
-                                            .small()
+                                            .xsmall()
+                                            .ghost()
                                             .label(scope_label)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.folder_open = !this.folder_open;
@@ -2041,7 +2047,8 @@ impl AgentPanel {
                                         row.when(sel_count > 0 && !self.attach_selection, |r| {
                                             r.child(
                                                 Button::new("tars-attach-selection")
-                                                    .small()
+                                                    .xsmall()
+                                                    .ghost()
                                                     .label(format!("+Sel({sel_count})"))
                                                     .tooltip("Attach current canvas selection")
                                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -2052,7 +2059,8 @@ impl AgentPanel {
                                         })
                                         .child(
                                             Button::new("tars-attach-file")
-                                                .small()
+                                                .xsmall()
+                                                .ghost()
                                                 .label("+")
                                                 .tooltip("Attach image or file")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2061,7 +2069,8 @@ impl AgentPanel {
                                         )
                                         .child(
                                             Button::new("tars-prompts")
-                                                .small()
+                                                .xsmall()
+                                                .ghost()
                                                 .label("/")
                                                 .tooltip("Insert skill or command")
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2070,7 +2079,7 @@ impl AgentPanel {
                                         )
                                         .child(
                                             Button::new("tars-send")
-                                                .small()
+                                                .xsmall()
                                                 .primary()
                                                 .label("Send")
                                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2156,7 +2165,7 @@ impl AgentPanel {
                 div()
                     .flex_1()
                     .min_w_0()
-                    .child(Textarea::new(&self.input).h(px(34.))),
+                    .child(Textarea::new(&self.input).appearance(false).h(px(34.))),
             )
             .when(idle, |row| {
                 row.child(
@@ -2183,7 +2192,8 @@ impl AgentPanel {
             })
             .child(
                 Button::new("tars-minibar-dock")
-                    .small()
+                    .xsmall()
+                    .ghost()
                     .label("↗")
                     .tooltip("Open TARS dock")
                     .on_click(cx.listener(|_, _, _, cx| {
@@ -2192,7 +2202,8 @@ impl AgentPanel {
             )
             .child(
                 Button::new("tars-minibar-hide")
-                    .small()
+                    .xsmall()
+                    .ghost()
                     .label("–")
                     .tooltip("Collapse MiniBar")
                     .on_click(cx.listener(|panel, _, _, cx| {
@@ -2265,6 +2276,7 @@ impl Render for AgentPanel {
                                     el.child(
                                         Button::new("tars-empty-folder")
                                             .small()
+                                            .ghost()
                                             .label("Add folder (optional)")
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.folder(cx)),

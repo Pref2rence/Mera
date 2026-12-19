@@ -21,7 +21,7 @@ pub use library::LibraryPanel;
 pub use mods::ModsPanel;
 pub use projects::ProjectsPanel;
 pub use scripts::ScriptsPanel;
-pub use settings::SettingsPanel;
+pub use settings::{SettingsPanel, SettingsSection};
 pub use sidebar::{SidebarEvent, WorkbenchSidebar};
 
 use gpui_kit::assets::IconName;

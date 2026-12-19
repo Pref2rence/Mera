@@ -1,4 +1,5 @@
 use super::*;
+use crate::theme::{FONT_SIZE_CAPTION, FONT_SIZE_UI, RADIUS_LG};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Textarea, TextareaState};
 use mera_agent_adapter::acp::{Instruction, Library};
@@ -36,6 +37,7 @@ impl Editor {
             status: "",
         }
     }
+
     fn fill(
         &mut self,
         item: Option<Instruction>,
@@ -58,6 +60,7 @@ impl Editor {
         cx.notify();
     }
 }
+
 impl AgentSettings {
     fn modify_library(
         &mut self,
@@ -85,6 +88,7 @@ impl AgentSettings {
         }
         cx.notify();
     }
+
     fn save_instruction(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let e = &self.editor;
         let old = e.original.clone();
@@ -97,204 +101,272 @@ impl AgentSettings {
         };
         self.modify_library(w, cx, |s| s.save_instruction(&entry, old.as_ref()), true)
     }
+
     pub(super) fn library_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = MeraPalette::for_theme(cx.theme());
         let e = &self.editor;
-        let top = div()
-            .flex()
-            .items_center()
-            .justify_between()
-            .child(
-                div()
-                    .font_semibold()
-                    .text_color(p.agent)
-                    .child("TARS  ·  Skills, commands & MCP"),
-            )
-            .child(
-                Button::new("back-models")
-                    .small()
-                    .label("Model settings")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.editor.open = false;
-                        cx.notify()
-                    })),
-            );
-        let page = div().flex().flex_col().gap_3().child(top);
+        let heading = settings_section_heading(
+            &p,
+            SettingsSection::AgentLibrary.heading(),
+            Some("Manage reusable skills, slash commands, and the Mera MCP bridge.".into()),
+        );
+        let page = div().flex().flex_col().gap_4().child(heading);
         let library = match &e.library {
             Ok(v) => v,
-            Err(err) => return page.child(*err),
+            Err(err) => {
+                return page.child(
+                    div()
+                        .rounded(px(RADIUS_LG))
+                        .border_1()
+                        .border_color(p.hair)
+                        .bg(p.surface)
+                        .px_5()
+                        .py_4()
+                        .text_size(px(FONT_SIZE_UI))
+                        .text_color(p.fg2)
+                        .child(*err),
+                );
+            }
         };
+
         let mcp = library.mcp;
-        let connection = div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .rounded(px(RADIUS_SM))
-            .bg(p.surface)
-            .p_3()
-            .child(
-                div()
-                    .flex_1()
-                    .child(div().font_medium().child("Mera MCP"))
-                    .child(div().text_xs().text_color(p.fg2).child(
-                        "Canvas tools and offline shell require approval. Applies to all projects.",
-                    )),
-            )
-            .child(
-                Button::new("mcp-toggle")
-                    .small()
-                    .when(mcp, |b| b.primary())
-                    .label(if mcp { "MCP · On" } else { "MCP · Off" })
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.modify_library(w, cx, |s| s.set_mcp(!mcp), false)
+        let mcp_card = settings_card(
+            &p,
+            [setting_row(
+                &p,
+                "Mera MCP",
+                Some("Expose canvas tools and offline shell with per-call approval.".into()),
+                Switch::new("mcp-toggle")
+                    .checked(mcp)
+                    .on_change(cx.listener(move |this, checked, w, cx| {
+                        let next = *checked;
+                        this.modify_library(w, cx, |s| s.set_mcp(next), false);
                     })),
-            );
+            )],
+        );
+
         let editing = e.original.is_some();
-        let tabs = div()
-            .flex()
-            .items_center()
-            .gap_2()
-            .children(
-                ["Skill", "Command"]
-                    .into_iter()
-                    .enumerate()
-                    .map(|(ix, label)| {
-                        Button::new(("entry-kind", ix))
-                            .small()
-                            .label(label)
-                            .when(e.skill == (ix == 0), |b| b.primary())
-                            .disabled(editing)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.editor.skill = ix == 0;
-                                cx.notify()
-                            }))
-                    }),
-            )
-            .child(div().text_xs().text_color(p.fg2).child(if e.skill {
-                "TARS can load this skill on demand. Start a prompt with $name to request it."
-            } else {
-                "Use /name with $ARGUMENTS or $1 … $9 in the template."
-            }));
-        let form = div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(tabs)
-            .child(
+        let this_skill = cx.entity().clone();
+        let this_cmd = cx.entity().clone();
+        let kind_toggle = segmented_track(
+            &p,
+            [
+                segmented_item(
+                    ("entry-kind", 0usize),
+                    "Skill",
+                    e.skill,
+                    editing,
+                    &p,
+                    move |_, _, cx| {
+                        this_skill.update(cx, |this, cx| {
+                            this.editor.skill = true;
+                            cx.notify();
+                        });
+                    },
+                ),
+                segmented_item(
+                    ("entry-kind", 1usize),
+                    "Command",
+                    !e.skill,
+                    editing,
+                    &p,
+                    move |_, _, cx| {
+                        this_cmd.update(cx, |this, cx| {
+                            this.editor.skill = false;
+                            cx.notify();
+                        });
+                    },
+                ),
+            ],
+        );
+
+        let editor_card = settings_card(
+            &p,
+            [
+                setting_row(
+                    &p,
+                    if editing {
+                        "Edit instruction"
+                    } else {
+                        "New instruction"
+                    },
+                    Some(
+                        if e.skill {
+                            "Loaded on demand. Prefix a prompt with $name to invoke."
+                        } else {
+                            "Invoke with /name using $ARGUMENTS or $1 … $9."
+                        }
+                        .into(),
+                    ),
+                    kind_toggle,
+                ),
                 div()
+                    .px_5()
+                    .py_4()
                     .flex()
-                    .gap_2()
+                    .flex_col()
+                    .gap_3()
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(Input::new(&e.name).disabled(editing)),
+                            .flex()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Input::new(&e.name).disabled(editing)),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&e.description))),
                     )
-                    .child(div().flex_1().min_w_0().child(Input::new(&e.description))),
-            )
-            .child(Textarea::new(&e.body).h(px(90.)))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(div().flex_1().text_xs().text_color(p.agent).child(
-                        if e.status.is_empty() {
-                            "Use trusted instructions only. Enabled content can reach the model."
-                        } else {
-                            e.status
-                        },
-                    ))
-                    .when_some(e.original.clone(), |row, original| {
-                        row.child(Button::new("remove-entry").small()
-                            .label(if e.confirm_remove {"Confirm removal"}else{"Remove"})
-                            .on_click(cx.listener(move|this,_,w,cx|{
-                                if this.editor.confirm_remove {
-                                    this.modify_library(w,cx,|s|s.remove_instruction(&original),true);
-                                }else{
-                                    this.editor.confirm_remove=true;
-                                    this.editor.status="Remove the saved file and discard edits? History will remain.";
-                                    cx.notify();
-                                }
-                            })))
-                        .child(
-                            Button::new("cancel-edit").small().label("Cancel").on_click(
-                                cx.listener(|this, _, w, cx| this.editor.fill(None, w, cx)),
-                            ),
-                        )
-                    })
+                    .child(Textarea::new(&e.body).h(px(110.)))
                     .child(
-                        Button::new("save-entry").disabled(e.confirm_remove)
-                            .primary()
-                            .small()
-                            .label(if editing {
-                                "Save changes"
-                            } else if e.skill {
-                                "Add skill"
-                            } else {
-                                "Add command"
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(FONT_SIZE_CAPTION))
+                                    .text_color(if e.status.is_empty() {
+                                        p.fg3
+                                    } else {
+                                        p.fg2
+                                    })
+                                    .child(if e.status.is_empty() {
+                                        "Use trusted instructions only. Enabled content can reach the model."
+                                    } else {
+                                        e.status
+                                    }),
+                            )
+                            .when_some(e.original.clone(), |row, original| {
+                                row.child(
+                                    Button::new("remove-entry")
+                                        .small()
+                                        .ghost()
+                                        .label(if e.confirm_remove {
+                                            "Confirm removal"
+                                        } else {
+                                            "Remove"
+                                        })
+                                        .on_click(cx.listener(move |this, _, w, cx| {
+                                            if this.editor.confirm_remove {
+                                                this.modify_library(
+                                                    w,
+                                                    cx,
+                                                    |s| s.remove_instruction(&original),
+                                                    true,
+                                                );
+                                            } else {
+                                                this.editor.confirm_remove = true;
+                                                this.editor.status = "Remove the saved file and discard edits? History will remain.";
+                                                cx.notify();
+                                            }
+                                        })),
+                                )
+                                .child(
+                                    Button::new("cancel-edit")
+                                        .small()
+                                        .ghost()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.editor.fill(None, w, cx);
+                                        })),
+                                )
                             })
-                            .on_click(cx.listener(|this, _, w, cx| this.save_instruction(w, cx))),
-                    ),
-            );
-        let rows = library.items.iter().enumerate().map(|(ix, item)| {
-            let edit = item.clone();
-            let old = item.clone();
+                            .child(
+                                Button::new("save-entry")
+                                    .disabled(e.confirm_remove)
+                                    .primary()
+                                    .small()
+                                    .label(if editing {
+                                        "Save changes"
+                                    } else if e.skill {
+                                        "Add skill"
+                                    } else {
+                                        "Add command"
+                                    })
+                                    .on_click(
+                                        cx.listener(|this, _, w, cx| this.save_instruction(w, cx)),
+                                    ),
+                            ),
+                    )
+                    .into_any_element(),
+            ],
+        );
+
+        let saved_section = if library.items.is_empty() {
             div()
-                .flex()
-                .items_center()
-                .gap_2()
-                .border_t_1()
-                .border_color(p.hair_strong)
-                .pt_2()
-                .child(
+                .rounded(px(RADIUS_LG))
+                .border_1()
+                .border_color(p.hair)
+                .bg(p.surface)
+                .px_5()
+                .py_4()
+                .text_size(px(FONT_SIZE_CAPTION))
+                .text_color(p.fg3)
+                .child("No saved skills or commands yet.")
+                .into_any_element()
+        } else {
+            let rows = library.items.iter().enumerate().map(|(ix, item)| {
+                let edit = item.clone();
+                let old = item.clone();
+                setting_row(
+                    &p,
+                    item.trigger(),
+                    Some(item.description.clone().into()),
                     div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(div().font_medium().truncate().child(item.trigger()))
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .child(
-                            div()
-                                .text_xs()
-                                .text_color(p.fg2)
-                                .truncate()
-                                .child(item.description.clone()),
+                            Button::new(("edit-prompt", ix))
+                                .small()
+                                .ghost()
+                                .label("Edit")
+                                .disabled(editing)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.editor.fill(Some(edit.clone()), w, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(("toggle-prompt", ix))
+                                .small()
+                                .ghost()
+                                .label(if item.enabled { "Disable" } else { "Enable" })
+                                .disabled(editing)
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    let updated = Instruction {
+                                        enabled: !old.enabled,
+                                        ..old.clone()
+                                    };
+                                    this.modify_library(
+                                        w,
+                                        cx,
+                                        |s| s.save_instruction(&updated, Some(&old)),
+                                        false,
+                                    );
+                                })),
                         ),
                 )
+            });
+            settings_card(&p, rows)
+        };
+
+        page.child(mcp_card).child(editor_card).child(
+            div()
+                .flex()
+                .flex_col()
+                .gap_2p5()
                 .child(
-                    Button::new(("edit-prompt", ix))
-                        .small()
-                        .label("Edit")
-                        .disabled(editing)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.editor.fill(Some(edit.clone()), w, cx)
-                        })),
+                    div()
+                        .text_size(px(FONT_SIZE_UI))
+                        .font_medium()
+                        .text_color(p.fg)
+                        .child(format!("Saved instructions ({})", library.items.len())),
                 )
-                .child(
-                    Button::new(("toggle-prompt", ix))
-                        .small()
-                        .label(if item.enabled { "Disable" } else { "Enable" })
-                        .disabled(editing)
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            let updated = Instruction {
-                                enabled: !old.enabled,
-                                ..old.clone()
-                            };
-                            this.modify_library(
-                                w,
-                                cx,
-                                |s| s.save_instruction(&updated, Some(&old)),
-                                false,
-                            )
-                        })),
-                )
-        });
-        page.child(connection)
-            .child(form)
-            .child(
-                div()
-                    .font_semibold()
-                    .child(format!("Saved instructions  ·  {}", library.items.len())),
-            )
-            .children(rows)
+                .child(saved_section),
+        )
     }
 }

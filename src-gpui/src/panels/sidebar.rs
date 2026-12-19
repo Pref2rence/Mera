@@ -14,9 +14,7 @@ use mera_app_host::dto::ProjectDto;
 
 use crate::panels::WhenBg as _;
 use crate::state::BoardStore;
-use crate::theme::{
-    MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS, SIDEBAR_WIDTH, ShellRoute, TOPBAR_HEIGHT,
-};
+use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS, SIDEBAR_WIDTH, ShellRoute, TOPBAR_HEIGHT};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarEvent {
@@ -644,22 +642,16 @@ impl Render for WorkbenchSidebar {
                                     .group(group_name.clone())
                                     .h(px(32.))
                                     .w_full()
-                                    .px_2()
+                                    .px_2p5()
                                     .rounded(px(RADIUS_SM))
-                                    .border_1()
-                                    .border_color(if is_active {
-                                        palette.hair
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .when_bg(is_active, palette.surface)
+                                    .when_bg(is_active, palette.active)
                                     .when(!is_active, |el| {
                                         el.hover(|s| s.bg(palette.hover).text_color(palette.fg))
                                     })
                                     .cursor_pointer()
                                     .flex()
                                     .items_center()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .text_xs()
                                     .text_color(if is_active { palette.fg } else { palette.fg2 })
                                     .when(is_active, |el| el.font_medium())
@@ -672,16 +664,6 @@ impl Render for WorkbenchSidebar {
                                             });
                                         }
                                     }))
-                                    .when(is_active, |el| {
-                                        el.child(
-                                            div()
-                                                .w(px(2.5))
-                                                .h(px(14.))
-                                                .rounded(px(RADIUS_LG))
-                                                .bg(palette.accent)
-                                                .flex_shrink_0(),
-                                        )
-                                    })
                                     .child(
                                         Icon::new(if is_active {
                                             IconName::FolderOpen
@@ -690,11 +672,7 @@ impl Render for WorkbenchSidebar {
                                         })
                                         .size(px(14.))
                                         .text_color(
-                                            if is_active {
-                                                palette.accent
-                                            } else {
-                                                palette.fg3
-                                            },
+                                            if is_active { palette.fg } else { palette.fg2 },
                                         ),
                                     )
                                     .child(

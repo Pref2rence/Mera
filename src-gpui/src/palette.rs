@@ -17,7 +17,9 @@ use mera_app_host::dto::ProjectDto;
 
 use crate::panels::WhenBg as _;
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_XS, ShellRoute};
+use crate::theme::{
+    FONT_SIZE_BODY_SM, FONT_SIZE_CAPTION, MeraPalette, RADIUS_SM, RADIUS_XL, RADIUS_XS, ShellRoute,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCategory {
@@ -709,42 +711,41 @@ impl Render for CommandPaletteOverlay {
                 .flex_col()
                 .child(
                     div()
-                        .p_3()
+                        .px_3p5()
+                        .py_2p5()
                         .border_b_1()
-                        .border_color(palette.hair_strong)
+                        .border_color(palette.hair)
                         .flex()
                         .items_center()
-                        .gap_2()
+                        .gap_2p5()
                         .child(
                             div()
                                 .text_color(palette.fg3)
                                 .child(Icon::new(IconName::Search).size(px(15.))),
                         )
-                        .child(div().flex_1().child(Input::new(&self.query_input)))
                         .child(
-                            Button::new("palette-close-btn")
-                                .xsmall()
-                                .ghost()
-                                .label("Esc")
-                                .on_click(cx.listener(|this, _, _, cx| this.close(cx))),
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.query_input).appearance(false)),
                         ),
                 )
                 .child(
                     div()
                         .id("palette-results-scroll")
-                        .max_h(px(380.))
+                        .max_h(px(340.))
                         .overflow_y_scrollbar()
-                        .p_2()
+                        .p_1p5()
                         .flex()
                         .flex_col()
-                        .gap_1()
+                        .gap(px(2.))
                         .when(rows.is_empty(), |el| {
                             el.child(
                                 div()
                                     .py_6()
                                     .text_center()
-                                    .text_xs()
-                                    .text_color(palette.fg3)
+                                    .text_size(px(FONT_SIZE_CAPTION))
+                                    .text_color(palette.fg2)
                                     .child("No matching commands, projects, or operations."),
                             )
                         })
@@ -756,19 +757,14 @@ impl Render for CommandPaletteOverlay {
                                 .id(SharedString::from(format!("pal-item-{ix}")))
                                 .px_2p5()
                                 .py_2()
-                                .rounded(px(RADIUS_XS))
-                                .border_1()
-                                .border_color(if is_sel {
-                                    palette.accent_line
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .when_bg(is_sel, palette.accent_tint)
+                                .rounded(px(RADIUS_SM))
+                                .cursor_pointer()
+                                .when_bg(is_sel, palette.hover)
                                 .hover(|s| s.bg(palette.hover))
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .gap_2()
+                                .gap_2p5()
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.selected_ix = ix;
                                     this.execute_entry(action.clone(), window, cx);
@@ -779,16 +775,28 @@ impl Render for CommandPaletteOverlay {
                                         .min_w_0()
                                         .flex()
                                         .items_center()
-                                        .gap_2()
+                                        .gap_2p5()
                                         .child(
                                             div()
-                                                .text_color(if is_sel {
+                                                .w(px(24.))
+                                                .h(px(24.))
+                                                .flex_shrink_0()
+                                                .rounded(px(RADIUS_XS))
+                                                .bg(if is_sel {
                                                     palette.accent
                                                 } else {
-                                                    palette.fg3
+                                                    palette.hover
                                                 })
+                                                .text_color(if is_sel {
+                                                    palette.on_accent
+                                                } else {
+                                                    palette.fg2
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
                                                 .child(
-                                                    Icon::new(entry.category.icon()).size(px(14.)),
+                                                    Icon::new(entry.category.icon()).size(px(13.)),
                                                 ),
                                         )
                                         .child(
@@ -800,7 +808,7 @@ impl Render for CommandPaletteOverlay {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_xs()
+                                                        .text_size(px(FONT_SIZE_BODY_SM))
                                                         .font_medium()
                                                         .text_color(palette.fg)
                                                         .child(entry.title.clone()),
@@ -808,8 +816,8 @@ impl Render for CommandPaletteOverlay {
                                                 .child(
                                                     div()
                                                         .truncate()
-                                                        .text_xs()
-                                                        .text_color(palette.fg3)
+                                                        .text_size(px(FONT_SIZE_CAPTION))
+                                                        .text_color(palette.fg2)
                                                         .child(entry.subtitle.clone()),
                                                 ),
                                         ),
@@ -818,27 +826,13 @@ impl Render for CommandPaletteOverlay {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap_1p5()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(palette.tile)
-                                                .text_xs()
-                                                .text_color(palette.fg3)
-                                                .child(entry.category.label()),
-                                        )
+                                        .gap_2()
+                                        .flex_shrink_0()
                                         .when_some(entry.shortcut.clone(), |el, sc| {
                                             el.child(
                                                 div()
-                                                    .px_1p5()
-                                                    .py(px(1.))
-                                                    .rounded(px(4.))
-                                                    .border_1()
-                                                    .border_color(palette.hair_strong)
-                                                    .text_xs()
-                                                    .text_color(palette.fg2)
+                                                    .text_size(px(FONT_SIZE_CAPTION))
+                                                    .text_color(palette.fg4)
                                                     .child(sc),
                                             )
                                         }),
@@ -847,15 +841,15 @@ impl Render for CommandPaletteOverlay {
                 )
                 .child(
                     div()
-                        .px_3()
-                        .py_1p5()
+                        .px_3p5()
+                        .py_2()
                         .border_t_1()
-                        .border_color(palette.hair_strong)
+                        .border_color(palette.hair_soft)
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_xs()
-                        .text_color(palette.fg3)
+                        .text_size(px(FONT_SIZE_CAPTION))
+                        .text_color(palette.fg4)
                         .child("↑↓ navigate · Enter run · Esc close")
                         .child(format!("{} command(s)", rows.len())),
                 )
@@ -957,7 +951,7 @@ impl Render for CommandPaletteOverlay {
             .flex()
             .justify_center()
             .items_start()
-            .pt(px(72.))
+            .pt(px(130.))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
@@ -970,13 +964,13 @@ impl Render for CommandPaletteOverlay {
                     .id("command-palette-dialog")
                     .track_focus(&self.focus_handle)
                     .capture_key_down(cx.listener(Self::on_capture_key_down))
-                    .w(px(580.))
+                    .w(px(480.))
                     .max_w_full()
                     .mx_4()
-                    .rounded(px(RADIUS_LG))
+                    .rounded(px(RADIUS_XL))
                     .bg(palette.surface)
                     .border_1()
-                    .border_color(palette.hair_strong)
+                    .border_color(palette.hair)
                     .shadow_lg()
                     .overflow_hidden()
                     .text_color(palette.fg)

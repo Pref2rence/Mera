@@ -25,7 +25,8 @@ use crate::canvas::{BoardCanvasPanel, CanvasShellEvent};
 use crate::palette::{CommandPaletteOverlay, PaletteAction, PaletteEvent};
 use crate::panels::{
     AssetsPanel, CollectionsPanel, InspectorEvent, InspectorPanel, LibraryPanel, ModsPanel,
-    ProjectsPanel, ScriptsPanel, SettingsPanel, SidebarEvent, WhenBg as _, WorkbenchSidebar,
+    ProjectsPanel, ScriptsPanel, SettingsPanel, SettingsSection, SidebarEvent, WhenBg as _,
+    WorkbenchSidebar,
 };
 use crate::prefs::{
     DEFAULT_AGENT_CARD_HEIGHT, DEFAULT_AGENT_CARD_WIDTH, DEFAULT_AGENT_DOCK_WIDTH,
@@ -35,8 +36,8 @@ use crate::prefs::{
 };
 use crate::state::BoardStore;
 use crate::theme::{
-    INSPECTOR_WIDTH, MeraPalette, RADIUS_SHELL, RADIUS_SHELL_INNER, RADIUS_SM, RADIUS_XS,
-    ShellRoute, TOPBAR_HEIGHT, toggle_theme,
+    FONT_SIZE_CAPTION, FONT_SIZE_UI, INSPECTOR_WIDTH, MeraPalette, RADIUS_LG, RADIUS_SHELL,
+    RADIUS_SHELL_INNER, RADIUS_SM, RADIUS_XS, ShellRoute, TOPBAR_HEIGHT, toggle_theme,
 };
 use mera_agent_adapter::acp::Phase;
 
@@ -72,6 +73,7 @@ struct MeraWorkbench {
     inspector_open: bool,
     agent_settings: Option<Entity<panels::AgentSettings>>,
     settings_open: bool,
+    settings_section: SettingsSection,
     _subs: Vec<Subscription>,
 }
 
@@ -215,6 +217,7 @@ impl MeraWorkbench {
             inspector_open: true,
             agent_settings: None,
             settings_open: false,
+            settings_section: SettingsSection::Appearance,
             _subs: vec![
                 store_sub,
                 canvas_obs,
@@ -338,19 +341,47 @@ impl MeraWorkbench {
         }
     }
 
-    fn show_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.agent_settings.is_none() {
+    fn select_settings_section(
+        &mut self,
+        section: SettingsSection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings_section = section;
+        if section.is_agent() {
             let data = self.store.read(cx).bridge().app_data_dir().to_owned();
-            self.agent_settings =
-                Some(cx.new(|cx| panels::AgentSettings::new(data, self.agent.clone(), window, cx)));
-            cx.notify();
+            let entity = match &self.agent_settings {
+                Some(existing) => existing.clone(),
+                None => {
+                    let created = cx
+                        .new(|cx| panels::AgentSettings::new(data, self.agent.clone(), window, cx));
+                    self.agent_settings = Some(created.clone());
+                    created
+                }
+            };
+            entity.update(cx, |panel, cx| {
+                panel.set_library_open(section == SettingsSection::AgentLibrary, cx);
+            });
+        } else {
+            self.settings.update(cx, |panel, cx| {
+                panel.set_section(section, cx);
+                if section == SettingsSection::Storage {
+                    panel.refresh_storage(cx);
+                }
+            });
         }
+        cx.notify();
+    }
+
+    fn show_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.select_settings_section(SettingsSection::AgentModel, window, cx);
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.palette_overlay
             .update(cx, |overlay, cx| overlay.close(cx));
         self.settings_open = true;
+        self.select_settings_section(self.settings_section, window, cx);
         self.settings
             .update(cx, |panel, cx| panel.refresh_storage(cx));
         window.focus(&self.settings_focus, cx);
@@ -702,6 +733,54 @@ impl MeraWorkbench {
         }
     }
 
+    fn render_settings_nav_group(
+        &self,
+        label: &'static str,
+        items: &[SettingsSection],
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .mb_5()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .child(
+                div()
+                    .px_2p5()
+                    .pb_1p5()
+                    .text_size(px(FONT_SIZE_CAPTION))
+                    .font_medium()
+                    .text_color(palette.fg4)
+                    .child(label),
+            )
+            .children(items.iter().copied().map(|item| {
+                let active = self.settings_section == item;
+                div()
+                    .id(gpui_kit::SharedString::from(format!(
+                        "settings-nav-{item:?}"
+                    )))
+                    .h(px(32.))
+                    .w_full()
+                    .px_2p5()
+                    .rounded(px(RADIUS_SM))
+                    .cursor_pointer()
+                    .when_bg(active, palette.active)
+                    .when(!active, |el| {
+                        el.hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                    })
+                    .flex()
+                    .items_center()
+                    .text_size(px(FONT_SIZE_UI))
+                    .text_color(if active { palette.fg } else { palette.fg2 })
+                    .when(active, |el| el.font_medium())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.select_settings_section(item, window, cx);
+                    }))
+                    .child(item.nav_label())
+            }))
+    }
+
     fn render_settings_modal(
         &self,
         palette: &MeraPalette,
@@ -710,6 +789,15 @@ impl MeraWorkbench {
         if !self.settings_open {
             return div().into_any_element();
         }
+
+        let body = if self.settings_section.is_agent() {
+            match &self.agent_settings {
+                Some(panel) => panel.clone().into_any_element(),
+                None => self.settings.clone().into_any_element(),
+            }
+        } else {
+            self.settings.clone().into_any_element()
+        };
 
         div()
             .id("settings-modal-backdrop")
@@ -730,6 +818,7 @@ impl MeraWorkbench {
             .child(
                 div()
                     .id("settings-modal-dialog")
+                    .relative()
                     .track_focus(&self.settings_focus)
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "escape" {
@@ -737,111 +826,73 @@ impl MeraWorkbench {
                             cx.stop_propagation();
                         }
                     }))
-                    .w(px(760.))
+                    .w(px(960.))
                     .max_w_full()
-                    .h(px(620.))
+                    .h(px(680.))
                     .max_h_full()
-                    .rounded(px(RADIUS_SHELL))
+                    .rounded(px(RADIUS_LG))
                     .bg(palette.ground)
                     .border_1()
-                    .border_color(palette.hair_strong)
+                    .border_color(palette.hair)
                     .shadow_lg()
                     .overflow_hidden()
                     .flex()
-                    .flex_col()
                     .text_color(palette.fg)
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .h(px(TOPBAR_HEIGHT))
+                            .w(px(212.))
+                            .h_full()
                             .flex_shrink_0()
-                            .rounded_t(px(RADIUS_SHELL_INNER))
-                            .px_4()
-                            .bg(palette.surface)
-                            .border_b_1()
+                            .rounded_l(px(RADIUS_LG - 1.0))
+                            .border_r_1()
                             .border_color(palette.hair_soft)
+                            .bg(palette.ground)
+                            .px_3()
+                            .py_6()
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .text_sm()
-                                    .font_semibold()
-                                    .text_color(palette.fg)
-                                    .child(
-                                        Icon::new(IconName::Settings)
-                                            .size(px(15.))
-                                            .text_color(palette.fg2),
-                                    )
-                                    .child("Settings")
-                                    .child(div().ml_4().flex().gap_1().children(
-                                        ["General", "Agent"].into_iter().enumerate().map(
-                                            |(ix, title)| {
-                                                let selected =
-                                                    self.agent_settings.is_some() == (ix == 1);
-                                                div()
-                                                    .id(("settings-tab", ix))
-                                                    .px_3()
-                                                    .py_1()
-                                                    .rounded(px(RADIUS_SM))
-                                                    .cursor_pointer()
-                                                    .bg(if selected {
-                                                        palette.agent_soft
-                                                    } else {
-                                                        palette.surface
-                                                    })
-                                                    .text_color(if selected {
-                                                        palette.agent
-                                                    } else {
-                                                        palette.fg2
-                                                    })
-                                                    .hover(|s| s.bg(palette.hover))
-                                                    .child(title)
-                                                    .on_click(cx.listener(
-                                                        move |this, _, window, cx| {
-                                                            if ix == 1 {
-                                                                this.show_agent_settings(window, cx)
-                                                            } else {
-                                                                this.agent_settings = None;
-                                                                cx.notify();
-                                                            }
-                                                        },
-                                                    ))
-                                            },
-                                        ),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-modal-close")
-                                    .w(px(28.))
-                                    .h(px(28.))
-                                    .rounded(px(RADIUS_SM))
-                                    .cursor_pointer()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(palette.fg2)
-                                    .hover(|s| s.bg(palette.hover).text_color(palette.fg))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.close_settings(window, cx);
-                                    }))
-                                    .child(Icon::new(IconName::X).size(px(15.))),
-                            ),
+                            .flex_col()
+                            .child(self.render_settings_nav_group(
+                                "App",
+                                &SettingsSection::APP_ITEMS,
+                                palette,
+                                cx,
+                            ))
+                            .child(self.render_settings_nav_group(
+                                "TARS Agent",
+                                &SettingsSection::AGENT_ITEMS,
+                                palette,
+                                cx,
+                            )),
                     )
                     .child(
                         div()
                             .flex_1()
-                            .min_h_0()
-                            .rounded_b(px(RADIUS_SHELL_INNER))
+                            .min_w_0()
+                            .h_full()
+                            .rounded_r(px(RADIUS_LG - 1.0))
                             .overflow_hidden()
-                            .child(match &self.agent_settings {
-                                Some(panel) => panel.clone().into_any_element(),
-                                None => self.settings.clone().into_any_element(),
-                            }),
+                            .child(body),
+                    )
+                    .child(
+                        div()
+                            .id("settings-modal-close")
+                            .absolute()
+                            .top(px(12.))
+                            .right(px(12.))
+                            .w(px(28.))
+                            .h(px(28.))
+                            .rounded(px(RADIUS_SM))
+                            .cursor_pointer()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(palette.fg2)
+                            .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.close_settings(window, cx);
+                            }))
+                            .child(Icon::new(IconName::X).size(px(15.))),
                     ),
             )
             .into_any_element()
