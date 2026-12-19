@@ -39,11 +39,15 @@ impl PendingElicitation {
         }
     }
 
-    pub fn set_single(&mut self, key: &str, value: String) {
+    pub fn set_single(&mut self, key: &str, value: String, window: &mut Window, cx: &mut App) {
         if self.single.get(key).is_some_and(|cur| cur == &value) {
             self.single.remove(key);
         } else {
             self.single.insert(key.to_owned(), value);
+            let custom_key = format!("{key}_custom");
+            if let Some(custom) = self.inputs.get(&custom_key) {
+                custom.update(cx, |input, cx| input.set_value("", window, cx));
+            }
         }
     }
 

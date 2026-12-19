@@ -1,5 +1,5 @@
 mod agent;
-pub use agent::{AgentPanel, OpenAgentSettings};
+pub use agent::{AgentPanel, AgentSurfaceRequest, OpenAgentSettings};
 mod agent_settings;
 pub use agent_settings::AgentSettings;
 mod assets;

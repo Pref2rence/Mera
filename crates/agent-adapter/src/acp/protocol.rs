@@ -32,6 +32,8 @@ struct Client {
     reporter: activity::Reporter,
     activity: bool,
     can_close: bool,
+    can_title: bool,
+    can_delete: bool,
     usage: Option<(u64, u64)>,
 }
 
@@ -85,6 +87,8 @@ impl Client {
                     "session/list" => "Cannot list TARS conversations",
                     "session/load" => "Cannot load conversation history",
                     "session/resume" => "Could not resume saved TARS session",
+                    "session/set_title" => "Cannot rename TARS conversation",
+                    "session/delete" => "Cannot delete TARS conversation",
                     _ => "Turn failed. Check saved state before retrying.",
                 });
             };
@@ -357,6 +361,8 @@ impl Client {
         self.activity = init["agentCapabilities"]["_meta"][activity::KEY] == 1;
         self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
         self.can_close = init["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
+        self.can_title = init["agentCapabilities"]["sessionCapabilities"]["title"].is_object();
+        self.can_delete = init["agentCapabilities"]["sessionCapabilities"]["delete"].is_object();
         if matches!(action, Action::Inspect) {
             let caps = &init["agentCapabilities"];
             let mut sessions = Vec::new();

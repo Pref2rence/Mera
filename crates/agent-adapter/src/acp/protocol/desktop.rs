@@ -191,6 +191,8 @@ impl Live {
             activity: false,
             runtime: false,
             can_close: false,
+            can_title: false,
+            can_delete: false,
             usage: None,
         };
         Ok(Self {

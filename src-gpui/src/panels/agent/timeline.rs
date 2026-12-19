@@ -74,6 +74,10 @@ impl TimelineState {
     }
 
     pub fn push_notice(&mut self, severity: NoticeSeverity, text: String) {
+        if matches!(self.items.last(), Some(TimelineItem::Notice { text: last, .. }) if last == &text)
+        {
+            return;
+        }
         self.end_streams();
         let item = TimelineItem::Notice { severity, text };
         self.bytes += item.byte_len();

@@ -14,9 +14,10 @@ use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, KeyBinding, KeyDownEvent, MouseButton, ParentElement as _, Render,
-    StatefulInteractiveElement as _, Styled as _, Subscription, TaskExt as _, TitlebarOptions,
-    Window, WindowBounds, WindowControlArea, WindowOptions, actions, div, point, px, size,
+    IntoElement, KeyBinding, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement as _, Render, StatefulInteractiveElement as _, Styled as _,
+    Subscription, TaskExt as _, TitlebarOptions, Window, WindowBounds, WindowControlArea,
+    WindowOptions, actions, div, point, px, size,
 };
 
 use crate::bridge::HostBridge;
@@ -26,11 +27,16 @@ use crate::panels::{
     AssetsPanel, CollectionsPanel, InspectorEvent, InspectorPanel, LibraryPanel, ModsPanel,
     ProjectsPanel, ScriptsPanel, SettingsPanel, SidebarEvent, WhenBg as _, WorkbenchSidebar,
 };
+use crate::prefs::{
+    DEFAULT_AGENT_DOCK_WIDTH, PersistedAgentSurface, clamp_agent_dock_width, load_preferences,
+    save_agent_dock_width_preference, save_agent_surface_preference,
+};
 use crate::state::BoardStore;
 use crate::theme::{
     INSPECTOR_WIDTH, MeraPalette, RADIUS_SHELL, RADIUS_SM, RADIUS_XS, ShellRoute, TOPBAR_HEIGHT,
     toggle_theme,
 };
+use mera_agent_adapter::acp::Phase;
 
 actions!(mera_workbench, [ToggleCommandPalette, ToggleSettingsModal]);
 
@@ -45,7 +51,9 @@ struct MeraWorkbench {
     collections: Entity<CollectionsPanel>,
     projects: Entity<ProjectsPanel>,
     agent: Entity<panels::AgentPanel>,
-    agent_open: bool,
+    agent_surface: PersistedAgentSurface,
+    agent_dock_width: f32,
+    agent_dock_resize: Option<(f32, f32)>,
     inspector: Entity<InspectorPanel>,
     mods: Entity<ModsPanel>,
     scripts: Entity<ScriptsPanel>,
@@ -67,6 +75,9 @@ impl MeraWorkbench {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let initial_prefs = load_preferences(bridge.app_data_dir());
+        let agent_surface = initial_prefs.agent_surface;
+        let agent_dock_width = clamp_agent_dock_width(initial_prefs.agent_dock_width as f32);
         let store = cx.new(|cx| BoardStore::new(bridge, cx));
         let canvas = cx.new(|cx| BoardCanvasPanel::new(store.clone(), cx));
         let sidebar = cx.new(|cx| WorkbenchSidebar::new(store.clone(), window, cx));
@@ -75,7 +86,7 @@ impl MeraWorkbench {
         let collections =
             cx.new(|cx| CollectionsPanel::new(store.clone(), canvas.downgrade(), window, cx));
         let projects = cx.new(|cx| ProjectsPanel::new(store.clone(), window, cx));
-        let agent = cx.new(|cx| panels::AgentPanel::new(store.clone(), window, cx));
+        let agent = cx.new(|cx| panels::AgentPanel::new(store.clone(), agent_surface, window, cx));
         let inspector = cx.new(|cx| InspectorPanel::new(store.clone(), window, cx));
         let mods = cx.new(|cx| ModsPanel::new(store.clone(), window, cx));
         let scripts = cx.new(|cx| ScriptsPanel::new(store.clone(), cx));
@@ -83,6 +94,7 @@ impl MeraWorkbench {
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let agent_obs = cx.observe(&agent, |_, _, cx| cx.notify());
 
         let agent_sub = cx.subscribe_in(
             &agent,
@@ -90,6 +102,12 @@ impl MeraWorkbench {
             |this, _, _: &panels::OpenAgentSettings, window, cx| {
                 this.open_settings(window, cx);
                 this.show_agent_settings(window, cx);
+            },
+        );
+        let agent_surface_sub = cx.subscribe(
+            &agent,
+            |this, _, event: &panels::AgentSurfaceRequest, cx| {
+                this.set_agent_surface(event.0, cx);
             },
         );
 
@@ -150,7 +168,9 @@ impl MeraWorkbench {
             collections,
             projects,
             agent,
-            agent_open: false,
+            agent_surface,
+            agent_dock_width,
+            agent_dock_resize: None,
             inspector,
             mods,
             scripts,
@@ -165,7 +185,9 @@ impl MeraWorkbench {
             settings_open: false,
             _subs: vec![
                 store_sub,
+                agent_obs,
                 agent_sub,
+                agent_surface_sub,
                 sidebar_sub,
                 canvas_sub,
                 inspector_sub,
@@ -243,12 +265,27 @@ impl MeraWorkbench {
         }
     }
 
+    fn set_agent_surface(&mut self, surface: PersistedAgentSurface, cx: &mut Context<Self>) {
+        if self.agent_surface == surface {
+            return;
+        }
+        self.agent_surface = surface;
+        self.agent_dock_resize = None;
+        self.agent.update(cx, |panel, cx| {
+            panel.set_surface(surface, cx);
+            if surface == PersistedAgentSurface::Collapsed {
+                panel.deactivate(cx);
+            } else {
+                panel.activate(cx);
+            }
+        });
+        let app_data = self.store.read(cx).bridge().app_data_dir().to_owned();
+        let _ = save_agent_surface_preference(&app_data, surface);
+        cx.notify();
+    }
+
     fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
         if self.inspector_open != open {
-            if open {
-                self.agent_open = false;
-                self.agent.update(cx, |panel, cx| panel.deactivate(cx));
-            }
             self.inspector_open = open;
             self.canvas.update(cx, |canvas, cx| {
                 canvas.set_inspector_open(open, cx);
@@ -432,6 +469,13 @@ impl MeraWorkbench {
 
         let is_canvas = self.active_route == ShellRoute::Canvas;
         let is_global = self.active_route.is_global();
+        let agent_active = self.agent_surface != PersistedAgentSurface::Collapsed;
+        let agent_dot = match self.agent.read(cx).phase() {
+            Phase::Running => palette.agent,
+            Phase::Idle => palette.ok,
+            Phase::Connecting | Phase::Closing => palette.fg2,
+            Phase::Disconnected => palette.fg3,
+        };
 
         div()
             .id("workbench-topbar")
@@ -547,45 +591,55 @@ impl MeraWorkbench {
                             .text_color(palette.fg4)
                             .child("Dev MCP off"),
                     })
-                    .when(is_canvas, |el| {
-                        el.child(
-                            div()
-                                .id("tars-toggle")
-                                .px_2()
-                                .py_1()
-                                .rounded(px(RADIUS_SM))
-                                .bg(if self.agent_open {
-                                    palette.agent_soft
-                                } else {
-                                    palette.ground
-                                })
-                                .text_color(palette.agent)
-                                .text_sm()
-                                .font_semibold()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(palette.agent_soft))
-                                .child("TARS")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.agent_open = !this.agent_open;
-                                    if this.agent_open {
-                                        this.set_inspector_open(false, cx);
-                                        this.agent.update(cx, |panel, cx| panel.activate(cx));
-                                    } else {
-                                        this.agent.update(cx, |panel, cx| panel.deactivate(cx));
+                    .child(
+                        div()
+                            .id("tars-toggle")
+                            .px_2()
+                            .py_1()
+                            .rounded(px(RADIUS_SM))
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .bg(if agent_active {
+                                palette.agent_soft
+                            } else {
+                                palette.ground
+                            })
+                            .text_color(if agent_active {
+                                palette.agent
+                            } else {
+                                palette.fg2
+                            })
+                            .text_sm()
+                            .font_semibold()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(palette.agent_soft).text_color(palette.agent))
+                            .child(div().text_xs().text_color(agent_dot).child("●"))
+                            .child("TARS")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let next = match this.agent_surface {
+                                    PersistedAgentSurface::Collapsed => PersistedAgentSurface::Dock,
+                                    PersistedAgentSurface::Dock | PersistedAgentSurface::Focus => {
+                                        PersistedAgentSurface::Collapsed
                                     }
-                                    cx.notify()
-                                })),
-                        )
-                        .child(Self::render_topbar_icon_btn(
-                            "topbar-inspector-toggle",
-                            IconName::PanelRight,
-                            true,
-                            self.inspector_open,
-                            palette,
-                            |this, _, cx| this.set_inspector_open(!this.inspector_open, cx),
-                            cx,
-                        ))
-                    }),
+                                };
+                                this.set_agent_surface(next, cx);
+                            })),
+                    )
+                    .when(
+                        is_canvas && !matches!(self.agent_surface, PersistedAgentSurface::Focus),
+                        |el| {
+                            el.child(Self::render_topbar_icon_btn(
+                                "topbar-inspector-toggle",
+                                IconName::PanelRight,
+                                true,
+                                self.inspector_open,
+                                palette,
+                                |this, _, cx| this.set_inspector_open(!this.inspector_open, cx),
+                                cx,
+                            ))
+                        },
+                    ),
             )
     }
 
@@ -742,8 +796,10 @@ impl MeraWorkbench {
 impl Render for MeraWorkbench {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
+        let agent_focus = self.agent_surface == PersistedAgentSurface::Focus;
+        let agent_dock = self.agent_surface == PersistedAgentSurface::Dock;
         let show_inspector =
-            self.active_route == ShellRoute::Canvas && (self.inspector_open || self.agent_open);
+            !agent_focus && self.active_route == ShellRoute::Canvas && self.inspector_open;
 
         div()
             .id("mera-workbench-root")
@@ -754,6 +810,26 @@ impl Render for MeraWorkbench {
             .on_action(cx.listener(|this, _: &ToggleSettingsModal, window, cx| {
                 this.toggle_settings(window, cx);
             }))
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start_x, start_width)) = this.agent_dock_resize {
+                    let current_x: f32 = event.position.x.into();
+                    let next = clamp_agent_dock_width(start_width + (start_x - current_x));
+                    if (next - this.agent_dock_width).abs() >= 1.0 {
+                        this.agent_dock_width = next;
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    if this.agent_dock_resize.take().is_some() {
+                        let app_data = this.store.read(cx).bridge().app_data_dir().to_owned();
+                        let _ = save_agent_dock_width_preference(&app_data, this.agent_dock_width);
+                        cx.notify();
+                    }
+                }),
+            )
             .relative()
             .size_full()
             .overflow_hidden()
@@ -769,7 +845,7 @@ impl Render for MeraWorkbench {
                     .flex()
                     .flex_col()
                     .pt(px(8.))
-                    .pr(px(8.))
+                    .pr(if agent_dock { px(0.) } else { px(8.) })
                     .pb(px(8.))
                     .pl(if self.sidebar_collapsed {
                         px(8.)
@@ -800,39 +876,108 @@ impl Render for MeraWorkbench {
                                     .flex()
                                     .flex_col()
                                     .overflow_hidden()
-                                    .child(self.render_active_route())
-                                    .when(show_inspector, |el| {
-                                        el.child(
+                                    .when(agent_focus, |el| {
+                                        el.bg(palette.surface).child(
                                             div()
-                                                .id("floating-inspector-drawer")
-                                                .absolute()
-                                                .top(px(16.))
-                                                .right(px(16.))
-                                                .bottom(px(16.))
-                                                .w(px(INSPECTOR_WIDTH))
-                                                .rounded(px(RADIUS_SHELL))
-                                                .bg(palette.surface)
-                                                .border_1()
-                                                .border_color(palette.hair)
-                                                .shadow_lg()
-                                                .overflow_hidden()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .on_mouse_up(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .when(self.agent_open, |el| {
-                                                    el.child(self.agent.clone())
-                                                })
-                                                .when(!self.agent_open, |el| {
-                                                    el.child(self.inspector.clone())
-                                                }),
+                                                .flex_1()
+                                                .min_h_0()
+                                                .w_full()
+                                                .flex()
+                                                .justify_center()
+                                                .child(
+                                                    div()
+                                                        .w_full()
+                                                        .max_w(px(720.))
+                                                        .h_full()
+                                                        .child(self.agent.clone()),
+                                                ),
+                                        )
+                                    })
+                                    .when(!agent_focus, |el| {
+                                        el.child(self.render_active_route()).when(
+                                            show_inspector,
+                                            |el| {
+                                                el.child(
+                                                    div()
+                                                        .id("floating-inspector-drawer")
+                                                        .absolute()
+                                                        .top(px(16.))
+                                                        .right(px(16.))
+                                                        .bottom(px(16.))
+                                                        .w(px(INSPECTOR_WIDTH))
+                                                        .rounded(px(RADIUS_SHELL))
+                                                        .bg(palette.surface)
+                                                        .border_1()
+                                                        .border_color(palette.hair)
+                                                        .shadow_lg()
+                                                        .overflow_hidden()
+                                                        .on_mouse_down(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .on_mouse_up(
+                                                            MouseButton::Left,
+                                                            |_, _, cx| cx.stop_propagation(),
+                                                        )
+                                                        .child(self.inspector.clone()),
+                                                )
+                                            },
                                         )
                                     }),
                             ),
                     ),
             )
+            .when(agent_dock, |el| {
+                el.child(
+                    div()
+                        .id("agent-dock-resizer")
+                        .w(px(8.))
+                        .h_full()
+                        .flex_shrink_0()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                                if event.click_count >= 2 {
+                                    this.agent_dock_width = DEFAULT_AGENT_DOCK_WIDTH as f32;
+                                    this.agent_dock_resize = None;
+                                    let app_data =
+                                        this.store.read(cx).bridge().app_data_dir().to_owned();
+                                    let _ = save_agent_dock_width_preference(
+                                        &app_data,
+                                        this.agent_dock_width,
+                                    );
+                                } else {
+                                    let x: f32 = event.position.x.into();
+                                    this.agent_dock_resize = Some((x, this.agent_dock_width));
+                                }
+                                cx.notify();
+                                cx.stop_propagation();
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("agent-dock-shell")
+                        .w(px(self.agent_dock_width))
+                        .h_full()
+                        .flex_shrink_0()
+                        .pt(px(8.))
+                        .pr(px(8.))
+                        .pb(px(8.))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(RADIUS_SHELL))
+                                .bg(palette.surface)
+                                .border_1()
+                                .border_color(palette.hair)
+                                .shadow_md()
+                                .overflow_hidden()
+                                .child(self.agent.clone()),
+                        ),
+                )
+            })
             .child(self.render_settings_modal(&palette, cx))
             .child(self.palette_overlay.clone())
     }

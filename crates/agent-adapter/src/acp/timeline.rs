@@ -4,7 +4,8 @@ use serde_json::Value;
 const MAX_DETAIL_BYTES: usize = 16 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum NoticeSeverity {
     Info,
     Warning,
@@ -32,7 +33,8 @@ pub struct ToolEvent {
     pub diff: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
 pub enum TimelineItem {
     User {
         text: String,

@@ -1,8 +1,11 @@
 mod form;
+mod store;
 mod timeline;
 
 use self::form::PendingElicitation;
+use self::store::ProjectTimeline;
 use self::timeline::TimelineState;
+use crate::prefs::PersistedAgentSurface;
 use crate::state::BoardStore;
 use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
 use gpui_kit::component::Disableable as _;
@@ -27,18 +30,24 @@ use tokio::sync::oneshot;
 pub struct OpenAgentSettings;
 impl gpui_kit::EventEmitter<OpenAgentSettings> for AgentPanel {}
 
+pub struct AgentSurfaceRequest(pub PersistedAgentSurface);
+impl gpui_kit::EventEmitter<AgentSurfaceRequest> for AgentPanel {}
+
 pub struct AgentPanel {
     activity: Activity,
     model: String,
     store: Entity<BoardStore>,
     input: Entity<InputState>,
     epoch: u64,
+    surface: PersistedAgentSurface,
     selected: Option<WorkspaceFolder>,
+    folders: Vec<WorkspaceFolder>,
     loading: bool,
     access: Access,
     running: bool,
     status: String,
     timeline: TimelineState,
+    project_timeline: ProjectTimeline,
     active: bool,
     sessions: Vec<Conversation>,
     current: Option<String>,
@@ -56,10 +65,27 @@ pub struct AgentPanel {
 }
 
 impl AgentPanel {
-    pub fn new(store: Entity<BoardStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        store: Entity<BoardStore>,
+        surface: PersistedAgentSurface,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Ask TARS about this canvas…"));
         let epoch = store.read(cx).project_epoch();
+        let (app_data, project_id) = {
+            let s = store.read(cx);
+            (
+                s.bridge().app_data_dir().to_owned(),
+                s.active_project_id().clone(),
+            )
+        };
+        let project_timeline = store::load_timeline(&app_data, &project_id);
+        let mut timeline = TimelineState::default();
+        if !project_timeline.active_items.is_empty() {
+            timeline.load(project_timeline.active_items.clone());
+        }
         let enter = cx.subscribe_in(&input, window, |this, _, event: &InputEvent, window, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 this.send(window, cx);
@@ -69,7 +95,7 @@ impl AgentPanel {
             let epoch = store.read(cx).project_epoch();
             if epoch != this.epoch {
                 this.epoch = epoch;
-                this.timeline.clear();
+                this.load_project_timeline(cx);
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
                 this.status = "Ready".into();
@@ -79,7 +105,14 @@ impl AgentPanel {
                 }
                 this.running = false;
                 this.selected = None;
-                this.next_folder(cx);
+                this.folders.clear();
+                this.current = None;
+                this.session = None;
+                this.sessions.clear();
+                this.snapshot = None;
+                this.picker = false;
+                this.folder_open = false;
+                this.next_folder(false, cx);
                 cx.notify();
             }
         });
@@ -104,15 +137,18 @@ impl AgentPanel {
             activity,
             model: Self::model_label(&store, cx),
             selected: None,
+            folders: Vec::new(),
             loading: false,
             access: Access::Read,
             store,
             input,
             epoch,
+            surface,
             running: false,
             status: "Ready".into(),
-            timeline: TimelineState::default(),
-            active: false,
+            timeline,
+            project_timeline,
+            active: surface != PersistedAgentSurface::Collapsed,
             sessions: vec![],
             current: None,
             menu_open: false,
@@ -128,8 +164,61 @@ impl AgentPanel {
             _subs: vec![enter, projects],
         };
         panel.library_changed(cx);
-        panel.next_folder(cx);
+        panel.next_folder(false, cx);
         panel
+    }
+
+    pub fn set_surface(&mut self, surface: PersistedAgentSurface, cx: &mut Context<Self>) {
+        if self.surface != surface {
+            self.surface = surface;
+            self.active = surface != PersistedAgentSurface::Collapsed;
+            cx.notify();
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.activity.phase
+    }
+
+    fn load_project_timeline(&mut self, cx: &Context<Self>) {
+        let s = self.store.read(cx);
+        let app_data = s.bridge().app_data_dir();
+        let project = s.active_project_id();
+        self.project_timeline = store::load_timeline(app_data, project);
+        if self.project_timeline.active_items.is_empty() {
+            self.timeline.clear();
+        } else {
+            self.timeline
+                .load(self.project_timeline.active_items.clone());
+        }
+    }
+
+    fn persist_timeline(&mut self, cx: &Context<Self>) {
+        self.project_timeline.active_items = self.timeline.items.clone();
+        let s = self.store.read(cx);
+        store::save_timeline(
+            s.bridge().app_data_dir(),
+            s.active_project_id(),
+            &self.project_timeline,
+        );
+    }
+
+    fn scope_label(&self) -> String {
+        match &self.selected {
+            Some(folder) => {
+                let name = Path::new(folder.path())
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("folder");
+                let access = match self.access {
+                    Access::Read => "Read",
+                    Access::Edit => "Edit",
+                    Access::Commands => "Shell",
+                };
+                format!("{name} · {access}")
+            }
+            None => "Canvas only".into(),
+        }
     }
 
     fn model_label(store: &Entity<BoardStore>, cx: &Context<Self>) -> String {
@@ -146,14 +235,10 @@ impl AgentPanel {
         cx: &gpui_kit::App,
     ) -> Result<mera_agent_adapter::acp::Turn, &'static str> {
         let store = self.store.read(cx);
-        let folder = self
-            .selected
-            .clone()
-            .ok_or("Add a workspace folder on the canvas first.")?;
         store.bridge().start_agent(
             store.active_project_id().clone(),
             Action::Inspect,
-            folder,
+            self.selected.clone(),
             Access::Read,
         )
     }
@@ -174,7 +259,7 @@ impl AgentPanel {
         self.mcp = self.library(cx).is_ok_and(|l| l.mcp);
         if !self.mcp && self.access == Access::Commands {
             self.access = Access::Read;
-            self.changed_scope(cx);
+            self.changed_scope(Some("Switched to Read (MCP disabled)".into()), cx);
         }
         cx.notify();
     }
@@ -202,26 +287,29 @@ impl AgentPanel {
     }
 
     pub fn settings_saved(&mut self, cx: &mut Context<Self>) {
-        self.model = Self::model_label(&self.store, cx);
-        self.access = Access::Read;
-        self.changed_scope(cx);
+        let next_model = Self::model_label(&self.store, cx);
+        let notice = (next_model != self.model && !self.timeline.items.is_empty())
+            .then(|| format!("Switched model to {next_model}"));
+        self.model = next_model;
+        self.changed_scope(notice, cx);
     }
 
     pub fn deactivate(&mut self, cx: &mut Context<Self>) {
-        self.store.read(cx).bridge().disconnect_agent();
+        if !self.running {
+            self.store.read(cx).bridge().disconnect_agent();
+        }
         self.active = false;
     }
 
     pub fn activate(&mut self, cx: &mut Context<Self>) {
         self.active = true;
-        if self.selected.is_some() && !self.loading && !self.running {
-            self.request(Action::History(None), cx);
-        }
+        cx.notify();
     }
 
-    fn changed_scope(&mut self, cx: &mut Context<Self>) {
-        self.store.read(cx).bridge().disconnect_agent();
-        self.timeline.clear();
+    fn changed_scope(&mut self, notice: Option<String>, cx: &mut Context<Self>) {
+        if !self.running {
+            self.store.read(cx).bridge().disconnect_agent();
+        }
         self.current = None;
         self.snapshot = None;
         self.session = None;
@@ -229,19 +317,59 @@ impl AgentPanel {
         self.prompts = None;
         self.picker = false;
         self.folder_open = false;
-        if self.active {
-            self.activate(cx);
+        if let Some(text) = notice
+            && !self.timeline.items.is_empty()
+        {
+            self.timeline.push_notice(NoticeSeverity::Info, text);
+            self.persist_timeline(cx);
         }
         cx.notify();
     }
 
-    fn next_folder(&mut self, cx: &mut Context<Self>) {
+    fn new_topic(&mut self, cx: &mut Context<Self>) {
+        if self.running || self.loading {
+            return;
+        }
+        let previous_session = self.current.take();
+        let now: String = jiff::Timestamp::now()
+            .to_string()
+            .chars()
+            .take(16)
+            .collect::<String>()
+            .replace('T', " ");
+        let archived_title = self
+            .project_timeline
+            .archive_current(previous_session.clone(), now);
+        self.timeline.clear();
+        self.persist_timeline(cx);
+        self.session = None;
+        self.snapshot = None;
+        self.sessions.clear();
+        self.picker = false;
+        self.menu_open = false;
+        self.store.read(cx).bridge().disconnect_agent();
+        if let (Some(session), Some(title)) = (previous_session, archived_title)
+            && (self.selected.is_some() || self.mcp)
+        {
+            self.request(
+                Action::Rename {
+                    session,
+                    title: format!("[Archived] {title}"),
+                },
+                cx,
+            );
+        } else {
+            self.status = "Started new topic".into();
+            cx.notify();
+        }
+    }
+
+    fn next_folder(&mut self, announce: bool, cx: &mut Context<Self>) {
         let epoch = self.epoch;
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
         self.loading = true;
-        self.access = Access::Read;
         let workspace = bridge.desktop_host().workspace_arc();
         let task = bridge
             .runtime()
@@ -254,19 +382,27 @@ impl AgentPanel {
                 }
                 panel.loading = false;
                 let previous = panel.selected.take();
+                panel.folders = Vec::new();
                 panel.status = match result {
                     Ok(Ok(folders)) if !folders.is_empty() => {
+                        panel.folders = folders.clone();
                         let next = folders
                             .iter()
                             .position(|f| Some(f) == previous.as_ref())
                             .map_or(0, |i| (i + 1) % folders.len());
                         panel.selected = Some(folders[next].clone());
+                        panel.access = Access::Read;
                         "Ready".into()
                     }
-                    Ok(Ok(_)) => "Add a trusted workspace folder".into(),
+                    Ok(Ok(_)) => {
+                        panel.access = Access::Read;
+                        "Ready".into()
+                    }
                     _ => "Could not load folders".into(),
                 };
-                panel.changed_scope(cx);
+                let notice = (announce && panel.selected != previous)
+                    .then(|| format!("Switched to {}", panel.scope_label()));
+                panel.changed_scope(notice, cx);
             });
         })
         .detach();
@@ -307,9 +443,13 @@ impl AgentPanel {
                 }
                 panel.status = match result {
                     Ok(Ok(folder)) => {
+                        if !panel.folders.contains(&folder) {
+                            panel.folders.push(folder.clone());
+                        }
                         panel.selected = Some(folder);
                         panel.access = Access::Read;
-                        panel.changed_scope(cx);
+                        let notice = format!("Switched to {}", panel.scope_label());
+                        panel.changed_scope(Some(notice), cx);
                         return;
                     }
                     _ => "Folder unavailable or already authorized".into(),
@@ -336,6 +476,8 @@ impl AgentPanel {
             return;
         }
         let configuring = matches!(action, Action::Configure { .. });
+        let background_rename = matches!(action, Action::Rename { .. });
+        let deleting = matches!(action, Action::Delete { .. });
         let user = match &action {
             Action::Prompt(text) => Some(text.clone()),
             _ => None,
@@ -343,12 +485,8 @@ impl AgentPanel {
         let store = self.store.read(cx);
         let bridge = store.bridge().clone();
         let project = store.active_project_id().clone();
-        let Some(folder) = self.selected.clone() else {
-            self.status = "Add a workspace folder first".into();
-            cx.notify();
-            return;
-        };
-        let mut turn = match bridge.start_agent(project, action, folder, self.access) {
+        let mut turn = match bridge.start_agent(project, action, self.selected.clone(), self.access)
+        {
             Ok(s) => s,
             Err(e) => {
                 self.status = e.into();
@@ -360,16 +498,23 @@ impl AgentPanel {
         self.scroll.scroll_to_bottom();
         self.running = true;
         self.prompts = None;
-        self.picker = false;
+        if !deleting {
+            self.picker = false;
+        }
         self.folder_open = false;
         if let Some(prompt) = user {
             self.status = "Working…".into();
             self.timeline.push_user(prompt);
+            self.persist_timeline(cx);
             self.menu_open = false;
         } else if configuring {
             self.status = "Saving session settings…".into();
+        } else if background_rename {
+            self.status = "Archiving previous topic…".into();
+        } else if deleting {
+            self.status = "Deleting archived session…".into();
         } else {
-            self.status = "Loading conversations…".into();
+            self.status = "Loading archive…".into();
         }
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -408,9 +553,11 @@ impl AgentPanel {
                             }
                             Event::Conversations(sessions, current) => {
                                 panel.sessions = sessions;
-                                panel.current = current;
-                                panel.picker = true;
-                                panel.menu_open = true;
+                                if !background_rename {
+                                    panel.current = current;
+                                    panel.picker = true;
+                                    panel.menu_open = true;
+                                }
                             }
                             Event::History(history) => {
                                 panel.sessions = history.sessions;
@@ -419,6 +566,7 @@ impl AgentPanel {
                                     panel.session = None;
                                 }
                                 panel.timeline.load(history.items);
+                                panel.persist_timeline(cx);
                                 panel.picker = false;
                             }
                             Event::Text(text) => panel.timeline.push_text(text),
@@ -434,6 +582,7 @@ impl AgentPanel {
                             }
                             Event::Finished(result) => {
                                 panel.timeline.end_streams();
+                                panel.persist_timeline(cx);
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
                                 panel.approval = None;
@@ -561,12 +710,43 @@ impl AgentPanel {
                         )
                     })
                     .child(
+                        Button::new("tars-surface-toggle")
+                            .small()
+                            .label(if self.surface == PersistedAgentSurface::Focus {
+                                "↙"
+                            } else {
+                                "↗"
+                            })
+                            .tooltip(if self.surface == PersistedAgentSurface::Focus {
+                                "Dock on right"
+                            } else {
+                                "Focus mode"
+                            })
+                            .on_click(cx.listener(|panel, _, _, cx| {
+                                let next = if panel.surface == PersistedAgentSurface::Focus {
+                                    PersistedAgentSurface::Dock
+                                } else {
+                                    PersistedAgentSurface::Focus
+                                };
+                                cx.emit(AgentSurfaceRequest(next));
+                            })),
+                    )
+                    .child(
                         Button::new("tars-menu-toggle")
                             .small()
                             .label(if self.menu_open { "Done" } else { "⋯" })
                             .on_click(cx.listener(|panel, _, _, cx| {
                                 panel.menu_open = !panel.menu_open;
                                 cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("tars-collapse")
+                            .small()
+                            .label("×")
+                            .tooltip("Hide TARS panel")
+                            .on_click(cx.listener(|_, _, _, cx| {
+                                cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Collapsed));
                             })),
                     ),
             )
@@ -606,14 +786,14 @@ impl AgentPanel {
                     .justify_between()
                     .gap_1()
                     .child(div().flex_1().min_w_0().truncate().child(session_title))
-                    .when(idle && self.selected.is_some(), |row| {
+                    .when(idle, |row| {
                         row.child(
                             Button::new("tars-history-toggle")
                                 .small()
-                                .label(if self.picker { "Hide" } else { "History" })
+                                .label(if self.picker { "Hide" } else { "Archive" })
                                 .on_click(cx.listener(|panel, _, _, cx| {
                                     panel.picker = !panel.picker;
-                                    if panel.picker {
+                                    if panel.picker && (panel.selected.is_some() || panel.mcp) {
                                         panel.request(Action::List, cx);
                                     }
                                     cx.notify();
@@ -622,24 +802,87 @@ impl AgentPanel {
                         .child(
                             Button::new("tars-new")
                                 .small()
-                                .label("New")
+                                .label("New topic")
+                                .tooltip("Archive current timeline and start a fresh context")
                                 .on_click(cx.listener(|panel, _, _, cx| {
-                                    panel.request(Action::New, cx);
+                                    panel.new_topic(cx);
                                 })),
                         )
                     }),
             )
             .when(self.picker, |col| {
+                let local_topics = self.project_timeline.archived.clone();
                 col.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_1()
+                        .when(!local_topics.is_empty(), |list| {
+                            list.child(div().text_xs().text_color(p.fg3).child("Archived topics"))
+                                .children(local_topics.into_iter().enumerate().map(
+                                    |(idx, topic)| {
+                                        let restore_id = topic.id.clone();
+                                        let remove_id = topic.id.clone();
+                                        let label: String = topic.title.chars().take(24).collect();
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .child(
+                                                Button::new(("tars-topic-restore", idx))
+                                                    .small()
+                                                    .label(format!(
+                                                        "{label} · {}",
+                                                        topic.archived_at
+                                                    ))
+                                                    .on_click(cx.listener(
+                                                        move |panel, _, _, cx| {
+                                                            if let Some(restored) = panel
+                                                                .project_timeline
+                                                                .restore_archived(&restore_id)
+                                                            {
+                                                                panel.timeline.load(restored.items);
+                                                                panel.current = restored.session_id;
+                                                                panel.persist_timeline(cx);
+                                                                panel.picker = false;
+                                                                panel.menu_open = false;
+                                                                panel.status =
+                                                                    "Restored topic".into();
+                                                                cx.notify();
+                                                            }
+                                                        },
+                                                    )),
+                                            )
+                                            .child(
+                                                Button::new(("tars-topic-delete", idx))
+                                                    .small()
+                                                    .label("×")
+                                                    .tooltip("Remove local archive entry")
+                                                    .on_click(cx.listener(
+                                                        move |panel, _, _, cx| {
+                                                            panel
+                                                                .project_timeline
+                                                                .remove_archived(&remove_id);
+                                                            panel.persist_timeline(cx);
+                                                            cx.notify();
+                                                        },
+                                                    )),
+                                            )
+                                    },
+                                ))
+                        })
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(p.fg3)
+                                .child("Saved TARS sessions"),
+                        )
                         .when(self.sessions.is_empty(), |list| {
-                            list.child("No saved conversations")
+                            list.child("No saved sessions in current scope")
                         })
                         .children(self.sessions.iter().enumerate().map(|(idx, row)| {
                             let id = row.id.clone();
+                            let delete_id = row.id.clone();
                             let mark = if Some(&id) == self.current.as_ref() {
                                 "✓ "
                             } else {
@@ -647,12 +890,34 @@ impl AgentPanel {
                             };
                             let title: String = row.title.chars().take(20).collect();
                             let date = row.updated.get(5..16).unwrap_or("").replace('T', " ");
-                            Button::new(("tars-session", idx))
-                                .small()
-                                .label(format!("{mark}{title} · {date}"))
-                                .on_click(cx.listener(move |panel, _, _, cx| {
-                                    panel.request(Action::History(Some(id.clone())), cx);
-                                }))
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_1()
+                                .child(
+                                    Button::new(("tars-session", idx))
+                                        .small()
+                                        .label(format!("{mark}{title} · {date}"))
+                                        .on_click(cx.listener(move |panel, _, _, cx| {
+                                            panel.request(Action::History(Some(id.clone())), cx);
+                                        })),
+                                )
+                                .when(idle, |el| {
+                                    el.child(
+                                        Button::new(("tars-session-delete", idx))
+                                            .small()
+                                            .label("Del")
+                                            .tooltip("Delete saved TARS session")
+                                            .on_click(cx.listener(move |panel, _, _, cx| {
+                                                panel.request(
+                                                    Action::Delete {
+                                                        session: delete_id.clone(),
+                                                    },
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                })
                         })),
                 )
             })
@@ -967,9 +1232,9 @@ impl AgentPanel {
                                     .small()
                                     .when(selected, |b| b.primary())
                                     .label(opt.clone())
-                                    .on_click(cx.listener(move |panel, _, _, cx| {
+                                    .on_click(cx.listener(move |panel, _, window, cx| {
                                         if let Some(form) = &mut panel.elicitation {
-                                            form.set_single(&field_key, value.clone());
+                                            form.set_single(&field_key, value.clone(), window, cx);
                                             cx.notify();
                                         }
                                     }))
@@ -1088,21 +1353,7 @@ impl AgentPanel {
     }
 
     fn render_composer(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
-        let access_label = match self.access {
-            Access::Read => "Read",
-            Access::Edit => "Edit",
-            Access::Commands => "Shell",
-        };
-        let scope_label = match &self.selected {
-            Some(folder) => {
-                let name = Path::new(folder.path())
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("folder");
-                format!("{name} · {access_label}")
-            }
-            None => "Add folder".into(),
-        };
+        let scope_label = self.scope_label();
         let idle = !self.running && !self.loading;
 
         div()
@@ -1122,30 +1373,53 @@ impl AgentPanel {
                         .gap_1p5()
                         .text_xs()
                         .text_color(p.fg2)
-                        .when_some(self.selected.as_ref(), |box_el, folder| {
-                            box_el.child(div().truncate().child(folder.path().to_owned()))
-                        })
+                        .child(div().truncate().child(match self.selected.as_ref() {
+                            Some(folder) => folder.path().to_owned(),
+                            None => "Canvas only · Workspace file tools disabled".into(),
+                        }))
                         .child(
                             div()
                                 .flex()
                                 .flex_wrap()
                                 .gap_1()
                                 .child(
+                                    Button::new("tars-scope-canvas")
+                                        .small()
+                                        .when(self.selected.is_none(), |b| b.primary())
+                                        .label("Canvas only")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.selected.is_some() {
+                                                this.selected = None;
+                                                this.access = Access::Read;
+                                                this.changed_scope(
+                                                    Some("Switched to Canvas only".into()),
+                                                    cx,
+                                                );
+                                            }
+                                        })),
+                                )
+                                .child(
                                     Button::new("tars-folder-add")
                                         .small()
                                         .label("Add folder")
                                         .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
                                 )
-                                .when(self.selected.is_some(), |row| {
+                                .when(!self.folders.is_empty(), |row| {
                                     row.child(
                                         Button::new("tars-next")
                                             .small()
-                                            .label("Next folder")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.next_folder(cx)),
-                                            ),
+                                            .label(if self.selected.is_none() {
+                                                "Use folder"
+                                            } else {
+                                                "Next folder"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.next_folder(true, cx)
+                                            })),
                                     )
-                                    .child(
+                                })
+                                .when(self.selected.is_some(), |row| {
+                                    row.child(
                                         Button::new("tars-access-read")
                                             .small()
                                             .when(self.access == Access::Read, |b| b.primary())
@@ -1153,7 +1427,11 @@ impl AgentPanel {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if this.access != Access::Read {
                                                     this.access = Access::Read;
-                                                    this.changed_scope(cx);
+                                                    let notice = format!(
+                                                        "Switched to {}",
+                                                        this.scope_label()
+                                                    );
+                                                    this.changed_scope(Some(notice), cx);
                                                 }
                                             })),
                                     )
@@ -1165,7 +1443,11 @@ impl AgentPanel {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if this.access != Access::Edit {
                                                     this.access = Access::Edit;
-                                                    this.changed_scope(cx);
+                                                    let notice = format!(
+                                                        "Switched to {}",
+                                                        this.scope_label()
+                                                    );
+                                                    this.changed_scope(Some(notice), cx);
                                                 }
                                             })),
                                     )
@@ -1178,7 +1460,11 @@ impl AgentPanel {
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 if this.access != Access::Commands {
                                                     this.access = Access::Commands;
-                                                    this.changed_scope(cx);
+                                                    let notice = format!(
+                                                        "Switched to {}",
+                                                        this.scope_label()
+                                                    );
+                                                    this.changed_scope(Some(notice), cx);
                                                 }
                                             })),
                                     )
@@ -1254,12 +1540,8 @@ impl AgentPanel {
                                             .small()
                                             .label(scope_label)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.selected.is_none() {
-                                                    this.folder(cx);
-                                                } else {
-                                                    this.folder_open = !this.folder_open;
-                                                    cx.notify();
-                                                }
+                                                this.folder_open = !this.folder_open;
+                                                cx.notify();
                                             })),
                                     )
                                     .child(
@@ -1374,7 +1656,7 @@ impl Render for AgentPanel {
                                 .child(div().font_semibold().text_color(p.agent).child("TARS"))
                                 .child(div().text_xs().text_color(p.fg2).child(
                                     if self.selected.is_none() {
-                                        "Authorize a workspace folder to start chatting."
+                                        "Canvas only · Ask TARS about this board, or add a folder for code access."
                                     } else {
                                         "Ask TARS to inspect your canvas or organize notes."
                                     },
@@ -1383,8 +1665,7 @@ impl Render for AgentPanel {
                                     el.child(
                                         Button::new("tars-empty-folder")
                                             .small()
-                                            .primary()
-                                            .label("Add folder")
+                                            .label("Add folder (optional)")
                                             .on_click(
                                                 cx.listener(|this, _, _, cx| this.folder(cx)),
                                             ),

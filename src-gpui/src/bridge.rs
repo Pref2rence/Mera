@@ -1038,11 +1038,11 @@ impl HostBridge {
         &self,
         project: ProjectId,
         action: AgentAction,
-        folder: WorkspaceFolder,
+        folder: Option<WorkspaceFolder>,
         access: Access,
     ) -> Result<Turn, &'static str> {
         let mut settings = Settings::desktop(self.app_data_dir.clone())?;
-        settings.folder = Some(folder);
+        settings.folder = folder;
         settings.access = access;
         let mut active = self.agent_turn.lock().expect("agent turn");
         if let Some((_, done)) = active.as_ref()

@@ -46,6 +46,13 @@ pub enum Action {
     Prompt(String),
     New,
     History(Option<String>),
+    Rename {
+        session: String,
+        title: String,
+    },
+    Delete {
+        session: String,
+    },
 }
 
 #[derive(Clone, Debug)]

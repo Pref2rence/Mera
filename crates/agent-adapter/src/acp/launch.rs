@@ -72,6 +72,33 @@ pub fn unchanged(folders: &[WorkspaceFolder]) -> bool {
     })
 }
 
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if builder.create(dir).is_err() && !dir.is_dir() || dir.is_symlink() {
+        return Err("Cannot open private TARS store");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(dir)
+            .map_err(|_| "Cannot inspect TARS store")?
+            .permissions()
+            .mode()
+            & 0o077
+            != 0
+        {
+            return Err("TARS store must be private (0700)");
+        }
+    }
+    Ok(())
+}
+
 pub(super) async fn prepare(
     s: &Settings,
     project: &ProjectId,
@@ -81,23 +108,30 @@ pub(super) async fn prepare(
     library: &super::Library,
     stop: super::CancellationToken,
 ) -> Result<Launch> {
-    let first = folders
-        .first()
-        .ok_or("Add a workspace folder before chatting")?;
-    let selected = s.folder.as_ref().unwrap_or(first);
-    if !folders.contains(selected) {
-        return Err("Select an authorized folder again");
-    }
-    let cwd = PathBuf::from(selected.path());
-    if folders.iter().any(|other| {
-        other != selected
-            && (cwd.starts_with(other.path()) || Path::new(other.path()).starts_with(&cwd))
-    }) {
-        return Err("Choose a folder without overlapping authorized roots");
-    }
-    let tools = match s.access {
-        Access::Read | Access::Commands => "read_file",
-        Access::Edit => "read_file,write_file,edit_file",
+    let selected = s.folder.as_ref();
+    let tools = if let Some(selected) = selected {
+        if !folders.contains(selected) {
+            return Err("Select an authorized folder again");
+        }
+        let cwd = Path::new(selected.path());
+        if folders.iter().any(|other| {
+            other != selected
+                && (cwd.starts_with(other.path()) || Path::new(other.path()).starts_with(cwd))
+        }) {
+            return Err("Choose a folder without overlapping authorized roots");
+        }
+        match s.access {
+            Access::Read | Access::Commands => "read_file",
+            Access::Edit => "read_file,write_file,edit_file",
+        }
+    } else {
+        if s.access != Access::Read {
+            return Err("Authorize a workspace folder for file edits or commands");
+        }
+        if mcp.is_none() {
+            return Err("Enable Mera MCP to chat in canvas-only mode");
+        }
+        ""
     };
     if !unchanged(folders) {
         return Err("Workspace folder moved or missing");
@@ -134,59 +168,52 @@ pub(super) async fn prepare(
     let mut digest = Sha256::new();
     digest.update(model.identity());
     digest.update([0]);
-    for part in [
-        data.as_os_str().as_encoded_bytes(),
-        project.as_str().as_bytes(),
-        &serde_json::to_vec(folders).map_err(|_| "Invalid folders")?,
-    ] {
-        digest.update(part);
+    digest.update(data.as_os_str().as_encoded_bytes());
+    digest.update([0]);
+    digest.update(project.as_str().as_bytes());
+    digest.update([0]);
+    if let Some(selected) = selected {
+        digest.update(&serde_json::to_vec(folders).map_err(|_| "Invalid folders")?);
+        digest.update([0]);
+        let first = folders.first();
+        // Preserve existing read-only sessions for the first folder.
+        if Some(selected) != first || s.access != Access::Read {
+            if s.access == Access::Commands {
+                digest.update(b"offline-shell");
+            }
+            digest.update(tools.as_bytes());
+            digest.update([0]);
+            digest.update(selected.path().as_bytes());
+        }
+    } else {
+        // Keep canvas-only sessions independent from later folder authorizations.
+        digest.update(b"canvas-only");
         digest.update([0]);
     }
     if home.starts_with(&app) || home.starts_with(&data) {
         return Err("Keep TARS settings outside Mera app data");
     }
     let stores = home.join("stores");
-    // Preserve existing read-only sessions for the first folder.
-    if selected != first || s.access != Access::Read {
-        if s.access == Access::Commands {
-            digest.update(b"offline-shell");
-        }
-        digest.update(tools.as_bytes());
-        digest.update([0]);
-        digest.update(cwd.as_os_str().as_encoded_bytes());
-    }
     let id = hex::encode(digest.finalize());
     let store = stores.join(&id);
     let port_file = home.join(format!("{id}.port"));
     for dir in [&stores, &store] {
-        #[cfg_attr(not(unix), allow(unused_mut))]
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        if builder.create(dir).is_err() && !dir.is_dir() || dir.is_symlink() {
-            return Err("Cannot open private TARS store");
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if fs::metadata(dir)
-                .map_err(|_| "Cannot inspect TARS store")?
-                .permissions()
-                .mode()
-                & 0o077
-                != 0
-            {
-                return Err("TARS store must be private (0700)");
-            }
-        }
+        ensure_private_dir(dir)?;
     }
+    let cwd = if let Some(selected) = selected {
+        PathBuf::from(selected.path())
+    } else {
+        let canvas_cwd = store.join("canvas-cwd");
+        ensure_private_dir(&canvas_cwd)?;
+        canvas_cwd
+            .canonicalize()
+            .map_err(|_| "Cannot resolve canvas-only workspace")?
+    };
     let profile_id = profile_id(&binary, &model);
     let proxy = model.start(&store, &port_file, stop.clone()).await?;
-    let mut policy = build_agent_workspace_sandbox_policy(std::slice::from_ref(selected), &app)
-        .with_allow_host_paths(false);
+    let sandbox_folders = selected.map(std::slice::from_ref).unwrap_or(&[]);
+    let mut policy =
+        build_agent_workspace_sandbox_policy(sandbox_folders, &app).with_allow_host_paths(false);
     if !data.starts_with(&app) {
         policy.deny_paths.push(data);
     }
@@ -196,8 +223,15 @@ pub(super) async fn prepare(
     let skills = s.project_library(proxy.dir.path(), library)?;
     policy.read_only_paths.push(skills);
     policy.deny_paths.push(profile);
-    for other in folders.iter().filter(|f| *f != selected) {
-        policy.deny_paths.push(other.path().into());
+    if let Some(selected) = selected {
+        for other in folders.iter().filter(|f| *f != selected) {
+            policy.deny_paths.push(other.path().into());
+        }
+    } else {
+        policy.read_only_paths.push(cwd.clone());
+        for other in folders {
+            policy.deny_paths.push(other.path().into());
+        }
     }
     let commands = (s.access == Access::Commands).then(|| {
         super::CommandScope::new(cwd.clone(), folders, policy.deny_paths.clone(), home, stop)

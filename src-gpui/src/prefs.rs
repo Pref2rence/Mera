@@ -4,20 +4,44 @@ use gpui_kit::component::ThemeMode;
 use serde::{Deserialize, Serialize};
 
 const PREFS_FILENAME: &str = "gpui-preferences.json";
+pub const DEFAULT_AGENT_DOCK_WIDTH: u16 = 400;
+pub const MIN_AGENT_DOCK_WIDTH: u16 = 380;
+pub const MAX_AGENT_DOCK_WIDTH: u16 = 480;
 
 /// Persisted user preferences for the GPUI desktop shell.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GpuiUserPreferences {
     pub theme_mode: PersistedThemeMode,
+    pub agent_surface: PersistedAgentSurface,
+    pub agent_dock_width: u16,
 }
 
 impl Default for GpuiUserPreferences {
     fn default() -> Self {
         Self {
             theme_mode: PersistedThemeMode::Light,
+            agent_surface: PersistedAgentSurface::Dock,
+            agent_dock_width: DEFAULT_AGENT_DOCK_WIDTH,
         }
     }
+}
+
+/// Serializable Agent Panel surface mode preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PersistedAgentSurface {
+    #[default]
+    Dock,
+    Focus,
+    Collapsed,
+}
+
+pub fn clamp_agent_dock_width(width: f32) -> f32 {
+    if !width.is_finite() {
+        return DEFAULT_AGENT_DOCK_WIDTH as f32;
+    }
+    width.clamp(MIN_AGENT_DOCK_WIDTH as f32, MAX_AGENT_DOCK_WIDTH as f32)
 }
 
 /// Serializable light/dark theme preference.
@@ -79,6 +103,21 @@ pub fn save_theme_preference(app_data_dir: &Path, mode: ThemeMode) -> std::io::R
     save_preferences(app_data_dir, &prefs)
 }
 
+pub fn save_agent_surface_preference(
+    app_data_dir: &Path,
+    surface: PersistedAgentSurface,
+) -> std::io::Result<()> {
+    let mut prefs = load_preferences(app_data_dir);
+    prefs.agent_surface = surface;
+    save_preferences(app_data_dir, &prefs)
+}
+
+pub fn save_agent_dock_width_preference(app_data_dir: &Path, width: f32) -> std::io::Result<()> {
+    let mut prefs = load_preferences(app_data_dir);
+    prefs.agent_dock_width = clamp_agent_dock_width(width).round() as u16;
+    save_preferences(app_data_dir, &prefs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -103,5 +142,31 @@ mod tests {
         // Corrupt JSON gracefully falls back to Light.
         std::fs::write(preferences_path(&dir), b"{not valid json").expect("write corrupt");
         assert_eq!(load_theme_preference(&dir), ThemeMode::Light);
+    }
+
+    #[test]
+    fn agent_surface_and_dock_width_roundtrip_and_legacy_defaults() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let dir = temp.path().join("app-data");
+
+        // Legacy prefs without agent fields default to Dock and 400px.
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(preferences_path(&dir), br#"{"theme_mode":"dark"}"#).expect("write legacy");
+        let loaded = load_preferences(&dir);
+        assert_eq!(loaded.theme_mode, PersistedThemeMode::Dark);
+        assert_eq!(loaded.agent_surface, PersistedAgentSurface::Dock);
+        assert_eq!(loaded.agent_dock_width, DEFAULT_AGENT_DOCK_WIDTH);
+
+        save_agent_surface_preference(&dir, PersistedAgentSurface::Focus).expect("save focus");
+        save_agent_dock_width_preference(&dir, 999.0).expect("save clamped high");
+        let loaded = load_preferences(&dir);
+        assert_eq!(loaded.agent_surface, PersistedAgentSurface::Focus);
+        assert_eq!(loaded.agent_dock_width, MAX_AGENT_DOCK_WIDTH);
+
+        save_agent_dock_width_preference(&dir, 120.0).expect("save clamped low");
+        assert_eq!(
+            load_preferences(&dir).agent_dock_width,
+            MIN_AGENT_DOCK_WIDTH
+        );
     }
 }

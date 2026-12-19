@@ -230,6 +230,49 @@ impl Client {
                 .await
                 .map_err(|_| "Panel closed");
         }
+        if let Action::Rename { session, title } = action {
+            if !self.can_title {
+                return Err("TARS does not support renaming conversations");
+            }
+            let title: String = title.trim().chars().take(96).collect();
+            if title.is_empty() {
+                return Err("Enter a non-empty conversation title");
+            }
+            self.rpc(
+                8,
+                "session/set_title",
+                json!({"sessionId": session, "title": title}),
+            )
+            .await?;
+            let sessions = self.conversations().await?;
+            return self
+                .tx
+                .send(Event::Conversations(
+                    sessions,
+                    saved(&path).unwrap_or_default(),
+                ))
+                .await
+                .map_err(|_| "Panel closed");
+        }
+        if let Action::Delete { session } = action {
+            if !self.can_delete {
+                return Err("TARS does not support deleting conversations");
+            }
+            self.rpc(9, "session/delete", json!({"sessionId": session}))
+                .await?;
+            if saved(&path).ok().flatten().as_deref() == Some(session.as_str()) {
+                let _ = fs::remove_file(&path);
+            }
+            let sessions = self.conversations().await?;
+            return self
+                .tx
+                .send(Event::Conversations(
+                    sessions,
+                    saved(&path).unwrap_or_default(),
+                ))
+                .await
+                .map_err(|_| "Panel closed");
+        }
         let previous = match action {
             Action::New | Action::History(Some(_)) => saved(&path).unwrap_or_default(),
             _ => saved(&path)?,
