@@ -105,6 +105,16 @@ key itself and refuses redirects. Requests are limited to 16 MiB. Model
 requests can include file contents and tool results. Trust the provider
 and the host profile directory.
 
+With the TARS runtime extension, GPUI keeps one **Read only** connection
+for up to two minutes between prompts. The process retains read access to
+the selected folder during that time. Tokens are connection-scoped. Each
+turn clears tool grants and disables model forwarding before going idle.
+Closing the panel releases an idle connection. Changing the conversation,
+project, folder, model settings, instructions or MCP connection starts a
+fresh process on the next request. Cancellation or failure retires the
+connection. Mera never automatically resends an interrupted prompt.
+**Edit**, **Shell** and agents without the extension use one process per request.
+
 Each turn uses one selected folder. **Read only** allows `read_file`.
 **Edit** grants the trusted TARS process OS write access to that
 folder and enables `write_file` and `edit_file` in ask mode. Review the
@@ -150,9 +160,8 @@ When TARS supports the optional `_tars/session/runtime` extension, **Session**
 also shows the last snapshot of loaded skills, available skill count, MCP
 readiness and tool counts, active background task count and a breakdown of
 estimated tokens. These estimates can differ from provider usage. Mera
-requests this snapshot before closing the process after opening a chat,
-changing session options or completing a turn. It does not monitor processes
-between turns. Older agents keep the standard controls.
+requests this snapshot after opening a chat, changing session options or
+completing a turn. The snapshot does not refresh while idle. Older agents keep the standard controls.
 
 In **Settings → Agent**, set the model's **Context window** in tokens and
 choose **Auto compact** for new conversations. Existing conversations keep

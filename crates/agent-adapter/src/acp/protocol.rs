@@ -1,6 +1,8 @@
+mod desktop;
 mod sessions;
 use super::runtime::{KEY, RuntimeSnapshot};
 use super::{Action, Event, Gate, Result, launch::Launch};
+pub use desktop::Desktop;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio::{
@@ -14,20 +16,20 @@ const IO_ERROR: &str = "TARS disconnected. Check the ACP executable in Settings 
 const INVALID: &str = "Invalid ACP response";
 const LIMIT: u64 = 2 * 1024 * 1024;
 
-struct Client<'a> {
+struct Client {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    tx: &'a mpsc::Sender<Event>,
-    gate: &'a Gate,
-    launch: &'a Launch,
-    secret: &'a str,
+    tx: mpsc::Sender<Event>,
+    gate: std::sync::Arc<Gate>,
+    launch: Launch,
+    secret: String,
     session: Option<String>,
     replay: sessions::Replay,
     runtime: bool,
     usage: Option<(u64, u64)>,
 }
 
-impl Client<'_> {
+impl Client {
     async fn write(&mut self, msg: Value) -> Result<()> {
         let mut bytes = serde_json::to_vec(&msg).map_err(|_| INVALID)?;
         bytes.push(b'\n');
@@ -55,7 +57,7 @@ impl Client<'_> {
                 return Err("ACP message too large");
             }
             let line = std::str::from_utf8(&bytes).map_err(|_| INVALID)?;
-            if line.contains(self.secret) {
+            if line.contains(&self.secret) {
                 return Err("Refused sensitive ACP output");
             }
             let msg: Value = serde_json::from_str(line).map_err(|_| INVALID)?;
@@ -241,20 +243,21 @@ impl Client<'_> {
 
     // Last request before EOF. Missing diagnostics must never turn a
     // completed model call into a failure that invites a duplicate retry.
-    async fn snapshot(&mut self) {
+    async fn snapshot(&mut self, request_id: u32) -> bool {
         let Some(id) = self.session.clone().filter(|_| self.runtime) else {
-            return;
+            return false;
         };
         if let Ok(value) = self
-            .rpc(8, "_tars/session/runtime", json!({"sessionId":id}))
+            .rpc(request_id, "_tars/session/runtime", json!({"sessionId":id}))
             .await
             && let Some(state) = RuntimeSnapshot::parse(value, &id)
         {
-            let _ = self.tx.send(Event::Runtime(state)).await;
+            return self.tx.send(Event::Runtime(state)).await.is_ok();
         }
+        false
     }
 
-    async fn open(&mut self, launch: &Launch, url: Option<&str>, action: &Action) -> Result<()> {
+    async fn open(&mut self, url: Option<&str>, action: &Action) -> Result<()> {
         let init = self
             .rpc(
                 1,
@@ -317,71 +320,7 @@ impl Client<'_> {
             }
         }
         let servers:Vec<_>=url.into_iter().map(|url|json!({"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]})).collect();
-        let params = json!({"cwd":launch.cwd,"mcpServers":servers});
+        let params = json!({"cwd":self.launch.cwd,"mcpServers":servers});
         self.select_session(params, action).await
     }
-}
-
-pub(super) async fn execute(
-    launch: &Launch,
-    gate: &Gate,
-    tx: &mpsc::Sender<Event>,
-    secret: &str,
-    url: Option<&str>,
-    action: Action,
-) -> Result<&'static str> {
-    let mut child = launch.spawn()?;
-    let mut client = Client {
-        input: child.stdin.take().ok_or(IO_ERROR)?,
-        output: BufReader::new(child.stdout.take().ok_or(IO_ERROR)?),
-        gate,
-        launch,
-        tx,
-        secret,
-        session: None,
-        replay: Default::default(),
-        runtime: false,
-        usage: None,
-    };
-    let request = async {
-        timeout(Duration::from_secs(30), client.open(launch, url, &action))
-            .await
-            .map_err(|_| "TARS startup timed out")??;
-        let Action::Prompt(prompt) = action else {
-            return Ok("Ready");
-        };
-        let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
-        let msg = client.rpc(3, "session/prompt", params).await?;
-        match msg["stopReason"].as_str() {
-            Some("end_turn") => Ok("Ready"),
-            Some("cancelled") => Ok("Cancelled"),
-            Some("refusal") => Ok("Declined"),
-            Some("max_tokens" | "max_turn_requests") => Ok("Turn limit reached"),
-            _ => Err(INVALID),
-        }
-    };
-    let result = tokio::select! {
-        biased;
-        _=gate.stop.cancelled()=>Ok("Cancelled"),
-        r=timeout(Duration::from_secs(900),request)=>r.unwrap_or(Err("Turn timed out")),
-    };
-    let cancelled = gate.stop.is_cancelled();
-    // No new MCP dispatches once the prompt has settled or timed out.
-    gate.stop.cancel();
-    if matches!(result, Ok("Ready")) && !cancelled {
-        let _ = timeout(Duration::from_secs(2), client.snapshot()).await;
-    }
-    if cancelled && client.session.is_some() {
-        let _=client.write(json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":client.session}})).await;
-    }
-    drop(client.input);
-    let exit = timeout(Duration::from_secs(16), async {
-        let _ = tokio::io::copy(&mut client.output, &mut tokio::io::sink()).await;
-        child.wait().await
-    })
-    .await;
-    if result.is_ok() && !matches!(exit,Ok(Ok(status)) if status.success()) {
-        return Err("TARS shutdown failed. Verify saved state.");
-    }
-    result
 }

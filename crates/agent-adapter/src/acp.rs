@@ -1,5 +1,5 @@
-//! One sandboxed TARS process per turn. The MCP credential and approvals
-//! expire with the turn. Only the project-scoped TARS store survives.
+//! Sandboxed TARS. Desktop read-only sessions can reuse a connection.
+//! Tool grants expire at every turn boundary.
 pub(crate) mod command;
 pub use command::Scope as CommandScope;
 mod controls;
@@ -11,6 +11,7 @@ mod model;
 mod preferences;
 pub use preferences::ModelFields;
 mod protocol;
+pub use protocol::Desktop;
 mod runtime;
 pub use runtime::{ContextEstimate, RuntimeSnapshot, ServerStatus};
 
@@ -87,7 +88,7 @@ pub enum Access {
     Commands,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Settings {
     pub folder: Option<WorkspaceFolder>,
     pub access: Access,
@@ -144,26 +145,7 @@ impl Turn {
         action: Action,
         stop: CancellationToken,
     ) -> Self {
-        let (tx, events) = mpsc::channel(128);
-        let gate = Arc::new(Gate {
-            host,
-            project,
-            stop: stop.clone(),
-            commands: Default::default(),
-            grants: Mutex::default(),
-        });
-        let settled = CancellationToken::new();
-        let done = settled.clone();
-        tokio::spawn(async move {
-            let result = run(gate, settings, action, &tx).await;
-            done.cancel();
-            let _ = tx.send(Event::Finished(result)).await;
-        });
-        Self {
-            events,
-            stop,
-            settled,
-        }
+        Desktop::with_idle_timeout(Duration::ZERO).request(host, project, settings, action, stop)
     }
 }
 
@@ -214,96 +196,6 @@ impl Gate {
             .await
             .map_err(|_| "Cannot load project folders")
     }
-}
-
-async fn run(
-    gate: Arc<Gate>,
-    settings: Settings,
-    action: Action,
-    tx: &mpsc::Sender<Event>,
-) -> Result<&'static str> {
-    if let Action::Prompt(prompt) = &action
-        && (prompt.trim().is_empty() || prompt.len() > 65536)
-    {
-        return Err("Enter a prompt up to 64 KiB");
-    }
-    let folders = gate.folders().await?;
-    let data = gate.workspace().config().paths().base_path().to_path_buf();
-    if !cfg!(target_os = "macos") {
-        return Err("Hosted TARS requires macOS Seatbelt port isolation");
-    }
-    if gate.stop.is_cancelled() {
-        return Ok("Cancelled");
-    }
-    let registry = Arc::new(ConnectionRegistry::new());
-    let token = registry.issue(ConnectionBinding {
-        id: "tars".into(),
-        label: "TARS".into(),
-        scope: ConnectionScope::Project(gate.project.clone()),
-    });
-    let library = settings.library()?;
-    let action = match action {
-        Action::Prompt(prompt) => Action::Prompt(library.expand_skill(prompt)),
-        other => other,
-    };
-    if !library.mcp && settings.access == Access::Commands {
-        return Err("Enable Mera MCP to use offline shell");
-    }
-    let adapter = if library.mcp {
-        Some(
-            AgentAdapter::start(([127, 0, 0, 1], 0).into(), gate.clone(), registry.clone())
-                .await
-                .map_err(|_| "Cannot start local Mera tools")?,
-        )
-    } else {
-        None
-    };
-    let url = adapter
-        .as_ref()
-        .map(|a| format!("http://{}/mcp", a.local_addr()));
-    let launch = match launch::prepare(
-        &settings,
-        &gate.project,
-        &folders,
-        &data,
-        adapter.as_ref().map(|a| a.local_addr().port()),
-        &library,
-        gate.stop.clone(),
-    )
-    .await
-    {
-        Ok(launch) => launch,
-        Err(error) => {
-            gate.stop.cancel();
-            registry.revoke(&token);
-            if let Some(a) = adapter {
-                let _ = a.shutdown().await;
-            }
-            return Err(error);
-        }
-    };
-    if let Some(scope) = launch.commands.clone() {
-        let _ = gate.commands.set(scope);
-    }
-    let monitor = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if gate.folders().await.as_ref() != Ok(&folders) || !launch::unchanged(&folders) {
-                gate.stop.cancel();
-                break;
-            }
-        }
-    };
-    let result = tokio::select! {
-        result = protocol::execute(&launch, &gate, tx, &token, url.as_deref(), action) => result,
-        _ = monitor => Err("Workspace changed. Start a new turn."),
-    };
-    gate.stop.cancel();
-    registry.revoke(&token);
-    if let Some(a) = adapter {
-        let _ = tokio::time::timeout(Duration::from_secs(2), a.shutdown()).await;
-    }
-    result
 }
 
 #[cfg(test)]

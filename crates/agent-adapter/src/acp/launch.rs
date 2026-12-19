@@ -12,12 +12,13 @@ use std::{
 use tokio::process::{Child, Command};
 
 pub(super) struct Launch {
+    profile_id: [u8; 32],
     wrapper: SandboxLaunch,
     pub commands: Option<super::CommandScope>,
     pub access: Access,
     pub cwd: PathBuf,
     pub folders: Vec<WorkspaceFolder>,
-    proxy: super::model::Proxy,
+    pub proxy: super::model::Proxy,
     pub store: PathBuf,
 }
 impl Drop for Launch {
@@ -25,7 +26,26 @@ impl Drop for Launch {
         self.wrapper.cleanup_synthetic_paths();
     }
 }
+fn profile_id(binary: &Path, model: &super::model::Model) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(binary.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    hash.update(model.identity());
+    hash.update([0, model.auto_compact as u8]);
+    hash.update(model.context_window.unwrap_or_default().to_le_bytes());
+    hash.update(model.key.as_bytes());
+    hash.finalize().into()
+}
+
 impl Launch {
+    pub fn same_profile(&self, s: &Settings) -> bool {
+        s.effective().is_ok_and(|(binary, model)| {
+            binary
+                .canonicalize()
+                .is_ok_and(|path| profile_id(&path, &model) == self.profile_id)
+        })
+    }
+
     pub fn spawn(&self) -> Result<Child> {
         Command::new(&self.wrapper.program)
             .args(&self.wrapper.args)
@@ -163,6 +183,7 @@ pub(super) async fn prepare(
             }
         }
     }
+    let profile_id = profile_id(&binary, &model);
     let proxy = model.start(&store, &port_file, stop.clone()).await?;
     let mut policy = build_agent_workspace_sandbox_policy(std::slice::from_ref(selected), &app)
         .with_allow_host_paths(false);
@@ -204,6 +225,7 @@ pub(super) async fn prepare(
     let wrapper = resolve_sandbox_launch(&binary, &args, &policy)
         .map_err(|_| "Agent workspace sandbox unavailable")?;
     Ok(Launch {
+        profile_id,
         commands,
         access: s.access,
         wrapper,

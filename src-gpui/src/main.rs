@@ -247,7 +247,7 @@ impl MeraWorkbench {
         if self.inspector_open != open {
             if open {
                 self.agent_open = false;
-                self.agent.update(cx, |panel, _| panel.deactivate());
+                self.agent.update(cx, |panel, cx| panel.deactivate(cx));
             }
             self.inspector_open = open;
             self.canvas.update(cx, |canvas, cx| {
@@ -571,7 +571,7 @@ impl MeraWorkbench {
                                         this.set_inspector_open(false, cx);
                                         this.agent.update(cx, |panel, cx| panel.activate(cx));
                                     } else {
-                                        this.agent.update(cx, |panel, _| panel.deactivate());
+                                        this.agent.update(cx, |panel, cx| panel.deactivate(cx));
                                     }
                                     cx.notify()
                                 })),

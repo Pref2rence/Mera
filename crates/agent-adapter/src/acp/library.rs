@@ -18,6 +18,7 @@ pub struct Instruction {
     pub body: String,
     pub enabled: bool,
 }
+#[derive(PartialEq, Eq)]
 pub struct Library {
     pub mcp: bool,
     pub items: Vec<Instruction>,

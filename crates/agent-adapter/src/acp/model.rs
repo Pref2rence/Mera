@@ -10,6 +10,10 @@ use axum::{
     routing::post,
 };
 use reqwest::{Client, Url};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{fs, path::Path, time::Duration};
 use tokio::net::TcpListener;
 
@@ -195,10 +199,13 @@ impl Model {
             .build()
             .map_err(|_| "Cannot initialize model client")?;
         let shutdown = stop.clone();
+        let enabled = Arc::new(AtomicBool::new(false));
+        let active = enabled.clone();
         let handler = move |headers: HeaderMap, bytes: axum::body::Bytes| {
-            let allowed = headers
-                .get("authorization")
-                .is_some_and(|v| v == auth.as_str());
+            let allowed = active.load(Ordering::Acquire)
+                && headers
+                    .get("authorization")
+                    .is_some_and(|v| v == auth.as_str());
             let stop = stop.clone();
             let request = client.post(self.endpoint.clone()).bearer_auth(&self.key);
             let model = self.name.clone();
@@ -240,6 +247,7 @@ impl Model {
             port,
             dir,
             token,
+            enabled,
             task,
         })
     }
@@ -248,6 +256,7 @@ pub(super) struct Proxy {
     pub port: u16,
     pub dir: tempfile::TempDir,
     pub token: String,
+    pub enabled: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
 }
 impl Drop for Proxy {
@@ -296,6 +305,8 @@ mod tests {
                 .send()
         };
         assert_eq!(call("wrong", "test").await.unwrap().status(), 401);
+        assert_eq!(call(&proxy.token, "test").await.unwrap().status(), 401);
+        proxy.enabled.store(true, Ordering::Release);
         assert_eq!(call(&proxy.token, "other").await.unwrap().status(), 403);
         assert_eq!(call(&proxy.token, "test").await.unwrap().status(), 502);
         assert!(

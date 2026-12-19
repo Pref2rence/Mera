@@ -134,6 +134,7 @@ impl AgentPanel {
         .library()
     }
     pub fn library_changed(&mut self, cx: &mut Context<Self>) {
+        self.store.read(cx).bridge().disconnect_agent();
         self.prompts = None;
         self.mcp = self.library(cx).is_ok_and(|l| l.mcp);
         if !self.mcp && self.access == Access::Commands {
@@ -170,7 +171,8 @@ impl AgentPanel {
         self.changed_scope(cx);
     }
 
-    pub fn deactivate(&mut self) {
+    pub fn deactivate(&mut self, cx: &mut Context<Self>) {
+        self.store.read(cx).bridge().disconnect_agent();
         self.active = false;
     }
 
@@ -182,6 +184,7 @@ impl AgentPanel {
     }
 
     fn changed_scope(&mut self, cx: &mut Context<Self>) {
+        self.store.read(cx).bridge().disconnect_agent();
         self.history.clear();
         self.current = None;
         self.snapshot = None;

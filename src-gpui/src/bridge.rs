@@ -42,6 +42,7 @@ pub struct HostBridge {
     host: DesktopHost,
     app_data_dir: PathBuf,
     mcp_adapter: AgentAdapterState,
+    agent: mera_agent_adapter::acp::Desktop,
     agent_turn: std::sync::Mutex<Option<(CancellationToken, CancellationToken)>>,
     next_item_seq: AtomicU64,
 }
@@ -67,6 +68,7 @@ impl HostBridge {
             host,
             app_data_dir,
             mcp_adapter: AgentAdapterState::empty(),
+            agent: Default::default(),
             agent_turn: Default::default(),
             next_item_seq: AtomicU64::new(1),
         });
@@ -117,6 +119,7 @@ impl HostBridge {
             host,
             app_data_dir: roots.app_data_dir,
             mcp_adapter,
+            agent: Default::default(),
             agent_turn: Default::default(),
             next_item_seq: AtomicU64::new(1),
         });
@@ -1049,7 +1052,7 @@ impl HostBridge {
         }
         let stop = CancellationToken::new();
         let _runtime = self.runtime.enter();
-        let turn = Turn::request(
+        let turn = self.agent.request(
             Arc::new(self.host.clone()),
             project,
             settings,
@@ -1060,7 +1063,12 @@ impl HostBridge {
         Ok(turn)
     }
 
+    pub fn disconnect_agent(&self) {
+        self.agent.disconnect();
+    }
+
     pub fn stop_agent(&self) {
+        self.disconnect_agent();
         if let Some((stop, _)) = self.agent_turn.lock().expect("agent turn").as_ref() {
             stop.cancel();
         }
@@ -1075,6 +1083,7 @@ impl HostBridge {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(22), done.cancelled())
                     .await;
             }
+            self.agent.shutdown().await;
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.mcp_adapter.shutdown()).await;
             let _ = tokio::time::timeout(SHUTDOWN_TIMEOUT, self.host.shutdown()).await;
         });

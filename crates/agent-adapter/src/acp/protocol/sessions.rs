@@ -77,7 +77,12 @@ fn session_id(msg: &Value) -> Result<String> {
         .ok_or(INVALID)
 }
 
-impl Client<'_> {
+impl Client {
+    pub(super) fn still_selected(&self) -> bool {
+        self.session.is_some()
+            && saved(&self.launch.store.join("mera-session")).is_ok_and(|id| id == self.session)
+    }
+
     async fn conversations(&mut self) -> Result<Vec<Conversation>> {
         let list = self
             .rpc(4, "session/list", json!({"cwd":self.launch.cwd}))

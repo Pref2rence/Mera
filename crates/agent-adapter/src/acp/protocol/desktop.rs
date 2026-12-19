@@ -1,0 +1,384 @@
+//! One serialized connection per desktop. A zero idle timeout keeps the
+//! one-shot API synchronous with process and adapter shutdown.
+use super::{Client, INVALID};
+use crate::acp::*;
+use serde_json::json;
+use std::sync::atomic::Ordering;
+use tokio::{io::BufReader, process::Child, time::timeout};
+
+type Slot = Arc<tokio::sync::Mutex<Option<Live>>>;
+
+const MAX_IDLE: Duration = Duration::from_secs(120);
+
+pub struct Desktop {
+    idle_timeout: Duration,
+    slot: Slot,
+    generation: Mutex<CancellationToken>,
+}
+
+impl Default for Desktop {
+    fn default() -> Self {
+        Self::with_idle_timeout(MAX_IDLE)
+    }
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.disconnect();
+    }
+}
+
+impl Desktop {
+    /// Shorter leases are supported, including zero for a one-shot connection.
+    pub fn with_idle_timeout(timeout: Duration) -> Self {
+        Self {
+            slot: Default::default(),
+            generation: Default::default(),
+            idle_timeout: timeout.min(MAX_IDLE),
+        }
+    }
+
+    /// Retire the idle process or prevent the current request from keeping it.
+    pub fn disconnect(&self) {
+        std::mem::take(&mut *self.generation.lock().unwrap()).cancel();
+    }
+
+    /// Diagnostics for a parked connection. Never wait for an active prompt.
+    pub fn idle_process_id(&self) -> Option<u32> {
+        let slot = self.slot.try_lock().ok()?;
+        slot.as_ref()?.child.id()
+    }
+
+    pub async fn shutdown(&self) {
+        self.disconnect();
+        let mut slot = self.slot.lock().await;
+        if let Some(live) = slot.take() {
+            let _ = live.close().await;
+        }
+    }
+
+    pub fn request(
+        &self,
+        host: Arc<dyn HostContext>,
+        project: ProjectId,
+        settings: Settings,
+        action: Action,
+        stop: CancellationToken,
+    ) -> Turn {
+        let (tx, events) = mpsc::channel(128);
+        let settled = CancellationToken::new();
+        let done = settled.clone();
+        let slot = self.slot.clone();
+        let generation = self.generation.lock().unwrap().clone();
+        let cancel = stop.clone();
+        let lease = Lease {
+            generation,
+            timeout: self.idle_timeout,
+        };
+        tokio::spawn(async move {
+            let gate = Arc::new(Gate {
+                host,
+                project,
+                stop: CancellationToken::new(),
+                commands: Default::default(),
+                grants: Mutex::default(),
+            });
+            let result = run(slot, lease, gate, settings, action, &tx, cancel).await;
+            done.cancel();
+            let _ = tx.send(Event::Finished(result)).await;
+        });
+        Turn {
+            events,
+            stop,
+            settled,
+        }
+    }
+}
+
+struct Lease {
+    generation: CancellationToken,
+    timeout: Duration,
+}
+
+struct Live {
+    client: Client,
+    child: Child,
+    adapter: Option<AgentAdapter>,
+    registry: Arc<ConnectionRegistry>,
+    settings: Settings,
+    library: Library,
+    generation: CancellationToken,
+    idle: CancellationToken,
+    next_id: u32,
+}
+
+impl Live {
+    async fn start(
+        gate: Arc<Gate>,
+        settings: Settings,
+        generation: CancellationToken,
+        tx: &mpsc::Sender<Event>,
+    ) -> Result<Self> {
+        let folders = gate.folders().await?;
+        let data = gate.workspace().config().paths().base_path().to_path_buf();
+        if !cfg!(target_os = "macos") {
+            return Err("Hosted TARS requires macOS Seatbelt port isolation");
+        }
+        let registry = Arc::new(ConnectionRegistry::new());
+        let token = registry.issue(ConnectionBinding {
+            id: "tars".into(),
+            label: "TARS".into(),
+            scope: ConnectionScope::Project(gate.project.clone()),
+        });
+        let library = settings.library()?;
+        if !library.mcp && settings.access == Access::Commands {
+            return Err("Enable Mera MCP to use offline shell");
+        }
+        let adapter = if library.mcp {
+            Some(
+                AgentAdapter::start(([127, 0, 0, 1], 0).into(), gate.clone(), registry.clone())
+                    .await
+                    .map_err(|_| "Cannot start local Mera tools")?,
+            )
+        } else {
+            None
+        };
+        let (launch, mut child) = match launch::prepare(
+            &settings,
+            &gate.project,
+            &folders,
+            &data,
+            adapter.as_ref().map(|a| a.local_addr().port()),
+            &library,
+            gate.stop.clone(),
+        )
+        .await
+        .and_then(|launch| {
+            let child = launch.spawn()?;
+            Ok((launch, child))
+        }) {
+            Ok(pair) => pair,
+            Err(error) => {
+                gate.stop.cancel();
+                registry.revoke(&token);
+                if let Some(a) = adapter {
+                    let _ = a.shutdown().await;
+                }
+                return Err(error);
+            }
+        };
+        if let Some(scope) = launch.commands.clone() {
+            let _ = gate.commands.set(scope);
+        }
+        let client = Client {
+            input: child.stdin.take().expect("piped stdin"),
+            output: BufReader::new(child.stdout.take().expect("piped stdout")),
+            gate,
+            launch,
+            tx: tx.clone(),
+            secret: token,
+            session: None,
+            replay: Default::default(),
+            runtime: false,
+            usage: None,
+        };
+        Ok(Self {
+            client,
+            child,
+            adapter,
+            registry,
+            settings,
+            library,
+            generation,
+            idle: Default::default(),
+            next_id: 10,
+        })
+    }
+
+    async fn valid(&mut self) -> bool {
+        let c = &self.client;
+        !self.generation.is_cancelled()
+            && matches!(self.child.try_wait(), Ok(None))
+            && c.still_selected()
+            && c.gate.folders().await.as_ref() == Ok(&c.launch.folders)
+            && launch::unchanged(&c.launch.folders)
+    }
+
+    async fn close(mut self) -> Result<()> {
+        let mut c = self.client;
+        c.gate.stop.cancel();
+        self.registry.revoke(&c.secret);
+        drop(c.input);
+        let exit = timeout(Duration::from_secs(16), async {
+            let _ = tokio::io::copy(&mut c.output, &mut tokio::io::sink()).await;
+            self.child.wait().await
+        })
+        .await;
+        if let Some(a) = self.adapter {
+            let _ = timeout(Duration::from_secs(2), a.shutdown()).await;
+        }
+        if matches!(exit, Ok(Ok(status)) if status.success()) {
+            Ok(())
+        } else {
+            Err("TARS shutdown failed. Verify saved state.")
+        }
+    }
+
+    async fn execute(&mut self, action: Action, reuse: bool) -> Result<&'static str> {
+        let client = &mut self.client;
+        if !reuse {
+            let url = self
+                .adapter
+                .as_ref()
+                .map(|a| format!("http://{}/mcp", a.local_addr()));
+            timeout(
+                Duration::from_secs(30),
+                client.open(url.as_deref(), &action),
+            )
+            .await
+            .map_err(|_| "TARS startup timed out")??;
+        }
+        let Action::Prompt(prompt) = action else {
+            return Ok("Ready");
+        };
+        let prompt = self.library.expand_skill(prompt);
+        let params = json!({"sessionId":client.session,"prompt":[{"type":"text","text":prompt}]});
+        self.next_id += 1;
+        client.launch.proxy.enabled.store(true, Ordering::Release);
+        let msg = client.rpc(self.next_id, "session/prompt", params).await?;
+        match msg["stopReason"].as_str() {
+            Some("end_turn") => Ok("Ready"),
+            Some("cancelled") => Ok("Cancelled"),
+            Some("refusal") => Ok("Declined"),
+            Some("max_tokens" | "max_turn_requests") => Ok("Turn limit reached"),
+            _ => Err(INVALID),
+        }
+    }
+}
+
+async fn run(
+    slot: Slot,
+    lease: Lease,
+    gate: Arc<Gate>,
+    settings: Settings,
+    action: Action,
+    tx: &mpsc::Sender<Event>,
+    cancel: CancellationToken,
+) -> Result<&'static str> {
+    if let Action::Prompt(prompt) = &action
+        && (prompt.trim().is_empty() || prompt.len() > 65536)
+    {
+        return Err("Enter a prompt up to 64 KiB");
+    }
+    let mut current = slot.lock().await;
+    let mut previous = current.take();
+    let reuse = if let Some(live) = previous.as_mut() {
+        live.idle.cancel();
+        matches!(action, Action::Prompt(_))
+            && live.settings == settings
+            && gate.active_project() == gate.project
+            && live.client.gate.project == gate.project
+            && Arc::ptr_eq(&live.client.gate.workspace(), &gate.workspace())
+            && live.valid().await
+            && settings.library().as_ref() == Ok(&live.library)
+            && live.client.launch.same_profile(&settings)
+    } else {
+        false
+    };
+    if !reuse && let Some(old) = previous.take() {
+        old.close().await?;
+    }
+    let mut live = match previous {
+        Some(mut live) => {
+            live.client.tx = tx.clone();
+            live
+        }
+        None if cancel.is_cancelled() => return Ok("Cancelled"),
+        None => Live::start(gate.clone(), settings, lease.generation, tx).await?,
+    };
+    let folders = live.client.launch.folders.clone();
+    let monitor = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if gate.folders().await.as_ref() != Ok(&folders) || !launch::unchanged(&folders) {
+                break;
+            }
+        }
+    };
+    let mut revoked = false;
+    let result = tokio::select! {
+        biased;
+        _=cancel.cancelled()=>Ok("Cancelled"),
+        _=monitor=>{
+            revoked = true;
+            Err("Workspace changed. Start a new turn.")
+        },
+        r=timeout(Duration::from_secs(900),live.execute(action,reuse))=>r.unwrap_or(Err("Turn timed out")),
+    };
+    if revoked {
+        let _ = live.child.start_kill();
+    }
+    let client = &mut live.client;
+    client.launch.proxy.enabled.store(false, Ordering::Release);
+    client.gate.grants.lock().unwrap().clear();
+    if cancel.is_cancelled() && client.session.is_some() {
+        client.gate.stop.cancel();
+        let message = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":client.session}});
+        let _ = client.write(message).await;
+    }
+    if matches!(result, Ok("Ready"))
+        && !cancel.is_cancelled()
+        && timeout(Duration::from_secs(2), client.snapshot(live.next_id + 1))
+            .await
+            .unwrap_or(false)
+        && !lease.timeout.is_zero()
+        && !cancel.is_cancelled()
+        && live.settings.access == Access::Read
+        && !live.generation.is_cancelled()
+    {
+        live.next_id += 1;
+        live.idle = CancellationToken::new();
+        tokio::spawn(watch_idle(
+            slot.clone(),
+            live.idle.clone(),
+            live.generation.clone(),
+            lease.timeout,
+        ));
+        *current = Some(live);
+    } else {
+        let closed = live.close().await;
+        if result.is_ok() {
+            closed?
+        }
+    }
+    result
+}
+
+async fn watch_idle(
+    slot: Slot,
+    idle: CancellationToken,
+    generation: CancellationToken,
+    duration: Duration,
+) {
+    let expiry = tokio::time::sleep(duration);
+    tokio::pin!(expiry);
+    loop {
+        let retire = tokio::select! {
+            _=idle.cancelled()=>return,
+            _=generation.cancelled()=>true,
+            _=&mut expiry=>true,
+            _=tokio::time::sleep(Duration::from_millis(500))=>false,
+        };
+        let mut guard = slot.lock().await;
+        if idle.is_cancelled() {
+            return;
+        }
+        let Some(live) = guard.as_mut() else { return };
+        if retire || !live.valid().await {
+            if let Some(live) = guard.take() {
+                let _ = live.close().await;
+            }
+            return;
+        }
+    }
+}

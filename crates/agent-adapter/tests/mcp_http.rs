@@ -1020,6 +1020,8 @@ endpoint="http://{addr}/chat"
         binary: std::env::var_os("MERA_TARS_BIN").unwrap().into(),
         home: home.path().into(),
     };
+    let desktop = mera_agent_adapter::acp::Desktop::default();
+    let mut pid = None;
     let mut saved = None;
     for i in 0..4 {
         if i == 1 {
@@ -1037,11 +1039,11 @@ endpoint="http://{addr}/chat"
             }
             _ => "Add three notes".to_owned(),
         };
-        let mut turn = Turn::start(
+        let mut turn = desktop.request(
             h.host.clone(),
             project.clone(),
             settings.clone(),
-            prompt,
+            Action::Prompt(prompt),
             cancel,
         );
         if i == 2 {
@@ -1082,6 +1084,13 @@ endpoint="http://{addr}/chat"
             fs::read_to_string(stores[0].as_ref().unwrap().path().join("mera-session")).unwrap();
         assert_eq!(saved.get_or_insert(id.clone()), &id);
         assert_eq!(asked, i != 2);
+        let current = desktop.idle_process_id();
+        match i {
+            0 => pid = Some(current.expect("parked process")),
+            1 => assert_eq!(current, pid, "same process despite profile migration"),
+            2 => assert_eq!(current, None, "cancellation retires the process"),
+            _ => assert_ne!(current.expect("reconnected"), pid.unwrap()),
+        }
         assert_eq!(
             activity_records(&host, &project)
                 .await
@@ -1096,6 +1105,56 @@ endpoint="http://{addr}/chat"
         3
     );
     use mera_agent_adapter::acp::{Action, History};
+    desktop.shutdown().await;
+    assert_eq!(desktop.idle_process_id(), None);
+    // Verify both the idle deadline and explicit panel disconnect release
+    // the model port. A transient lock on the slot is not proof of cleanup.
+    let port_path = fs::read_dir(home.path())
+        .unwrap()
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.extension().is_some_and(|v| v == "port"))
+        .unwrap();
+    let port = fs::read_to_string(port_path)
+        .unwrap()
+        .parse::<u16>()
+        .unwrap();
+    for explicit in [false, true] {
+        let short = if explicit {
+            mera_agent_adapter::acp::Desktop::default()
+        } else {
+            mera_agent_adapter::acp::Desktop::with_idle_timeout(std::time::Duration::from_millis(
+                150,
+            ))
+        };
+        let mut restore = short.request(
+            h.host.clone(),
+            project.clone(),
+            settings.clone(),
+            Action::History(None),
+            Default::default(),
+        );
+        loop {
+            if let Event::Finished(result) = restore.events.recv().await.unwrap() {
+                assert_eq!(result, Ok("Ready"));
+                break;
+            }
+        }
+        assert!(short.idle_process_id().is_some());
+        let bind = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port));
+        assert!(bind().is_err());
+        if explicit {
+            short.disconnect();
+        }
+        tokio::time::timeout(std::time::Duration::from_secs(4), async {
+            while bind().is_err() {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("idle proxy released");
+        assert!(short.idle_process_id().is_none());
+    }
     let browse = |action| {
         let mut turn = Turn::request(
             h.host.clone(),
@@ -1183,11 +1242,11 @@ endpoint="http://{addr}/chat"
             }
             settings.set_mcp(true).unwrap();
         }
-        let mut turn = Turn::start(
+        let mut turn = desktop.request(
             h.host.clone(),
             project.clone(),
             settings.clone(),
-            prompt.into(),
+            Action::Prompt(prompt.into()),
             Default::default(),
         );
         let mut answer = String::new();
@@ -1205,6 +1264,13 @@ endpoint="http://{addr}/chat"
             }
         }
         assert_eq!(answer, expected);
+        let current = desktop.idle_process_id().expect("parked after prompt");
+        if expected == "skill-ok" {
+            assert_eq!(Some(current), pid);
+        } else {
+            assert_ne!(Some(current), pid);
+        }
+        pid = Some(current);
         let state = snapshot.expect("negotiated runtime");
         assert_eq!(state.background_tasks, 0);
         assert!(state.context.unwrap().conversation > 0);
@@ -1222,6 +1288,7 @@ endpoint="http://{addr}/chat"
             assert!(state.mcp.is_empty());
         }
     }
+    desktop.shutdown().await;
     settings.set_mcp(true).unwrap();
     browse(Action::New).await.unwrap();
     let mut progress = Vec::new();
