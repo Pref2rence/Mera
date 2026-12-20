@@ -2556,7 +2556,7 @@ impl Render for AgentPanel {
             timeline_elements.push(self.render_timeline_item(ix, item, &p, cx));
         }
 
-        if hero_empty {
+        let body = if hero_empty {
             let is_card = self.surface == PersistedAgentSurface::Card;
             let folder_attached = self.selected.is_some();
             let starters: Vec<(&'static str, Option<&'static str>)> = if folder_attached {
@@ -2634,73 +2634,57 @@ impl Render for AgentPanel {
                 })
                 .collect();
 
-            return div()
-                .size_full()
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
                 .flex()
                 .flex_col()
-                .px_3()
-                .pb_3()
-                .pt_1p5()
-                .gap_2()
-                .text_sm()
-                .text_color(p.fg)
-                .child(self.render_header(&p, cx))
-                .when(self.jobs.open, |col| col.child(self.render_jobs(&p, cx)))
-                .when(self.menu_open, |col| {
-                    col.child(self.render_menu_drawer(&p, cx))
-                })
+                .items_center()
+                .justify_center()
+                .px_1()
+                .pb(if is_card { px(8.) } else { px(16.) })
                 .child(
                     div()
-                        .flex_1()
-                        .min_h_0()
                         .w_full()
+                        .max_w(px(500.))
                         .flex()
                         .flex_col()
-                        .items_center()
-                        .justify_center()
-                        .px_1()
-                        .pb(if is_card { px(8.) } else { px(28.) })
+                        .gap_5()
                         .child(
                             div()
-                                .w_full()
-                                .max_w(px(500.))
                                 .flex()
                                 .flex_col()
-                                .gap_3p5()
+                                .items_center()
+                                .gap_2p5()
+                                .child(Self::render_brand_mark(&p))
                                 .child(
                                     div()
-                                        .flex()
-                                        .flex_col()
-                                        .items_center()
-                                        .gap_2p5()
-                                        .child(Self::render_brand_mark(&p))
-                                        .child(
-                                            div()
-                                                .text_size(px(if is_card { 16. } else { 19. }))
-                                                .font_semibold()
-                                                .text_color(p.fg)
-                                                .child("What are you building?"),
-                                        ),
-                                )
-                                .child(self.render_composer(&p, cx))
-                                .when(show_status, |el| {
-                                    el.child(
-                                        div()
-                                            .px_1()
-                                            .text_size(px(FONT_SIZE_CAPTION))
-                                            .text_color(p.fg2)
-                                            .child(self.status.clone()),
-                                    )
-                                })
-                                .when(!is_card, |el| {
-                                    el.child(
-                                        div().flex().flex_col().gap(px(2.)).children(starter_rows),
-                                    )
-                                }),
-                        ),
+                                        .text_size(px(if is_card { 16. } else { 19. }))
+                                        .font_semibold()
+                                        .text_color(p.fg)
+                                        .child("What are you building?"),
+                                ),
+                        )
+                        .when(!is_card, |el| {
+                            el.child(div().flex().flex_col().gap(px(2.)).children(starter_rows))
+                        }),
                 )
-                .into_any_element();
-        }
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .min_h_0()
+                .id("tars-timeline")
+                .overflow_y_scroll()
+                .track_scroll(&self.scroll)
+                .flex()
+                .flex_col()
+                .gap_2p5()
+                .py_1()
+                .children(timeline_elements)
+                .into_any_element()
+        };
 
         div()
             .size_full()
@@ -2717,19 +2701,7 @@ impl Render for AgentPanel {
             .when(self.menu_open, |col| {
                 col.child(self.render_menu_drawer(&p, cx))
             })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("tars-timeline")
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .flex()
-                    .flex_col()
-                    .gap_2p5()
-                    .py_1()
-                    .children(timeline_elements),
-            )
+            .child(body)
             .when_some(self.approval.as_ref(), |el, (preview, _)| {
                 let mono = cx.theme().mono_font_family.clone();
                 el.child(
