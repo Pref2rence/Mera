@@ -28,19 +28,39 @@ pub enum InspectorEvent {
     Close,
 }
 
+type Key = (String, BoardItemId);
+#[derive(Debug, PartialEq)]
+struct Draft {
+    base: String,
+    text: String,
+    submitted: Option<String>,
+}
+impl Draft {
+    /// Only the matching snapshot confirms an asynchronous save.
+    fn reconcile(&mut self, current: &str) -> bool {
+        if self.submitted.as_deref() == Some(current) {
+            self.base = current.to_owned();
+            self.submitted = None;
+        }
+        self.text != current
+    }
+}
+
 /// Floating right drawer displaying selection properties (`Inspector`) and the live `Activity` feed.
 pub struct InspectorPanel {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,
     note_editor: Entity<TextareaState>,
     active_tab: InspectorTab,
-    synced_key: Option<(BoardItemId, u64)>,
+    synced_key: Option<(Key, String)>,
+    drafts: std::collections::BTreeMap<Key, Draft>,
     _subs: Vec<Subscription>,
 }
 
 impl InspectorPanel {
     pub fn new(store: Entity<BoardStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let note_editor = cx.new(|cx| TextareaState::new(window, cx).placeholder("Edit note..."));
+        let editor_sub = cx.observe(&note_editor, |_, _, cx| cx.notify());
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
         Self {
             focus_handle: cx.focus_handle(),
@@ -48,39 +68,132 @@ impl InspectorPanel {
             note_editor,
             active_tab: InspectorTab::Inspector,
             synced_key: None,
-            _subs: vec![store_sub],
+            drafts: Default::default(),
+            _subs: vec![store_sub, editor_sub],
         }
     }
 
     fn sync_editor_if_needed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let store_ref = self.store.read(cx);
-        let version = store_ref.version();
-        let next_key = if store_ref.selection_count() == 1 {
-            store_ref
-                .selected_item()
-                .map(|item| (item.id().clone(), version, note_preview(item).to_owned()))
-        } else {
-            None
-        };
-
-        match next_key {
-            Some((id, ver, text)) => {
-                let key = (id, ver);
-                if self.synced_key.as_ref() != Some(&key) {
-                    self.synced_key = Some(key);
-                    self.note_editor.update(cx, |editor, cx| {
-                        editor.set_value(text, window, cx);
-                    });
-                }
-            }
-            None => {
-                if self.synced_key.take().is_some() {
-                    self.note_editor.update(cx, |editor, cx| {
-                        editor.set_value("", window, cx);
-                    });
-                }
+        if let Some((key, base)) = &self.synced_key {
+            let text = self.note_editor.read(cx).value().to_string();
+            if text != *base || self.drafts.contains_key(key) {
+                self.drafts
+                    .entry(key.clone())
+                    .or_insert_with(|| Draft {
+                        base: base.clone(),
+                        text: String::new(),
+                        submitted: None,
+                    })
+                    .text = text;
             }
         }
+        let store = self.store.read(cx);
+        let project = store.active_project_id().as_str();
+        self.drafts.retain(|(pid, id), draft| {
+            if pid != project {
+                return true;
+            }
+            if let Some(item) = store
+                .items()
+                .iter()
+                .find(|i| i.id() == id && matches!(i.kind(), BoardItemKind::Note { .. }))
+            {
+                return draft.reconcile(note_preview(item));
+            }
+            true
+        });
+        let next = store
+            .selected_item()
+            .filter(|i| {
+                store.selection_count() == 1 && matches!(i.kind(), BoardItemKind::Note { .. })
+            })
+            .map(|i| {
+                (
+                    (project.to_owned(), i.id().clone()),
+                    note_preview(i).to_owned(),
+                )
+            });
+        if next != self.synced_key {
+            self.synced_key = next;
+            let value = self
+                .synced_key
+                .as_ref()
+                .map(|(key, base)| self.drafts.get(key).map_or(base, |d| &d.text).clone())
+                .unwrap_or_default();
+            if self.note_editor.read(cx).value() != value {
+                self.note_editor
+                    .update(cx, |editor, cx| editor.set_value(value, window, cx));
+            }
+        }
+    }
+
+    fn save_draft(&mut self, key: &Key, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_editor_if_needed(window, cx);
+        let Some((current, base)) = &self.synced_key else {
+            return;
+        };
+        let Some(d) = self.drafts.get_mut(key) else {
+            return;
+        };
+        if current != key || base != &d.base {
+            return;
+        }
+        let text = d.text.clone();
+        d.submitted = Some(text.clone());
+        self.store
+            .update(cx, |store, cx| store.update_note(key.1.clone(), text, cx));
+    }
+
+    pub fn allow_close(
+        &mut self,
+        quitting: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.sync_editor_if_needed(window, cx);
+        if self.drafts.is_empty() {
+            return true;
+        }
+        let panel = cx.weak_entity();
+        let savable = self.synced_key.as_ref().and_then(|(key, base)| {
+            self.drafts
+                .get(key)
+                .filter(|d| d.base == *base)
+                .map(|_| key.clone())
+        });
+        let mut options = vec!["Cancel", "Discard and close"];
+        if savable.is_some() {
+            options.push("Save current note");
+        }
+        let answer = window.prompt(
+            gpui_kit::PromptLevel::Warning,
+            "Unsaved notes",
+            Some("Return to Inspector to save your notes, or discard all drafts."),
+            &options,
+            cx,
+        );
+        window
+            .spawn(cx, async move |cx| match answer.await {
+                Ok(1) => {
+                    let _ = cx.update(|window, cx| {
+                        if quitting {
+                            cx.quit()
+                        } else {
+                            window.remove_window()
+                        }
+                    });
+                }
+                Ok(2) => {
+                    if let Some(key) = savable {
+                        let _ = cx.update(|window, cx| {
+                            panel.update(cx, |panel, cx| panel.save_draft(&key, window, cx))
+                        });
+                    }
+                }
+                _ => {}
+            })
+            .detach();
+        false
     }
 
     fn render_segmented_tabs(
@@ -217,7 +330,12 @@ impl InspectorPanel {
                         }
                         BoardItemKind::Note { .. } => None,
                     };
-                    let id_for_save = item.id().clone();
+                    let key = (
+                        store_ref.active_project_id().as_str().to_owned(),
+                        item.id().clone(),
+                    );
+                    let draft = self.drafts.get(&key);
+                    let conflict = draft.is_some_and(|d| d.base != note_preview(&item));
                     div()
                         .flex()
                         .flex_col()
@@ -279,6 +397,31 @@ impl InspectorPanel {
                                 .flex_col()
                                 .gap_2()
                                 .pt_1()
+                                .when(draft.is_some(), |el| {
+                                    el.child(
+                                        div()
+                                            .flex()
+                                            .justify_between()
+                                            .child(if conflict {
+                                                "Changed elsewhere"
+                                            } else {
+                                                "Unsaved"
+                                            })
+                                            .child(
+                                                Button::new("discard")
+                                                    .small()
+                                                    .label("Discard")
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        if let Some((key, _)) =
+                                                            this.synced_key.take()
+                                                        {
+                                                            this.drafts.remove(&key);
+                                                        }
+                                                        cx.notify();
+                                                    })),
+                                            ),
+                                    )
+                                })
                                 .child(Textarea::new(&self.note_editor).h(px(140.)))
                                 .child(
                                     div()
@@ -298,23 +441,19 @@ impl InspectorPanel {
                                                     });
                                                 })),
                                         )
-                                        .child(
-                                            Button::new("btn-save-note")
-                                                .small()
-                                                .secondary()
-                                                .label("Save Note")
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    let text = this
-                                                        .note_editor
-                                                        .read(cx)
-                                                        .value()
-                                                        .to_string();
-                                                    let id = id_for_save.clone();
-                                                    this.store.update(cx, |store, cx| {
-                                                        store.update_note(id, text, cx);
-                                                    });
-                                                })),
-                                        ),
+                                        .when(!conflict, |el| {
+                                            el.child(
+                                                Button::new("btn-save-note")
+                                                    .small()
+                                                    .secondary()
+                                                    .label("Save Note")
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.save_draft(&key, window, cx);
+                                                        },
+                                                    )),
+                                            )
+                                        }),
                                 )
                                 .into_any_element()
                         } else {
@@ -561,6 +700,14 @@ impl Render for InspectorPanel {
         self.sync_editor_if_needed(window, cx);
 
         let palette = MeraPalette::for_theme(cx.theme());
+        let store = self.store.read(cx);
+        let missing = self.drafts.keys().any(|(pid, id)| {
+            pid == store.active_project_id().as_str()
+                && !store
+                    .items()
+                    .iter()
+                    .any(|i| i.id() == id && matches!(i.kind(), BoardItemKind::Note { .. }))
+        });
         let project_name = self
             .store
             .read(cx)
@@ -614,6 +761,30 @@ impl Render for InspectorPanel {
                             .child(Icon::new(IconName::X).size(px(15.))),
                     ),
             )
+            .when(missing, |el| {
+                el.child(
+                    div()
+                        .mx_4()
+                        .text_xs()
+                        .child("Note removed. Undo deletion or copy your drafts."),
+                )
+            })
+            .when(!self.drafts.is_empty(), |el| {
+                el.child(
+                    Button::new("copy-drafts")
+                        .small()
+                        .label(format!("Copy unsaved notes ({})", self.drafts.len()))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let text = this
+                                .drafts
+                                .iter()
+                                .map(|((p, id), d)| format!("{p} / {}\n{}", id.as_str(), d.text))
+                                .collect::<Vec<_>>()
+                                .join("\n\n");
+                            cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                        })),
+                )
+            })
             .child(self.render_segmented_tabs(&palette, cx))
             .child(
                 div()
@@ -633,4 +804,56 @@ impl Render for InspectorPanel {
                     }),
             )
     }
+}
+
+#[test]
+fn draft_survives_external_change_and_inflight_edits() {
+    let mut d = Draft {
+        base: "A".into(),
+        text: "B".into(),
+        submitted: None,
+    };
+    assert!(d.reconcile("A"));
+    assert!(d.reconcile("C"));
+    assert_eq!(d.base, "A");
+    d.submitted = Some("B".into());
+    d.text = "D".into();
+    assert!(d.reconcile("B"));
+    assert_eq!(d.base, "B");
+    assert!(!d.reconcile("D"));
+}
+
+#[test]
+fn failed_save_after_unrelated_move_keeps_retryable_draft() {
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = crate::bridge::HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+    let project = bridge.active_project_id();
+    let before = bridge.snapshot_blocking().unwrap();
+    let id = before.items[0].id().clone();
+    let mut draft = Draft {
+        base: note_preview(&before.items[0]).to_owned(),
+        text: "重试后保存".into(),
+        submitted: Some("重试后保存".into()),
+    };
+    bridge
+        .move_items(vec![(before.items[1].id().clone(), 900, 800)])
+        .unwrap();
+    assert!(
+        bridge
+            .update_note(&project, before.version, id.clone(), draft.text.clone())
+            .is_err()
+    );
+    let after = bridge.snapshot_blocking().unwrap();
+    let current = note_preview(after.items.iter().find(|i| i.id() == &id).unwrap());
+    assert!(draft.reconcile(current));
+    assert_eq!(draft.base, current);
+    assert_eq!(draft.text, "重试后保存");
+    bridge
+        .update_note(&project, after.version, id.clone(), draft.text.clone())
+        .unwrap();
+    let saved = bridge.snapshot_blocking().unwrap();
+    assert!(!draft.reconcile(note_preview(
+        saved.items.iter().find(|i| i.id() == &id).unwrap()
+    )));
+    bridge.shutdown();
 }

@@ -41,7 +41,10 @@ use crate::theme::{
 };
 use mera_agent_adapter::acp::Phase;
 
-actions!(mera_workbench, [ToggleCommandPalette, ToggleSettingsModal]);
+actions!(
+    mera_workbench,
+    [ToggleCommandPalette, ToggleSettingsModal, QuitWorkbench]
+);
 
 struct MeraWorkbench {
     focus_handle: FocusHandle,
@@ -102,6 +105,26 @@ impl MeraWorkbench {
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
+        let placement = cx.subscribe_in(
+            &store,
+            window,
+            |this, store, event: &crate::state::AssetPlaced, window, cx| {
+                if event.1 != store.read(cx).project_epoch() {
+                    return;
+                }
+                if this.active_route != ShellRoute::Canvas {
+                    this.navigate_to(ShellRoute::Canvas, window, cx);
+                }
+                let canvas = this.canvas.downgrade();
+                let (id, epoch) = (event.0.clone(), event.1);
+                let store = store.clone();
+                window.on_next_frame(move |_, cx| {
+                    if store.read(cx).project_epoch() == epoch {
+                        _ = canvas.update(cx, |canvas, cx| canvas.focus_items(&[id], cx));
+                    }
+                });
+            },
+        );
         let canvas_obs = cx.observe(&canvas, |_, _, cx| cx.notify());
         let agent_obs = cx.observe(&agent, |_, _, cx| cx.notify());
 
@@ -175,6 +198,30 @@ impl MeraWorkbench {
             },
         );
 
+        #[cfg(target_os = "macos")]
+        {
+            let guard = inspector.downgrade();
+            let handle = window.window_handle();
+            App::on_action(cx, move |_: &QuitWorkbench, cx| {
+                let guard = guard.clone();
+                cx.defer(move |cx| {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        if guard
+                            .update(cx, |panel, cx| panel.allow_close(true, window, cx))
+                            .unwrap_or(true)
+                        {
+                            cx.quit();
+                        }
+                    });
+                });
+            });
+        }
+        let guard = inspector.downgrade();
+        window.on_window_should_close(cx, move |window, cx| {
+            guard
+                .update(cx, |panel, cx| panel.allow_close(false, window, cx))
+                .unwrap_or(true)
+        });
         let inspector_sub =
             cx.subscribe(
                 &inspector,
@@ -228,6 +275,7 @@ impl MeraWorkbench {
             settings_section: SettingsSection::Appearance,
             _subs: vec![
                 store_sub,
+                placement,
                 canvas_obs,
                 agent_obs,
                 agent_sub,
@@ -341,6 +389,19 @@ impl MeraWorkbench {
     }
 
     fn set_inspector_open(&mut self, open: bool, cx: &mut Context<Self>) {
+        if open && !self.inspector_open {
+            let width = self.canvas.read(cx).bounds_size().0;
+            if width > 0. && width < INSPECTOR_WIDTH + 24. + 280. {
+                if self.agent_surface == PersistedAgentSurface::Dock {
+                    self.set_agent_surface(PersistedAgentSurface::Collapsed, cx);
+                    if width + self.agent_dock_width < INSPECTOR_WIDTH + 24. + 288. {
+                        self.set_sidebar_collapsed(true, cx);
+                    }
+                } else {
+                    self.set_sidebar_collapsed(true, cx);
+                }
+            }
+        }
         if self.inspector_open != open {
             self.inspector_open = open;
             self.canvas.update(cx, |canvas, cx| {
@@ -909,8 +970,17 @@ impl MeraWorkbench {
     }
 }
 
+fn inspector_fits(width: f32, sidebar_collapsed: bool, dock: f32) -> bool {
+    let sidebar = if sidebar_collapsed {
+        8.
+    } else {
+        theme::SIDEBAR_WIDTH
+    };
+    width - sidebar - dock - 20. >= INSPECTOR_WIDTH + 24. + 280.
+}
+
 impl Render for MeraWorkbench {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = MeraPalette::for_theme(cx.theme());
         let is_canvas = self.active_route == ShellRoute::Canvas;
         let agent_focus = self.agent_surface == PersistedAgentSurface::Focus;
@@ -918,6 +988,21 @@ impl Render for MeraWorkbench {
         let agent_minibar = self.agent_surface == PersistedAgentSurface::Collapsed && is_canvas;
         let agent_dock = self.agent_surface == PersistedAgentSurface::Dock
             || (self.agent_surface == PersistedAgentSurface::Card && !is_canvas);
+        if is_canvas
+            && !agent_focus
+            && self.inspector_open
+            && !inspector_fits(
+                window.viewport_size().width.into(),
+                self.sidebar_collapsed,
+                if agent_dock {
+                    self.agent_dock_width
+                } else {
+                    0.
+                },
+            )
+        {
+            self.set_inspector_open(false, cx);
+        }
         let show_inspector = !agent_focus && is_canvas && self.inspector_open;
         let card_pos = if agent_card_on_canvas {
             let canvas = self.canvas.read(cx);
@@ -1358,6 +1443,8 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            #[cfg(target_os = "macos")]
+            cx.bind_keys([KeyBinding::new("cmd-q", QuitWorkbench, None)]);
             cx.bind_keys([
                 KeyBinding::new(COMMAND_PALETTE_KEYSTROKE, ToggleCommandPalette, None),
                 KeyBinding::new(SETTINGS_KEYSTROKE, ToggleSettingsModal, None),
@@ -1387,6 +1474,14 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::estimate_note_size;
+    #[test]
+    fn narrow_layout_preserves_canvas() {
+        assert!(super::inspector_fits(1400., false, 400.));
+        assert!(!super::inspector_fits(1150., false, 400.));
+        assert!(super::inspector_fits(1150., false, 0.));
+        assert!(super::inspector_fits(800., true, 0.));
+        assert!(super::inspector_fits(1800., false, 480.));
+    }
 
     #[test]
     fn estimate_note_size_grows_for_long_json_replies() {

@@ -349,9 +349,13 @@ pub(crate) fn media_icon_for_type(media_type: &str) -> IconName {
     }
 }
 
-pub(crate) fn canvas_place_coords(canvas: &WeakEntity<BoardCanvasPanel>, cx: &App) -> (i64, i64) {
+pub(crate) fn canvas_place_coords(
+    canvas: &WeakEntity<BoardCanvasPanel>,
+    size: (i64, i64),
+    cx: &App,
+) -> (i64, i64) {
     canvas
         .upgrade()
-        .map(|entity| entity.read(cx).viewport_center_world())
+        .map(|entity| entity.read(cx).media_center(size, cx))
         .unwrap_or((260, 180))
 }

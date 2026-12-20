@@ -5,7 +5,7 @@ use super::agents;
 use super::elicitation::{ElicitationForm, ElicitationResponse};
 use super::runtime::{KEY, RuntimeSnapshot};
 use super::timeline::{self, NoticeSeverity};
-use super::{Action, Event, Gate, Result, launch::Launch};
+use super::{Action, Event, Gate, Result, launch::Launch, selection};
 pub use desktop::Desktop;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -26,6 +26,7 @@ struct Client {
     output: BufReader<ChildStdout>,
     tx: mpsc::Sender<Event>,
     gate: std::sync::Arc<Gate>,
+    selection: Option<selection::SelectionTarget>,
     launch: Launch,
     secret: String,
     session: Option<String>,
@@ -242,106 +243,16 @@ impl Client {
     }
 
     async fn permission(&self, p: &Value) -> Result<Value> {
-        let cancelled = json!({"outcome":"cancelled"});
-        let call = &p["toolCall"];
-        let title = call["title"].as_str().unwrap_or_default();
-        let tool = title
-            .strip_prefix("MCP mera/")
-            .filter(|name| !name.is_empty());
-        let args = &call["rawInput"];
-        let options = p["options"].as_array().ok_or(INVALID)?;
-        let choice = |kind: &str| {
-            options
-                .iter()
-                .find(|v| v["kind"] == kind)
-                .and_then(|v| v["optionId"].as_str())
-        };
-        let (Some(yes), Some(no)) = (choice("allow_once"), choice("reject_once")) else {
-            return Ok(cancelled);
-        };
-        if yes == no {
-            return Ok(cancelled);
-        }
-        let preview = match tool {
-            Some(super::command::NAME) => {
-                if self.launch.access != super::Access::Commands
-                    || super::command::script(args).is_none()
-                {
-                    return Ok(cancelled);
-                }
-                let effect = if args["background"] == true {
-                    "Background task in Mera. Continues after this turn. Only the task ID goes to the model."
-                } else {
-                    "Output goes to the model."
-                };
-                format!(
-                    "Offline shell · {:?}\nRead-only files. {effect}\n{args:#}",
-                    self.launch.cwd
-                )
-            }
-            Some(name) if args.is_object() => format!("{name}\n{args:#}"),
-            None if self.launch.access == super::Access::Edit
-                && call["kind"] == "edit"
-                && matches!(call["name"].as_str(), Some("write_file" | "edit_file")) =>
-            {
-                let path = call["locations"][0]["path"].as_str().ok_or(INVALID)?;
-                let diff = call["content"][0]["content"]["text"]
-                    .as_str()
-                    .ok_or(INVALID)?;
-                if std::path::Path::new(path)
-                    .strip_prefix(&self.launch.cwd)
-                    .map_or(true, |rel| {
-                        rel.as_os_str().is_empty()
-                            || rel
-                                .components()
-                                .any(|part| !matches!(part, std::path::Component::Normal(_)))
-                    })
-                    || diff.is_empty()
-                    || diff.len() > 65536
-                {
-                    return Ok(cancelled);
-                }
-                format!("File change · {path:?}\n{diff}")
-            }
-            None if yes == "repair"
-                && no == "keep"
-                && title.starts_with("Repair interrupted turn:") =>
-            {
-                format!(
-                    "{title}\nOnly conversation history will be repaired. Previous side effects may remain. Continue?"
-                )
-            }
-            _ => {
-                self.tx
-                    .send(Event::Notice(
-                        NoticeSeverity::Warning,
-                        "Denied unsupported or incomplete approval".into(),
-                    ))
-                    .await
-                    .map_err(|_| IO_ERROR)?;
-                return Ok(cancelled);
-            }
-        };
-        let (decision, rx) = oneshot::channel();
-        self.tx
-            .send(Event::Approval { preview, decision })
-            .await
-            .map_err(|_| IO_ERROR)?;
-        let approved = rx.await.unwrap_or(false) && !self.gate.stop.is_cancelled();
-        if approved
-            && (self.gate.folders().await? != self.launch.folders
-                || !super::launch::unchanged(&self.launch.folders))
-        {
-            return Err("Workspace changed. Start a new turn.");
-        }
-        if approved && let Some(tool) = tool {
-            self.gate
-                .grants
-                .lock()
-                .map_err(|_| INVALID)?
-                .push((tool.to_owned(), args.clone()));
-        }
-        Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
+        Gate::permission(
+            &self.gate,
+            self.selection.as_ref(),
+            self.launch.access,
+            &self.launch.cwd,
+            &self.launch.folders,
+            &self.tx,
+            p,
+        )
+        .await
     }
 
     async fn elicitation(&self, p: &Value) -> Result<Value> {
@@ -475,5 +386,535 @@ impl Client {
         let servers:Vec<_>=url.into_iter().map(|url|json!({"name":"mera","type":"http","url":url,"headers":[{"name":"Authorization","value":format!("Bearer {}",self.secret)}]})).collect();
         let params = json!({"cwd":self.launch.cwd,"mcpServers":servers});
         self.select_session(params, action).await
+    }
+}
+
+/// Check a board write against the frozen selection and the live board.
+async fn verify_selection(
+    gate: &Gate,
+    selection: Option<&selection::SelectionTarget>,
+    tool: Option<&str>,
+    args: &Value,
+) -> Result<()> {
+    let Some(target) = selection else {
+        return Ok(());
+    };
+    let Some(name) = tool.filter(|name| selection::SelectionTarget::is_board_write(name)) else {
+        return Ok(());
+    };
+    if target.project != gate.project.as_str() {
+        return Err("selection belongs to another project");
+    }
+    let board = gate
+        .host
+        .workspace()
+        .board_service()
+        .snapshot(&gate.project)
+        .await
+        .map_err(|_| "cannot verify the board version for this selection")?;
+    selection::validate_board_write(target, name, args, board.version().get())
+}
+
+async fn deny_board_write(tx: &mpsc::Sender<Event>, reason: &str) -> Result<()> {
+    tx.send(Event::Notice(
+        NoticeSeverity::Warning,
+        format!("Denied board write: {reason}"),
+    ))
+    .await
+    .map_err(|_| IO_ERROR)
+}
+
+impl Gate {
+    /// The ACP `session/request_permission` decision path. Every input the
+    /// client used to read from itself is explicit, so the production code runs
+    /// unchanged in offline tests.
+    async fn permission(
+        &self,
+        selection: Option<&selection::SelectionTarget>,
+        access: super::Access,
+        cwd: &std::path::Path,
+        folders: &[mera_core::project::WorkspaceFolder],
+        tx: &mpsc::Sender<Event>,
+        p: &Value,
+    ) -> Result<Value> {
+        let cancelled = json!({"outcome":"cancelled"});
+        let call = &p["toolCall"];
+        let title = call["title"].as_str().unwrap_or_default();
+        let tool = title
+            .strip_prefix("MCP mera/")
+            .filter(|name| !name.is_empty());
+        let args = &call["rawInput"];
+        let options = p["options"].as_array().ok_or(INVALID)?;
+        let choice = |kind: &str| {
+            options
+                .iter()
+                .find(|v| v["kind"] == kind)
+                .and_then(|v| v["optionId"].as_str())
+        };
+        let (Some(yes), Some(no)) = (choice("allow_once"), choice("reject_once")) else {
+            return Ok(cancelled);
+        };
+        if yes == no {
+            return Ok(cancelled);
+        }
+        // A cancelled turn or a switched project must not open new approvals.
+        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+            return Ok(cancelled);
+        }
+        if let Err(reason) = verify_selection(self, selection, tool, args).await {
+            deny_board_write(tx, reason).await?;
+            return Ok(cancelled);
+        }
+        let preview = match tool {
+            Some(super::command::NAME) => {
+                if access != super::Access::Commands || super::command::script(args).is_none() {
+                    return Ok(cancelled);
+                }
+                let effect = if args["background"] == true {
+                    "Background task in Mera. Continues after this turn. Only the task ID goes to the model."
+                } else {
+                    "Output goes to the model."
+                };
+                format!("Offline shell · {cwd:?}\nRead-only files. {effect}\n{args:#}")
+            }
+            Some(name) if args.is_object() => format!("{name}\n{args:#}"),
+            None if access == super::Access::Edit
+                && call["kind"] == "edit"
+                && matches!(call["name"].as_str(), Some("write_file" | "edit_file")) =>
+            {
+                let path = call["locations"][0]["path"].as_str().ok_or(INVALID)?;
+                let diff = call["content"][0]["content"]["text"]
+                    .as_str()
+                    .ok_or(INVALID)?;
+                if std::path::Path::new(path)
+                    .strip_prefix(cwd)
+                    .map_or(true, |rel| {
+                        rel.as_os_str().is_empty()
+                            || rel
+                                .components()
+                                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+                    })
+                    || diff.is_empty()
+                    || diff.len() > 65536
+                {
+                    return Ok(cancelled);
+                }
+                format!("File change · {path:?}\n{diff}")
+            }
+            None if yes == "repair"
+                && no == "keep"
+                && title.starts_with("Repair interrupted turn:") =>
+            {
+                format!(
+                    "{title}\nOnly conversation history will be repaired. Previous side effects may remain. Continue?"
+                )
+            }
+            _ => {
+                tx.send(Event::Notice(
+                    NoticeSeverity::Warning,
+                    "Denied unsupported or incomplete approval".into(),
+                ))
+                .await
+                .map_err(|_| IO_ERROR)?;
+                return Ok(cancelled);
+            }
+        };
+        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+            return Ok(cancelled);
+        }
+        let (decision, rx) = oneshot::channel();
+        tx.send(Event::Approval { preview, decision })
+            .await
+            .map_err(|_| IO_ERROR)?;
+        let approved = tokio::select! {
+            biased;
+            _ = self.stop.cancelled() => false,
+            reply = rx => reply.unwrap_or(false),
+        };
+        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+            return Ok(cancelled);
+        }
+        if approved && (self.folders().await? != folders || !super::launch::unchanged(folders)) {
+            return Err("Workspace changed. Start a new turn.");
+        }
+        // A board write approved against a frozen selection must still match the
+        // live board when the grant is handed out: the target may have been
+        // deleted or the board changed while the approval prompt was open.
+        if approved && let Err(reason) = verify_selection(self, selection, tool, args).await {
+            deny_board_write(tx, reason).await?;
+            return Ok(cancelled);
+        }
+        if approved && let Some(tool) = tool {
+            self.grants
+                .lock()
+                .map_err(|_| INVALID)?
+                .push((tool.to_owned(), args.clone()));
+        }
+        Ok(json!({"outcome":"selected","optionId":if approved{yes}else{no}}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::HostContext;
+    use crate::acp::Access;
+    use mera_app_host::{WorkspaceHost, WorkspaceHostBuilder, WorkspaceScope};
+    use mera_core::board::{BoardCommand, BoardItemKind, BoardItemPosition, BoardItemSize};
+    use mera_core::command::{CommandActor, CommandActorKind, CommandProvenance, OperationContext};
+    use mera_core::model::{BoardItemId, ProjectId};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, RwLock};
+    use tokio_util::sync::CancellationToken;
+
+    /// Test host with a switchable active project, like the desktop host.
+    struct TestHost {
+        workspace: Arc<WorkspaceHost>,
+        active: RwLock<ProjectId>,
+    }
+
+    impl TestHost {
+        fn new(workspace: Arc<WorkspaceHost>, active: &str) -> Self {
+            Self {
+                workspace,
+                active: RwLock::new(ProjectId::new(active)),
+            }
+        }
+
+        fn set_active(&self, project: &str) {
+            *self.active.write().expect("active project lock") = ProjectId::new(project);
+        }
+    }
+
+    impl HostContext for TestHost {
+        fn workspace(&self) -> Arc<WorkspaceHost> {
+            Arc::clone(&self.workspace)
+        }
+
+        fn active_project(&self) -> ProjectId {
+            self.active.read().expect("active project lock").clone()
+        }
+    }
+
+    struct Fixture {
+        _temp: tempfile::TempDir,
+        workspace: Arc<WorkspaceHost>,
+        host: Arc<TestHost>,
+        project: ProjectId,
+        gate: Arc<Gate>,
+        tx: mpsc::Sender<Event>,
+        rx: mpsc::Receiver<Event>,
+        cwd: PathBuf,
+    }
+
+    async fn fixture() -> Fixture {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let base = temp.path().to_path_buf();
+        let workspace = Arc::new(
+            WorkspaceHostBuilder::new(WorkspaceScope::new("test-acp-protocol"), &base)
+                .build()
+                .await
+                .expect("build workspace"),
+        );
+        // The kernel seeds a `default` project (with an empty board) that the
+        // desktop host activates, so tests reuse it instead of creating one.
+        let project = ProjectId::new("default");
+        let host = Arc::new(TestHost::new(Arc::clone(&workspace), "default"));
+        let dyn_host: Arc<dyn HostContext> = host.clone();
+        let gate = Arc::new(Gate {
+            topic: None,
+            session: Default::default(),
+            host: dyn_host,
+            project: project.clone(),
+            stop: CancellationToken::new(),
+            commands: Default::default(),
+            grants: Mutex::new(Vec::new()),
+        });
+        let (tx, rx) = mpsc::channel::<Event>(8);
+        Fixture {
+            _temp: temp,
+            workspace,
+            host,
+            project,
+            gate,
+            tx,
+            rx,
+            cwd: base,
+        }
+    }
+
+    fn context() -> OperationContext {
+        OperationContext::new(
+            CommandActor::new(CommandActorKind::Human).with_id("acp-test"),
+            CommandProvenance::Direct,
+        )
+    }
+
+    async fn board_version(workspace: &WorkspaceHost, project: &ProjectId) -> u64 {
+        workspace
+            .board_service()
+            .snapshot(project)
+            .await
+            .expect("board snapshot")
+            .version()
+            .get()
+    }
+
+    async fn add_note(workspace: &WorkspaceHost, project: &ProjectId, id: &str) -> u64 {
+        let _ = workspace
+            .board_service()
+            .apply_commands(
+                project,
+                &context(),
+                None,
+                vec![BoardCommand::AddItem {
+                    item_id: BoardItemId::new(id),
+                    kind: BoardItemKind::Note {
+                        content: "note".into(),
+                    },
+                    position: BoardItemPosition::new(0, 0),
+                    size: BoardItemSize::new(240, 120),
+                }],
+            )
+            .await
+            .expect("add board item");
+        board_version(workspace, project).await
+    }
+
+    async fn remove_note(workspace: &WorkspaceHost, project: &ProjectId, id: &str) -> u64 {
+        let _ = workspace
+            .board_service()
+            .apply_commands(
+                project,
+                &context(),
+                None,
+                vec![BoardCommand::RemoveItem {
+                    item_id: BoardItemId::new(id),
+                }],
+            )
+            .await
+            .expect("remove board item");
+        board_version(workspace, project).await
+    }
+
+    fn frozen_selection(version: u64, item: &str) -> selection::SelectionTarget {
+        selection::SelectionTarget::new(
+            "default",
+            version,
+            vec![selection::SelectionItem {
+                id: item.to_owned(),
+                kind: "Note".into(),
+                asset_id: None,
+                position: (10, 20),
+                size: (240, 120),
+                summary: "committed note".into(),
+            }],
+        )
+    }
+
+    fn board_write(base_version: u64) -> Value {
+        json!({
+            "toolCall": {
+                "title": "MCP mera/board__add_notes",
+                "rawInput": {
+                    "notes": [{"content": "added by the model"}],
+                    "base_version": base_version,
+                },
+            },
+            "options": [
+                {"kind": "allow_once", "optionId": "allow"},
+                {"kind": "reject_once", "optionId": "reject"},
+            ],
+        })
+    }
+
+    fn write_args(params: &Value) -> Value {
+        params["toolCall"]["rawInput"].clone()
+    }
+
+    fn grant_count(f: &Fixture) -> usize {
+        f.gate.grants.lock().expect("grants").len()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn rejected_board_write_creates_no_grant() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let (outcome, ()) = tokio::join!(
+            f.gate
+                .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params),
+            async {
+                let Event::Approval { decision, .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                decision.send(false).expect("reject");
+            }
+        );
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"selected","optionId":"reject"})
+        );
+        assert_eq!(grant_count(&f), 0);
+        assert!(
+            !f.gate
+                .authorize_tool("board__add_notes", &write_args(&params))
+        );
+        assert_eq!(board_version(&f.workspace, &f.project).await, version);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_while_waiting_for_approval_creates_no_grant() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let (outcome, ()) = tokio::join!(
+            f.gate
+                .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params),
+            async {
+                let Event::Approval { .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                f.gate.stop.cancel();
+            }
+        );
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"cancelled"})
+        );
+        assert_eq!(grant_count(&f), 0);
+        assert_eq!(board_version(&f.workspace, &f.project).await, version);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn project_switch_while_waiting_for_approval_creates_no_grant() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let (outcome, ()) = tokio::join!(
+            f.gate
+                .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params),
+            async {
+                let Event::Approval { decision, .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                f.host.set_active("other");
+                decision.send(true).expect("approve");
+            }
+        );
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"cancelled"})
+        );
+        assert_eq!(grant_count(&f), 0);
+        assert_eq!(board_version(&f.workspace, &f.project).await, version);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deleted_target_before_approval_is_denied_without_prompt_or_grant() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        assert_eq!(
+            remove_note(&f.workspace, &f.project, "note-1").await,
+            version + 1
+        );
+        let params = board_write(version);
+        let outcome = f
+            .gate
+            .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params)
+            .await;
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"cancelled"})
+        );
+        let Event::Notice(NoticeSeverity::Warning, text) = f.rx.try_recv().expect("denial notice")
+        else {
+            panic!("expected a warning notice");
+        };
+        assert_eq!(
+            text,
+            "Denied board write: board write is stale; the board changed after the selection was attached"
+        );
+        // No approval prompt was shown for the stale target.
+        assert!(f.rx.try_recv().is_err());
+        assert_eq!(grant_count(&f), 0);
+        assert!(
+            !f.gate
+                .authorize_tool("board__add_notes", &write_args(&params))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn board_change_after_approval_is_denied_without_grant() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let workspace = Arc::clone(&f.workspace);
+        let project = f.project.clone();
+        let (outcome, ()) = tokio::join!(
+            f.gate
+                .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params),
+            async {
+                let Event::Approval { decision, .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                assert_eq!(
+                    remove_note(&workspace, &project, "note-1").await,
+                    version + 1
+                );
+                decision.send(true).expect("approve");
+            }
+        );
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"cancelled"})
+        );
+        let Event::Notice(NoticeSeverity::Warning, text) = f.rx.try_recv().expect("denial notice")
+        else {
+            panic!("expected a warning notice");
+        };
+        assert_eq!(
+            text,
+            "Denied board write: board write is stale; the board changed after the selection was attached"
+        );
+        assert_eq!(grant_count(&f), 0);
+        assert!(
+            !f.gate
+                .authorize_tool("board__add_notes", &write_args(&params))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approved_matching_board_write_grants_exactly_once() {
+        let mut f = fixture().await;
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let (outcome, ()) = tokio::join!(
+            f.gate
+                .permission(Some(&target), Access::Read, &f.cwd, &[], &f.tx, &params),
+            async {
+                let Event::Approval { decision, .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                decision.send(true).expect("approve");
+            }
+        );
+        assert_eq!(
+            outcome.expect("permission result"),
+            json!({"outcome":"selected","optionId":"allow"})
+        );
+        assert_eq!(grant_count(&f), 1);
+        let args = write_args(&params);
+        assert!(f.gate.authorize_tool("board__add_notes", &args));
+        assert!(!f.gate.authorize_tool("board__add_notes", &args));
+        // The gate only hands out a grant; it never writes the board itself.
+        assert_eq!(board_version(&f.workspace, &f.project).await, version);
+        assert_eq!(grant_count(&f), 0);
     }
 }

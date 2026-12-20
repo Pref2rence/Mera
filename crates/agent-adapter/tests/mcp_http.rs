@@ -589,6 +589,85 @@ async fn rebuilt_workspace_sees_persisted_board_state() {
     harness.stop().await;
 }
 
+/// After an MCP board commit, a disconnect followed by a reopen of the project
+/// from disk must surface the committed note exactly once, with one Agent
+/// activity record and no duplicate on a further reopen/read.
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_then_reopen_keeps_one_committed_note_and_one_agent_activity() {
+    let project = ProjectId::new("default");
+    let (harness, token) = Harness::start(ConnectionScope::Project(project.clone())).await;
+    let client = harness.connect(&token).await;
+
+    let commit = client
+        .call_tool(
+            CallToolRequestParams::new("board__add_notes")
+                .with_arguments(args(json!({ "notes": [{ "content": "Committed once" }] }))),
+        )
+        .await
+        .expect("tools/call board__add_notes");
+    assert_eq!(commit.is_error, Some(false));
+    let committed = commit.structured_content.expect("commit result");
+    assert_eq!(
+        committed["item_ids"].as_array().expect("item ids").len(),
+        1,
+        "one note was committed"
+    );
+    assert_eq!(committed["version"], json!(1));
+
+    // Disconnect, then reopen the project from disk.
+    client.cancel().await.expect("close client");
+    let rebuilt = build_host(&harness.base).await;
+    harness.host.replace_workspace(rebuilt);
+
+    let reopened = harness.connect(&token).await;
+    for attempt in 0..2 {
+        let read = reopened
+            .call_tool(CallToolRequestParams::new("board__read").with_arguments(args(json!({}))))
+            .await
+            .expect("board__read");
+        assert_eq!(read.is_error, Some(false));
+        let snapshot = read.structured_content.expect("snapshot");
+        assert_eq!(
+            note_contents(&snapshot),
+            vec!["Committed once"],
+            "reopen {attempt} sees the committed note exactly once"
+        );
+        assert_eq!(
+            snapshot["version"],
+            json!(1),
+            "the board version reflects the single commit"
+        );
+        let records = activity_records(&harness.host.workspace(), &project).await;
+        assert_eq!(records.len(), 1, "reopen {attempt} wrote no extra activity");
+        assert_eq!(records[0]["actor"]["kind"], json!("Agent"));
+        assert_eq!(records[0]["actor"]["id"], json!(TOKEN_ID));
+    }
+
+    // A second reopen from disk must not duplicate the note or the activity.
+    let rebuilt = build_host(&harness.base).await;
+    harness.host.replace_workspace(rebuilt);
+    let read = reopened
+        .call_tool(CallToolRequestParams::new("board__read").with_arguments(args(json!({}))))
+        .await
+        .expect("board__read after second reopen");
+    assert_eq!(read.is_error, Some(false));
+    let snapshot = read.structured_content.expect("snapshot");
+    assert_eq!(note_contents(&snapshot), vec!["Committed once"]);
+    assert_eq!(snapshot["version"], json!(1));
+    let records = activity_records(&harness.host.workspace(), &project).await;
+    assert_eq!(records.len(), 1, "the Agent record stays single");
+    assert_eq!(records[0]["actor"]["kind"], json!("Agent"));
+    assert_eq!(records[0]["actor"]["id"], json!(TOKEN_ID));
+    assert_eq!(
+        note_contents(&read_board(&harness.board_path("default"))),
+        vec!["Committed once"],
+        "board.json on disk holds one note"
+    );
+
+    reopened.cancel().await.expect("close client");
+    harness.stop().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fixed_project_binding_ignores_the_active_project() {
     let (harness, token) =

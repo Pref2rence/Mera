@@ -216,20 +216,20 @@ pub fn build_palette_entries(
         ),
         (
             ShellRoute::Library,
-            "Go to Library",
+            "Go to Project Assets",
             "Project assets & import",
             None,
         ),
         (
             ShellRoute::Assets,
-            "Go to Assets",
+            "Go to Global Library",
             "Global reusable asset library",
             None,
         ),
         (
             ShellRoute::Collections,
             "Go to Collections",
-            "Manage & place collections",
+            "Group project assets and place them together",
             None,
         ),
         (

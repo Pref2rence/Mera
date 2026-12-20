@@ -153,6 +153,71 @@ impl Viewport {
     }
 }
 
+fn usable_width(width: f32, open: bool) -> f32 {
+    if open {
+        (width - INSPECTOR_WIDTH - 24.).max(0.)
+    } else {
+        width
+    }
+}
+
+fn free_position(
+    size: (i64, i64),
+    items: &[BoardItem],
+    center: (i64, i64),
+    span: (f32, f32),
+) -> (i64, i64) {
+    let (w, h) = size;
+    let (x, y) = (center.0 - w / 2, center.1 - h / 2);
+    let mut fallback = (x, y);
+    let mut least = usize::MAX;
+    for radius in 0i64..=6 {
+        for row in -radius..=radius {
+            for col in -radius..=radius {
+                if row.abs().max(col.abs()) != radius {
+                    continue;
+                }
+                let dx = col * (w + 16);
+                let dy = row * (h + 16);
+                if dx.abs() as f32 > ((span.0 - w as f32) / 2.).max(0.)
+                    || dy.abs() as f32 > ((span.1 - h as f32) / 2.).max(0.)
+                {
+                    continue;
+                }
+                let (a, b) = (x + dx, y + dy);
+                let overlaps = items
+                    .iter()
+                    .filter(|item| {
+                        let p = item.position();
+                        let size = item.size();
+                        a < p.x.saturating_add(size.width as i64)
+                            && a + w > p.x
+                            && b < p.y.saturating_add(size.height as i64)
+                            && b + h > p.y
+                    })
+                    .count();
+                if overlaps == 0 {
+                    return (a, b);
+                }
+                if overlaps < least {
+                    least = overlaps;
+                    fallback = (a, b);
+                }
+            }
+        }
+    }
+    for step in 1..=32 {
+        let pos = (fallback.0 + step * 24, fallback.1 + step * 24);
+        if !items
+            .iter()
+            .any(|i| (i.position().x, i.position().y) == pos)
+        {
+            return pos;
+        }
+    }
+    fallback
+}
+
 fn try_apply_initial_fit(
     pending_initial_fit: &mut bool,
     viewport: &mut Viewport,
@@ -379,7 +444,24 @@ impl BoardCanvasPanel {
     }
 
     pub fn add_note_at_center(&mut self, cx: &mut Context<Self>) {
-        let (cx_w, cy_w) = self.viewport_center_world();
+        let bounds = self.bounds_cell.get();
+        let w = usable_width(bounds.size.width.into(), self.inspector_open);
+        let h = f32::from(bounds.size.height);
+        let (x, y) = free_position(
+            (280, 140),
+            self.store.read(cx).items(),
+            self.viewport_center_world(),
+            (w / self.viewport.zoom, h / self.viewport.zoom),
+        );
+        if w > 1. && h > 1. {
+            let (sx, sy) = self
+                .viewport
+                .world_to_screen(x as f32 + 140., y as f32 + 70.);
+            if sx < 0. || sy < 0. || sx > w || sy > h {
+                self.viewport.offset_x += w / 2. - sx;
+                self.viewport.offset_y += h / 2. - sy;
+            }
+        }
         let (prev_ids, count) = {
             let s = self.store.read(cx);
             let ids: BTreeSet<BoardItemId> =
@@ -388,13 +470,27 @@ impl BoardCanvasPanel {
         };
         self.pending_select_from_ids = Some(prev_ids);
         self.store.update(cx, |store, cx| {
-            store.add_note(cx_w - 140, cy_w - 70, format!("Note #{count}"), cx);
+            store.add_note(x, y, format!("Note #{count}"), cx);
         });
+    }
+
+    pub fn media_center(&self, size: (i64, i64), cx: &gpui_kit::App) -> (i64, i64) {
+        let (w, h) = self.bounds_size();
+        let (x, y) = free_position(
+            size,
+            self.store.read(cx).items(),
+            self.viewport_center_world(),
+            (
+                usable_width(w, self.inspector_open) / self.viewport.zoom,
+                h / self.viewport.zoom,
+            ),
+        );
+        (x + size.0 / 2, y + size.1 / 2)
     }
 
     pub fn viewport_center_world(&self) -> (i64, i64) {
         let b = self.bounds_cell.get();
-        let center_x = f32::from(b.size.width) * 0.5;
+        let center_x = usable_width(b.size.width.into(), self.inspector_open) * 0.5;
         let center_y = f32::from(b.size.height) * 0.5;
         if center_x <= 1.0 || center_y <= 1.0 {
             return (240, 180);
@@ -447,7 +543,7 @@ impl BoardCanvasPanel {
     pub fn fit_to_view(&mut self, cx: &mut Context<Self>) {
         self.pending_initial_fit = false;
         let b = self.bounds_cell.get();
-        let view_w = f32::from(b.size.width);
+        let view_w = usable_width(b.size.width.into(), self.inspector_open);
         let view_h = f32::from(b.size.height);
         let items = self.store.read(cx).items().to_vec();
         self.viewport.fit_items(&items, view_w, view_h);
@@ -472,7 +568,7 @@ impl BoardCanvasPanel {
         }
         self.pending_initial_fit = false;
         let b = self.bounds_cell.get();
-        let view_w = f32::from(b.size.width);
+        let view_w = usable_width(b.size.width.into(), self.inspector_open);
         let view_h = f32::from(b.size.height);
         self.viewport.fit_items(&matched, view_w, view_h);
         let primary = matched.first().map(|item| item.id().clone());
@@ -500,7 +596,7 @@ impl BoardCanvasPanel {
     pub fn zoom_by_step(&mut self, factor: f32, cx: &mut Context<Self>) {
         self.pending_initial_fit = false;
         let b = self.bounds_cell.get();
-        let center_x = f32::from(b.size.width) * 0.5;
+        let center_x = usable_width(b.size.width.into(), self.inspector_open) * 0.5;
         let center_y = f32::from(b.size.height) * 0.5;
         self.viewport.zoom_at(center_x, center_y, factor);
         cx.notify();
@@ -1724,7 +1820,7 @@ fn render_asset_body(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_cached_image(
+pub(crate) fn render_cached_image(
     path: PathBuf,
     image_cache: &Entity<BoundedImageCache>,
     fit: ObjectFit,
@@ -2131,7 +2227,7 @@ impl Render for BoardCanvasPanel {
             &mut self.pending_initial_fit,
             &mut self.viewport,
             &items_snap,
-            view_w,
+            usable_width(view_w, self.inspector_open),
             view_h,
         );
 
@@ -2293,6 +2389,84 @@ mod tests {
     use crate::bridge::{AssetResolution, HostBridge};
     use crate::thumbnails::LruBudgetCache;
 
+    #[test]
+    fn inspector_fit_and_note_placement() {
+        let mut items = vec![];
+        for n in 0..3 {
+            let (x, y) = free_position((280, 140), &items, (0, 0), (340., 600.));
+            assert_eq!(x, -140);
+            assert_eq!(y.abs_diff(-70), if n == 0 { 0 } else { 156 });
+            assert!(items.iter().all(|i| i.position().y != y));
+            items.push(BoardItem::new(
+                BoardItemId::new(format!("note-{n}")),
+                BoardItemKind::Note {
+                    content: String::new(),
+                },
+                BoardItemPosition::new(x, y),
+                BoardItemSize::new(280, 140),
+            ));
+        }
+        assert_ne!(
+            free_position((280, 140), &items, (0, 0), (280., 140.)),
+            (-140, -70)
+        );
+        assert_eq!(usable_width(728., true), 340.);
+        assert_eq!(usable_width(728., false), 728.);
+        let mut vp = Viewport::default();
+        vp.fit_items(&items, 340., 600.);
+        assert_eq!(vp.world_to_screen(0., 0.), (170., 300.));
+    }
+
+    #[test]
+    fn seeded_fit_then_add_undo_redo() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+        let mut board = host.snapshot_blocking().unwrap();
+        let mut vp = Viewport::default();
+        for (width, open) in [(486., false), (726., true), (1126., true), (1126., false)] {
+            let w = usable_width(width, open);
+            vp.fit_items(&board.items, w, 792.);
+            for i in &board.items {
+                let (x, y) = vp.world_to_screen(i.position().x as f32, i.position().y as f32);
+                assert!(
+                    x >= 0.
+                        && y >= 0.
+                        && x + i.size().width as f32 * vp.zoom <= w
+                        && y + i.size().height as f32 * vp.zoom <= 792.
+                );
+            }
+        }
+        let w = usable_width(726., true);
+        vp.fit_items(&board.items, w, 792.);
+        let (x, y) = vp.screen_to_world(w / 2., 396.);
+        for n in 0..3 {
+            let (a, b) = free_position(
+                (280, 140),
+                &board.items,
+                (x.round() as i64, y.round() as i64),
+                (w / vp.zoom, 792. / vp.zoom),
+            );
+            for i in &board.items {
+                let p = i.position();
+                assert!(
+                    a + 280 <= p.x
+                        || b + 140 <= p.y
+                        || a >= p.x + i.size().width as i64
+                        || b >= p.y + i.size().height as i64
+                );
+            }
+            host.add_note(a, b, format!("test-{n}")).unwrap();
+            board = host.snapshot_blocking().unwrap();
+        }
+        assert_eq!(board.items.len(), 5);
+        assert!(host.undo().unwrap());
+        let undo = host.snapshot_blocking().unwrap();
+        assert_eq!(undo.items, board.items[..4]);
+        assert!(host.redo().unwrap());
+        assert_eq!(host.snapshot_blocking().unwrap().items, board.items);
+        host.shutdown();
+    }
+
     fn make_test_png_bytes() -> &'static [u8] {
         &[
             0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
@@ -2301,6 +2475,83 @@ mod tests {
             0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
             0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
         ]
+    }
+
+    #[test]
+    fn project_image_collect_place_reopen_and_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let open = || HostBridge::bootstrap(dir.path().to_owned()).unwrap();
+        let host = open();
+        let a = host.active_project_id();
+        let image = dir.path().join("scene.png");
+        let private = dir.path().join("private.txt");
+        std::fs::write(&image, make_test_png_bytes()).unwrap();
+        std::fs::write(&private, "private").unwrap();
+        let mixed =
+            host.import_project_assets(&a, vec![image.clone(), dir.path().join("missing.png")]);
+        assert!(mixed.is_err(), "{mixed:?}");
+        let actual = host.list_project_assets(&a).unwrap();
+        assert!(actual.iter().all(|i| i.name == "scene.png"));
+        if actual.is_empty() {
+            host.import_project_assets(&a, vec![image]).unwrap();
+        }
+        host.import_project_assets(&a, vec![private]).unwrap();
+        let assets = host.list_project_assets(&a).unwrap();
+        assert_eq!(assets.len(), 2);
+        let item = assets.iter().find(|i| i.name == "scene.png").unwrap();
+        assert!(item.preview.as_ref().unwrap().is_file());
+        let id = host
+            .place_asset_on_board(&a, mera_core::model::AssetId::new(&item.id), 30, 40)
+            .unwrap();
+        assert!(host.undo().unwrap());
+        assert_eq!(host.list_project_assets(&a).unwrap().len(), 2);
+        assert!(host.redo().unwrap());
+        host.collect_asset(&a, &item.id, &item.name).unwrap();
+        let lib = host
+            .list_library_items(Some("scene.png".into()), None)
+            .unwrap();
+        assert_eq!(lib.len(), 1);
+        host.create_project(
+            "second".into(),
+            mera_app_host::dto::ProjectMetadataInputDto {
+                name: "Second".into(),
+                description: String::new(),
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+        host.set_active_project("second").unwrap();
+        let b = host.active_project_id();
+        assert!(host.list_project_assets(&b).unwrap().is_empty());
+        let placed = host
+            .place_library_items_on_board(&b, vec![lib[0].id.as_str().to_owned()], 0, 0, None)
+            .unwrap();
+        assert!(host.undo().unwrap());
+        assert!(host.redo().unwrap());
+        host.shutdown();
+        drop(host);
+        let host = open();
+        for (project, board_id, n) in [(&a, id, 2), (&b, placed, 1)] {
+            host.set_active_project(project.as_str()).unwrap();
+            let assets = host.list_project_assets(project).unwrap();
+            assert_eq!(assets.len(), n);
+            let board = host.snapshot_blocking().unwrap();
+            let card = board.items.iter().find(|i| i.id() == &board_id).unwrap();
+            let BoardItemKind::AssetRef { artifact_id } = card.kind() else {
+                panic!("expected image")
+            };
+            assert!(matches!(
+                host.resolve_asset_blocking(artifact_id.as_str()),
+                AssetResolution::Image { .. }
+            ));
+            assert!(
+                assets
+                    .iter()
+                    .any(|i| i.id == artifact_id.as_str() && i.name == "scene.png")
+            );
+        }
+        host.shutdown();
     }
 
     #[test]

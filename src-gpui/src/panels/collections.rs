@@ -87,6 +87,8 @@ impl CollectionsPanel {
                 this.last_asset_epoch = asset_epoch;
                 this.last_project_epoch = proj_epoch;
                 if project_changed {
+                    this.collections.clear();
+                    this.project_assets.clear();
                     this.selected_asset_ids.clear();
                     this.inspected_id = None;
                     this.inspected_detail = None;
@@ -118,13 +120,15 @@ impl CollectionsPanel {
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         let bridge = Arc::clone(self.store.read(cx).bridge());
+        let project = self.store.read(cx).active_project_id().clone();
+        let epoch = self.store.read(cx).project_epoch();
         let inspected = self.inspected_id.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     let collections = bridge.list_collections()?;
-                    let assets = bridge.list_project_assets()?;
+                    let assets = bridge.list_project_assets(&project)?;
                     let detail = match inspected {
                         Some(ref cid) if collections.iter().any(|c| c.id.as_str() == cid) => {
                             bridge.get_collection(cid).ok()
@@ -136,6 +140,9 @@ impl CollectionsPanel {
                 .await;
 
             _ = this.update(cx, |panel, cx| {
+                if panel.store.read(cx).project_epoch() != epoch {
+                    return;
+                }
                 match result {
                     Ok((collections, assets, detail)) => {
                         panel
@@ -222,7 +229,7 @@ impl CollectionsPanel {
         let Ok(col_id) = CollectionId::try_new(col_id_str) else {
             return;
         };
-        let (x, y) = canvas_place_coords(&self.canvas, cx);
+        let (x, y) = canvas_place_coords(&self.canvas, (300, 200), cx);
         self.store.update(cx, |store, cx| {
             store.place_collection(col_id, x, y, cx);
         });

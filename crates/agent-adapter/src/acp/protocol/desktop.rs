@@ -202,6 +202,7 @@ impl Live {
             input: child.stdin.take().expect("piped stdin"),
             output: BufReader::new(child.stdout.take().expect("piped stdout")),
             gate,
+            selection: None,
             launch,
             tx: tx.clone(),
             secret: token,
@@ -281,9 +282,18 @@ impl Live {
             .map_err(|_| "TARS startup timed out")??;
         }
         let (prompt, attachments) = match action {
-            Action::Prompt(prompt) => (prompt, Vec::new()),
-            Action::PromptWithAttachments { text, attachments } => (text, attachments),
-            _ => return Ok("Ready"),
+            Action::Prompt(prompt) => {
+                client.selection = None;
+                (prompt, Vec::new())
+            }
+            Action::PromptWithAttachments { text, attachments } => {
+                client.selection = SelectionTarget::from_attachments(&attachments)?;
+                (text, attachments)
+            }
+            _ => {
+                client.selection = None;
+                return Ok("Ready");
+            }
         };
         *client.gate.session.lock().map_err(|_| INVALID)? = client.session.clone();
         client.reporter.phase(Phase::Running);

@@ -7,7 +7,8 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::{
-    ActiveTheme as _, Icon, Sizable as _, StyledExt as _, VirtualListScrollHandle, v_virtual_list,
+    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _,
+    VirtualListScrollHandle, v_virtual_list,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -25,6 +26,9 @@ use crate::panels::{
 };
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
+use crate::thumbnails::{
+    BoundedImageCache, DEFAULT_IMAGE_CACHE_MAX_BYTES, DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AssetsViewMode {
@@ -47,6 +51,9 @@ pub struct AssetsPanel {
     last_asset_epoch: u64,
     last_project_epoch: u64,
     loading: bool,
+    busy: bool,
+    request: u64,
+    image_cache: Entity<BoundedImageCache>,
     status_msg: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -79,12 +86,22 @@ impl AssetsPanel {
                 }
             },
         );
-        let store_sub = cx.observe(&store, |this, store, cx| {
+        let store_sub = cx.observe_in(&store, window, |this, store, window, cx| {
             let (asset_epoch, project_epoch) = {
                 let s = store.read(cx);
                 (s.asset_epoch(), s.project_epoch())
             };
             if asset_epoch != this.last_asset_epoch || project_epoch != this.last_project_epoch {
+                if project_epoch != this.last_project_epoch {
+                    this.assets.clear();
+                    this.filter = MediaFilter::All;
+                    this.path_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.search_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                    this.status_msg = None;
+                    this.busy = false;
+                }
                 this.last_asset_epoch = asset_epoch;
                 this.last_project_epoch = project_epoch;
                 this.reload_assets(cx);
@@ -105,6 +122,13 @@ impl AssetsPanel {
             last_asset_epoch: 0,
             last_project_epoch: 0,
             loading: false,
+            busy: false,
+            request: 0,
+            image_cache: BoundedImageCache::new(
+                DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
+                DEFAULT_IMAGE_CACHE_MAX_BYTES,
+                cx,
+            ),
             status_msg: None,
             _subs: vec![search_sub, path_sub, store_sub],
         };
@@ -115,17 +139,24 @@ impl AssetsPanel {
     pub fn reload_assets(&mut self, cx: &mut Context<Self>) {
         let bridge = Arc::clone(self.store.read(cx).bridge());
         self.loading = true;
+        self.request += 1;
+        let request = self.request;
+        let project = self.store.read(cx).active_project_id().clone();
+        let epoch = self.store.read(cx).project_epoch();
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.list_project_assets() })
+                .spawn(async move { bridge.list_project_assets(&project) })
                 .await;
             _ = this.update(cx, |panel, cx| {
+                if request != panel.request || epoch != panel.store.read(cx).project_epoch() {
+                    return;
+                }
                 panel.loading = false;
                 match result {
                     Ok(list) => {
                         panel.assets = list;
-                        panel.status_msg = None;
                     }
                     Err(err) => {
                         panel.status_msg = Some(err.to_string());
@@ -138,38 +169,29 @@ impl AssetsPanel {
     }
 
     fn import_via_picker(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let epoch = self.store.read(cx).project_epoch();
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Import Assets into Project".into()),
         });
-        let bridge = Arc::clone(self.store.read(cx).bridge());
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let count = paths.len();
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.import_project_assets(paths) })
-                .await;
+            let paths = rx.await;
             _ = this.update(cx, |panel, cx| {
-                match result {
-                    Ok(ids) => {
-                        panel.status_msg =
-                            Some(format!("Imported {} of {count} file(s)", ids.len()));
-                        panel
-                            .store
-                            .update(cx, |store, cx| store.notify_assets_changed(cx));
-                        panel.reload_assets(cx);
-                    }
-                    Err(err) => {
-                        panel.status_msg = Some(err.to_string());
-                    }
+                if panel.store.read(cx).project_epoch() != epoch {
+                    return;
+                }
+                panel.busy = false;
+                match paths {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => panel.import(paths, cx),
+                    Ok(Err(e)) => panel.status_msg = Some(e.to_string()),
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -177,34 +199,73 @@ impl AssetsPanel {
         .detach();
     }
 
-    fn import_from_path_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let raw = self.path_input.read(cx).value().to_string();
-        let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
-        if trimmed.is_empty() {
+    fn import_from_path_input(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.path_input.read(cx).value();
+        let path = raw.trim().trim_matches('"').trim_matches('\'');
+        if !path.is_empty() {
+            self.import(vec![PathBuf::from(path)], cx);
+        }
+    }
+
+    fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let count = paths.len();
+        self.run_action(
+            format!("Importing {count} file(s)…"),
+            move |bridge, project| {
+                let ids = bridge.import_project_assets(project, paths)?;
+                Ok(format!("Import complete · {} asset(s)", ids.len()))
+            },
+            cx,
+        );
+    }
+
+    fn collect(&mut self, id: String, name: String, cx: &mut Context<Self>) {
+        self.run_action(
+            "Adding to global library…".into(),
+            move |bridge, project| {
+                bridge.collect_asset(project, &id, &name)?;
+                Ok(format!("Added {name} to the global library"))
+            },
+            cx,
+        );
+    }
+
+    fn run_action(
+        &mut self,
+        message: String,
+        action: impl FnOnce(
+            &crate::bridge::HostBridge,
+            &mera_core::model::ProjectId,
+        ) -> Result<String, mera_app_host::AppHostError>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy {
             return;
         }
-        let path = PathBuf::from(trimmed);
-        let bridge = Arc::clone(self.store.read(cx).bridge());
-        self.path_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        let store = self.store.read(cx);
+        let bridge = Arc::clone(store.bridge());
+        let project = store.active_project_id().clone();
+        let epoch = store.project_epoch();
+        self.busy = true;
+        self.status_msg = Some(message);
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.import_project_assets(vec![path]) })
+                .spawn(async move { action(&bridge, &project) })
                 .await;
             _ = this.update(cx, |panel, cx| {
-                match result {
-                    Ok(ids) => {
-                        panel.status_msg = Some(format!("Imported {} asset", ids.len()));
-                        panel
-                            .store
-                            .update(cx, |store, cx| store.notify_assets_changed(cx));
-                        panel.reload_assets(cx);
-                    }
-                    Err(err) => {
-                        panel.status_msg = Some(err.to_string());
-                    }
+                if panel.store.read(cx).project_epoch() != epoch {
+                    return;
                 }
+                panel.busy = false;
+                panel.status_msg =
+                    Some(result.unwrap_or_else(|e| format!("Operation failed · {e}")));
+                panel
+                    .store
+                    .update(cx, |store, cx| store.notify_assets_changed(cx));
                 cx.notify();
             });
         })
@@ -237,7 +298,7 @@ impl AssetsPanel {
         let Ok(asset_id) = AssetId::try_new(asset_id_str) else {
             return;
         };
-        let (x, y) = canvas_place_coords(&self.canvas, cx);
+        let (x, y) = canvas_place_coords(&self.canvas, (260, 220), cx);
         self.store.update(cx, |store, cx| {
             store.place_asset(asset_id, x, y, cx);
         });
@@ -288,6 +349,11 @@ impl Render for AssetsPanel {
             .flex_col()
             .gap_4()
             .text_color(palette.fg)
+            .child(div().text_xs().text_color(palette.fg2).child(format!(
+                "Project assets · {} of {} · Add to Library to reuse in other projects",
+                filtered.len(),
+                total
+            )))
             // Top horizontal toolbar
             .child(
                 div()
@@ -402,6 +468,7 @@ impl Render for AssetsPanel {
                                     .rounded(px(9999.))
                                     .icon(Icon::new(IconName::Upload))
                                     .label("Import Files")
+                                    .disabled(self.busy)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.import_via_picker(cx);
                                     })),
@@ -449,6 +516,7 @@ impl Render for AssetsPanel {
                                 .small()
                                 .secondary()
                                 .label("Import Path")
+                                .disabled(self.busy)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.import_from_path_input(window, cx);
                                 })),
@@ -525,6 +593,20 @@ impl Render for AssetsPanel {
 }
 
 impl AssetsPanel {
+    fn collect_button(
+        &self,
+        asset: &ProjectAssetItem,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let name = asset.name.clone();
+        let id = asset.id.clone();
+        Button::new(SharedString::from(format!("collect-{id}")))
+            .xsmall()
+            .ghost()
+            .label("Add to Library")
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, _, cx| this.collect(id.clone(), name.clone(), cx)))
+    }
     fn render_grid(
         &self,
         filtered: Vec<ProjectAssetItem>,
@@ -577,23 +659,22 @@ impl AssetsPanel {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .child(
-                                        div()
-                                            .w(px(44.))
-                                            .h(px(44.))
-                                            .rounded(px(10.))
-                                            .bg(palette.surface)
-                                            .border_1()
-                                            .border_color(palette.hair)
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_color(palette.fg2)
-                                            .child(
-                                                Icon::new(media_icon_for_type(&asset.media_type))
-                                                    .size(px(20.)),
-                                            ),
-                                    )
+                                    .child(if let Some(path) = asset.preview.clone() {
+                                        crate::canvas::render_cached_image(
+                                            path,
+                                            &self.image_cache,
+                                            gpui_kit::ObjectFit::Contain,
+                                            asset.name.clone(),
+                                            palette.tile,
+                                            palette.fg3,
+                                            false,
+                                            12.,
+                                        )
+                                    } else {
+                                        Icon::new(media_icon_for_type(&asset.media_type))
+                                            .size(px(24.))
+                                            .into_any_element()
+                                    })
                                     .child(div().absolute().top(px(8.)).right(px(8.)).child(
                                         render_pill(
                                             media_label.clone(),
@@ -630,6 +711,7 @@ impl AssetsPanel {
                                                     .text_color(palette.fg3)
                                                     .child(format_bytes(asset.size)),
                                             )
+                                            .child(self.collect_button(&asset, cx))
                                             .child(
                                                 Button::new(SharedString::from(format!(
                                                     "asset-grid-place-{}",
@@ -684,12 +766,12 @@ impl AssetsPanel {
                     .text_xs()
                     .text_color(palette.fg2)
                     .child(div().flex_1().min_w_0().child("Name"))
-                    .child(div().w(px(140.)).flex_shrink_0().child("Type"))
-                    .child(div().w(px(100.)).flex_shrink_0().child("Size"))
-                    .child(div().w(px(140.)).flex_shrink_0().child("Origin"))
+                    .child(div().w(px(96.)).flex_shrink_0().child("Type"))
+                    .child(div().w(px(72.)).flex_shrink_0().child("Size"))
+                    .child(div().w(px(96.)).flex_shrink_0().child("Origin"))
                     .child(
                         div()
-                            .w(px(140.))
+                            .w(px(172.))
                             .flex_shrink_0()
                             .text_right()
                             .child("Actions"),
@@ -762,7 +844,7 @@ impl AssetsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(140.))
+                                                    .w(px(96.))
                                                     .flex_shrink_0()
                                                     .truncate()
                                                     .text_xs()
@@ -771,7 +853,7 @@ impl AssetsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(100.))
+                                                    .w(px(72.))
                                                     .flex_shrink_0()
                                                     .truncate()
                                                     .text_xs()
@@ -780,7 +862,7 @@ impl AssetsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(140.))
+                                                    .w(px(96.))
                                                     .flex_shrink_0()
                                                     .truncate()
                                                     .text_xs()
@@ -789,11 +871,12 @@ impl AssetsPanel {
                                             )
                                             .child(
                                                 div()
-                                                    .w(px(140.))
+                                                    .w(px(172.))
                                                     .flex_shrink_0()
                                                     .flex()
                                                     .items_center()
                                                     .justify_end()
+                                                    .child(this.collect_button(&asset, cx))
                                                     .child(
                                                         Button::new(SharedString::from(format!(
                                                             "asset-place-{}",
@@ -803,7 +886,7 @@ impl AssetsPanel {
                                                         .secondary()
                                                         .rounded(px(9999.))
                                                         .icon(Icon::new(IconName::Plus))
-                                                        .label("Place on Canvas")
+                                                        .label("Place")
                                                         .on_click(
                                                             this.store_place_listener(
                                                                 id_for_place,

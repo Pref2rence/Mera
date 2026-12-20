@@ -62,6 +62,9 @@ impl Render for DragItemPreview {
     }
 }
 
+pub struct AssetPlaced(pub BoardItemId, pub u64);
+impl gpui_kit::EventEmitter<AssetPlaced> for BoardStore {}
+
 /// Reactive GPUI entity mirroring the active project, project list, and board snapshot from [`HostBridge`].
 pub struct BoardStore {
     bridge: Arc<HostBridge>,
@@ -196,9 +199,10 @@ impl BoardStore {
 
                 let snapshot = if need_reload {
                     let b = Arc::clone(&bridge_for_task);
+                    let project = ProjectId::new(active_id_str.clone());
                     Some(
                         cx.background_executor()
-                            .spawn(async move { b.snapshot_blocking() })
+                            .spawn(async move { b.snapshot_for(project) })
                             .await,
                     )
                 } else {
@@ -234,9 +238,14 @@ impl BoardStore {
                     if script_changed {
                         store.scripts_epoch = store.scripts_epoch.saturating_add(1);
                     }
-                    if let Some(res) = snapshot {
+                    if let Some(res) = snapshot
+                        && store.active_project_id.as_str() == active_id_str
+                    {
                         match res {
-                            Ok(data) => store.apply_snapshot(data, false),
+                            Ok(data) if data.version >= store.version => {
+                                store.apply_snapshot(data, false)
+                            }
+                            Ok(_) => {}
                             Err(err) => store.last_error = Some(err.to_string()),
                         }
                     }
@@ -702,7 +711,11 @@ impl BoardStore {
     }
 
     pub fn update_note(&mut self, id: BoardItemId, content: String, cx: &mut Context<Self>) {
-        self.dispatch_bg(cx, move |bridge| bridge.update_note(id, content));
+        let project = self.active_project_id.clone();
+        let version = self.version;
+        self.dispatch_bg(cx, move |bridge| {
+            bridge.update_note(&project, version, id, content)
+        });
     }
 
     pub fn remove_selected(&mut self, cx: &mut Context<Self>) {
@@ -726,8 +739,8 @@ impl BoardStore {
     }
 
     pub fn place_asset(&mut self, asset_id: AssetId, x: i64, y: i64, cx: &mut Context<Self>) {
-        self.dispatch_bg(cx, move |bridge| {
-            bridge.place_asset_on_board(asset_id, x, y)
+        self.place_media(cx, move |bridge, project| {
+            bridge.place_asset_on_board(project, asset_id, x, y)
         });
     }
 
@@ -739,19 +752,43 @@ impl BoardStore {
         name: Option<String>,
         cx: &mut Context<Self>,
     ) {
+        self.place_media(cx, move |bridge, project| {
+            bridge.place_library_items_on_board(project, item_ids, x, y, name)
+        });
+    }
+
+    fn place_media(
+        &self,
+        cx: &mut Context<Self>,
+        op: impl FnOnce(&HostBridge, &ProjectId) -> Result<BoardItemId, mera_app_host::AppHostError>
+        + Send
+        + 'static,
+    ) {
         let bridge = Arc::clone(&self.bridge);
+        let project = self.active_project_id.clone();
+        let epoch = self.project_epoch;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.place_library_items_on_board(item_ids, x, y, name) })
+                .spawn(async move {
+                    let id = op(&bridge, &project)?;
+                    bridge.snapshot_for(project).map(|snapshot| (id, snapshot))
+                })
                 .await;
             _ = this.update(cx, |store, cx| {
+                if store.project_epoch != epoch {
+                    return;
+                }
                 match result {
-                    Ok(_) => {
-                        store.asset_epoch = store.asset_epoch.saturating_add(1);
+                    Ok((id, snapshot)) => {
+                        if snapshot.version >= store.version {
+                            store.apply_snapshot(snapshot, false);
+                        }
                         store.collection_epoch = store.collection_epoch.saturating_add(1);
-                        store.storage_epoch = store.storage_epoch.saturating_add(1);
-                        store.last_error = None;
+                        store.notify_assets_changed(cx);
+                        if store.items.iter().any(|i| i.id() == &id) {
+                            cx.emit(AssetPlaced(id, epoch));
+                        }
                     }
                     Err(err) => {
                         store.last_error = Some(err.to_string());

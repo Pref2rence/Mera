@@ -31,8 +31,8 @@ impl ShellRoute {
     pub fn label(self) -> &'static str {
         match self {
             Self::Canvas => "Canvas",
-            Self::Library => "Library",
-            Self::Assets => "Assets",
+            Self::Library => "Project Assets",
+            Self::Assets => "Global Library",
             Self::Collections => "Collections",
             Self::Mods => "Mods",
             Self::Scripts => "Scripts",

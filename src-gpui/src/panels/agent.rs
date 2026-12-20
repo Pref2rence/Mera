@@ -27,9 +27,10 @@ use gpui_kit::{
 };
 use mera_agent_adapter::acp::{
     Access, Action, Activity, Conversation, ElicitationResponse, Event, MAX_ATTACHMENTS_PER_PROMPT,
-    MAX_IMAGE_BYTES, NoticeSeverity, Phase, PromptAttachment, RuntimeSnapshot, SessionControls,
-    TimelineItem, encode_image_attachment,
+    MAX_IMAGE_BYTES, NoticeSeverity, Phase, PromptAttachment, RuntimeSnapshot, SelectionItem,
+    SelectionTarget, SessionControls, TimelineItem, encode_image_attachment,
 };
+use mera_core::board::{BoardItem, BoardItemKind};
 use mera_core::model::{BoardItemId, HistoryEntryId};
 use mera_core::project::WorkspaceFolder;
 use std::path::Path;
@@ -47,10 +48,76 @@ impl gpui_kit::EventEmitter<LocateBoardItems> for AgentPanel {}
 pub struct PinReplyToCanvas(pub String);
 impl gpui_kit::EventEmitter<PinReplyToCanvas> for AgentPanel {}
 
+struct PendingApproval {
+    id: u64,
+    preview: String,
+    decision: oneshot::Sender<bool>,
+}
+
+#[derive(Default)]
+struct ApprovalSlot {
+    next_id: u64,
+    current: Option<PendingApproval>,
+}
+
+impl ApprovalSlot {
+    fn offer(&mut self, preview: String, decision: oneshot::Sender<bool>) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        if let Some(old) = self.current.take() {
+            let _ = old.decision.send(false);
+        }
+        let id = self.next_id;
+        self.current = Some(PendingApproval {
+            id,
+            preview,
+            decision,
+        });
+        id
+    }
+
+    fn decide(&mut self, id: u64, allow: bool) -> bool {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|pending| pending.id == id)
+        {
+            if let Some(pending) = self.current.take() {
+                let _ = pending.decision.send(allow);
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel(&mut self) -> bool {
+        match self.current.take() {
+            Some(pending) => {
+                let _ = pending.decision.send(false);
+                true
+            }
+            None => false,
+        }
+    }
+
+    fn clear(&mut self) -> bool {
+        self.cancel()
+    }
+
+    fn pending(&self) -> Option<&PendingApproval> {
+        self.current.as_ref()
+    }
+
+    fn is_pending(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
 pub struct AgentPanel {
     jobs: tasks::Drawer,
     activity: Activity,
     model: String,
+    model_ready: bool,
     store: Entity<BoardStore>,
     input: Entity<TextareaState>,
     input_focused: bool,
@@ -78,7 +145,9 @@ pub struct AgentPanel {
     snapshot: Option<String>,
     session: Option<SessionControls>,
     scroll: ScrollHandle,
-    approval: Option<(String, oneshot::Sender<bool>)>,
+    approval: ApprovalSlot,
+    selection_target: Option<SelectionTarget>,
+    turn_cancelled: bool,
     elicitation: Option<PendingElicitation>,
     cancel_agent: Option<tokio::sync::mpsc::Sender<String>>,
     pending_new_session: bool,
@@ -155,7 +224,9 @@ impl AgentPanel {
                 this.attachments.clear();
                 this.attach_selection = false;
                 this.status = "Ready".into();
-                this.approval = None;
+                this.approval.clear();
+                this.selection_target = None;
+                this.turn_cancelled = false;
                 this.cancel_agent = None;
                 this.pending_new_session = false;
                 if let Some(mut form) = this.elicitation.take() {
@@ -191,10 +262,12 @@ impl AgentPanel {
             }
         })
         .detach();
+        let (model, model_ready) = Self::model_status(&store, cx);
         let mut panel = Self {
             jobs: Default::default(),
             activity,
-            model: Self::model_label(&store, cx),
+            model,
+            model_ready,
             selected: None,
             folders: Vec::new(),
             loading: false,
@@ -222,7 +295,9 @@ impl AgentPanel {
             snapshot: None,
             session: None,
             scroll: ScrollHandle::new(),
-            approval: None,
+            approval: ApprovalSlot::default(),
+            selection_target: None,
+            turn_cancelled: false,
             elicitation: None,
             cancel_agent: None,
             pending_new_session: false,
@@ -289,13 +364,13 @@ impl AgentPanel {
         }
     }
 
-    fn model_label(store: &Entity<BoardStore>, cx: &Context<Self>) -> String {
-        mera_agent_adapter::acp::Settings::desktop(
-            store.read(cx).bridge().app_data_dir().to_owned(),
+    fn model_status(store: &Entity<BoardStore>, cx: &Context<Self>) -> (String, bool) {
+        model_display(
+            mera_agent_adapter::acp::Settings::desktop(
+                store.read(cx).bridge().app_data_dir().to_owned(),
+            )
+            .and_then(|s| s.current()),
         )
-        .and_then(|s| s.current())
-        .map(|(_, m)| m.model)
-        .unwrap_or_else(|_| "Set up a model".into())
     }
 
     pub fn check_connection(
@@ -356,10 +431,11 @@ impl AgentPanel {
     }
 
     pub fn settings_saved(&mut self, cx: &mut Context<Self>) {
-        let next_model = Self::model_label(&self.store, cx);
-        let notice = (next_model != self.model && !self.timeline.items.is_empty())
+        let (next_model, ready) = Self::model_status(&self.store, cx);
+        let notice = (ready && next_model != self.model && !self.timeline.items.is_empty())
             .then(|| format!("Switched model to {next_model}"));
         self.model = next_model;
+        self.model_ready = ready;
         self.changed_scope(notice, cx);
     }
 
@@ -541,33 +617,13 @@ impl AgentPanel {
         .detach();
     }
 
-    fn build_selection_attachment(&self, cx: &Context<Self>) -> Option<PromptAttachment> {
+    fn build_selection_target(&self, cx: &Context<Self>) -> Option<SelectionTarget> {
         let store = self.store.read(cx);
-        let items = store.selected_items();
-        if items.is_empty() {
-            return None;
-        }
-        let mut lines = Vec::with_capacity(items.len() + 1);
-        lines.push(format!("Selected canvas items ({}):", items.len()));
-        for item in items.into_iter().take(24) {
-            let preview: String = crate::state::note_preview(item).chars().take(120).collect();
-            let pos = item.position();
-            let size = item.size();
-            lines.push(format!(
-                "- id={} pos=({}, {}) size=({}x{}) {}",
-                item.id().as_str(),
-                pos.x,
-                pos.y,
-                size.width,
-                size.height,
-                preview.replace('\n', " ")
-            ));
-        }
-        Some(PromptAttachment::TextResource {
-            uri: "mera://board/selection".into(),
-            text: lines.join("\n"),
-            mime_type: Some("text/plain".into()),
-        })
+        build_selection_target(
+            store.active_project_id().as_str(),
+            store.version(),
+            &store.selected_items(),
+        )
     }
 
     fn attach_files(&mut self, cx: &mut Context<Self>) {
@@ -642,10 +698,22 @@ impl AgentPanel {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prompt = self.input.read(cx).value().to_string();
         let mut attachments = self.attachments.clone();
-        if self.attach_selection
-            && let Some(sel) = self.build_selection_attachment(cx)
-        {
-            attachments.push(sel);
+        let target = if self.attach_selection {
+            self.build_selection_target(cx)
+        } else {
+            None
+        };
+        let (frozen_target, selection_attachment) =
+            match freeze_selection_attachment(self.attach_selection, target) {
+                Ok(frozen) => frozen,
+                Err(message) => {
+                    self.status = message.into();
+                    cx.notify();
+                    return;
+                }
+            };
+        if let Some(selection) = selection_attachment {
+            attachments.push(selection);
         }
         if self.running || self.loading || (prompt.trim().is_empty() && attachments.is_empty()) {
             return;
@@ -661,7 +729,7 @@ impl AgentPanel {
         if self.surface == PersistedAgentSurface::Collapsed {
             cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
         }
-        self.request(action, cx);
+        self.request_with_selection(action, frozen_target, cx);
         if self.running {
             self.input.update(cx, |i, cx| i.set_value("", window, cx));
             self.attachments.clear();
@@ -670,9 +738,20 @@ impl AgentPanel {
     }
 
     fn request(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.request_with_selection(action, None, cx);
+    }
+
+    fn request_with_selection(
+        &mut self,
+        action: Action,
+        selection_target: Option<SelectionTarget>,
+        cx: &mut Context<Self>,
+    ) {
         if self.running || self.loading {
             return;
         }
+        self.selection_target = None;
+        self.turn_cancelled = false;
         let configuring = matches!(action, Action::Configure { .. });
         let background_rename = matches!(action, Action::Rename { .. });
         let deleting = matches!(action, Action::Delete { .. });
@@ -710,6 +789,7 @@ impl AgentPanel {
         self.cancel_agent = turn.agent_cancel_sender();
         self.scroll.scroll_to_bottom();
         self.running = true;
+        self.selection_target = selection_target;
         self.prompts = None;
         if !deleting {
             self.picker = false;
@@ -792,17 +872,29 @@ impl AgentPanel {
                             Event::ToolUpdate(ev) => panel.timeline.push_tool(ev),
                             Event::Delegation(ev) => panel.timeline.push_delegation(ev),
                             Event::Approval { preview, decision } => {
-                                panel.status = "Approval required".into();
-                                panel.approval = Some((preview, decision));
-                                if panel.surface == PersistedAgentSurface::Collapsed {
-                                    cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                if panel.turn_cancelled || !panel.running {
+                                    let _ = decision.send(false);
+                                } else {
+                                    panel.approval.offer(preview, decision);
+                                    panel.status = "Approval required".into();
+                                    if panel.surface == PersistedAgentSurface::Collapsed {
+                                        cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                    }
                                 }
                             }
                             Event::Elicitation { form, decision } => {
-                                panel.status = "Input required".into();
-                                panel.elicitation = Some(PendingElicitation::new(form, decision));
-                                if panel.surface == PersistedAgentSurface::Collapsed {
-                                    cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                if panel.turn_cancelled || !panel.running {
+                                    let _ = decision.send(ElicitationResponse::Cancel);
+                                } else {
+                                    if let Some(mut old) = panel.elicitation.take() {
+                                        old.send(ElicitationResponse::Cancel);
+                                    }
+                                    panel.status = "Input required".into();
+                                    panel.elicitation =
+                                        Some(PendingElicitation::new(form, decision));
+                                    if panel.surface == PersistedAgentSurface::Collapsed {
+                                        cx.emit(AgentSurfaceRequest(PersistedAgentSurface::Dock));
+                                    }
                                 }
                             }
                             Event::Finished(result) => {
@@ -821,7 +913,9 @@ impl AgentPanel {
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
                                 panel.cancel_agent = None;
-                                panel.approval = None;
+                                panel.approval.clear();
+                                panel.selection_target = None;
+                                panel.turn_cancelled = false;
                                 if let Some(mut form) = panel.elicitation.take() {
                                     form.send(ElicitationResponse::Cancel);
                                 }
@@ -846,12 +940,23 @@ impl AgentPanel {
         .detach();
     }
 
-    fn decide(&mut self, allow: bool, cx: &mut Context<Self>) {
-        if let Some((_, tx)) = self.approval.take() {
-            let _ = tx.send(allow);
+    fn decide(&mut self, approval: u64, allow: bool, cx: &mut Context<Self>) {
+        if self.approval.decide(approval, allow) {
             self.status = "Working…".into();
             cx.notify();
         }
+    }
+
+    fn cancel_turn(&mut self, cx: &mut Context<Self>) {
+        self.store.read(cx).bridge().stop_agent();
+        self.turn_cancelled = true;
+        self.approval.cancel();
+        self.selection_target = None;
+        if let Some(mut form) = self.elicitation.take() {
+            form.send(ElicitationResponse::Cancel);
+        }
+        self.status = "Stopping…".into();
+        cx.notify();
     }
 
     fn submit_elicitation(&mut self, cx: &mut Context<Self>) {
@@ -2097,7 +2202,7 @@ impl AgentPanel {
                 let has_content = !self.input.read(cx).value().trim().is_empty()
                     || !self.attachments.is_empty()
                     || (self.attach_selection && selection_count > 0);
-                let model_unconfigured = self.model == "Set up a model";
+                let model_unconfigured = !self.model_ready;
 
                 let att_chips: Vec<_> = self
                     .attachments
@@ -2304,12 +2409,13 @@ impl AgentPanel {
                                             div()
                                                 .id("tars-model-link")
                                                 .ml_1p5()
+                                                .max_w(px(260.))
                                                 .truncate()
                                                 .cursor_pointer()
                                                 .text_size(px(FONT_SIZE_CAPTION))
-                                                .text_color(p.fg3)
+                                                .text_color(p.warn)
                                                 .hover(|s| s.text_color(p.fg))
-                                                .child("Set up model")
+                                                .child(self.model.clone())
                                                 .on_click(cx.listener(|_, _, _, cx| {
                                                     cx.emit(OpenAgentSettings);
                                                 })),
@@ -2384,14 +2490,7 @@ impl AgentPanel {
                                                 .items_center()
                                                 .justify_center()
                                                 .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.store.read(cx).bridge().stop_agent();
-                                                    this.approval = None;
-                                                    if let Some(mut form) = this.elicitation.take()
-                                                    {
-                                                        form.send(ElicitationResponse::Cancel);
-                                                    }
-                                                    this.status = "Stopping…".into();
-                                                    cx.notify();
+                                                    this.cancel_turn(cx);
                                                 }))
                                                 .child(Icon::new(IconName::Square).size(px(11.))),
                                         )
@@ -2507,9 +2606,7 @@ impl AgentPanel {
                         .items_center()
                         .justify_center()
                         .on_click(cx.listener(|panel, _, _, cx| {
-                            panel.store.read(cx).bridge().stop_agent();
-                            panel.status = "Stopping…".into();
-                            cx.notify();
+                            panel.cancel_turn(cx);
                         }))
                         .child(Icon::new(IconName::Square).size(px(10.))),
                 )
@@ -2549,7 +2646,7 @@ impl Render for AgentPanel {
             return self.render_minibar(&p, cx).into_any_element();
         }
         let empty = self.timeline.items.is_empty();
-        let hero_empty = empty && self.approval.is_none() && self.elicitation.is_none();
+        let hero_empty = empty && !self.approval.is_pending() && self.elicitation.is_none();
         let show_status = !matches!(self.status.as_str(), "Ready" | "Working…");
         let mut timeline_elements = Vec::with_capacity(self.timeline.items.len());
         for (ix, item) in self.timeline.items.iter().enumerate() {
@@ -2702,7 +2799,9 @@ impl Render for AgentPanel {
                 col.child(self.render_menu_drawer(&p, cx))
             })
             .child(body)
-            .when_some(self.approval.as_ref(), |el, (preview, _)| {
+            .when_some(self.approval.pending(), |el, pending| {
+                let approval_id = pending.id;
+                let preview = pending.preview.clone();
                 let mono = cx.theme().mono_font_family.clone();
                 el.child(
                     div()
@@ -2717,6 +2816,17 @@ impl Render for AgentPanel {
                         .bg(p.agent_soft)
                         .border_1()
                         .border_color(p.agent_line)
+                        .when_some(self.selection_target.as_ref(), |card, target| {
+                            card.child(
+                                div()
+                                    .id("tars-approval-target")
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_xs()
+                                    .text_color(p.fg2)
+                                    .child(target.label()),
+                            )
+                        })
                         .child(
                             div()
                                 .id("tars-preview")
@@ -2743,8 +2853,8 @@ impl Render for AgentPanel {
                                 .justify_end()
                                 .gap_1p5()
                                 .child(Button::new("tars-reject").small().label("Reject").on_click(
-                                    cx.listener(|this, _, _, cx| {
-                                        this.decide(false, cx);
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.decide(approval_id, false, cx);
                                     }),
                                 ))
                                 .child(
@@ -2752,8 +2862,8 @@ impl Render for AgentPanel {
                                         .small()
                                         .primary()
                                         .label("Allow once")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.decide(true, cx);
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.decide(approval_id, true, cx);
                                         })),
                                 ),
                         ),
@@ -2765,6 +2875,73 @@ impl Render for AgentPanel {
             })
             .child(self.render_composer(&p, cx))
             .into_any_element()
+    }
+}
+
+fn selection_item(item: &BoardItem) -> SelectionItem {
+    let summary = match item.kind() {
+        BoardItemKind::Note { content } => content
+            .replace(['\r', '\n'], " ")
+            .chars()
+            .take(120)
+            .collect(),
+        BoardItemKind::AssetRef { artifact_id } => format!("asset {}", artifact_id.as_str()),
+        BoardItemKind::WorkflowRef { workflow_id } => format!("workflow {}", workflow_id.as_str()),
+        BoardItemKind::RunRef { run_id } => format!("run {}", run_id.as_str()),
+        BoardItemKind::Collection { collection_id } => {
+            format!("collection {}", collection_id.as_str())
+        }
+    };
+    let asset_id = match item.kind() {
+        BoardItemKind::AssetRef { artifact_id } => Some(artifact_id.as_str().to_owned()),
+        _ => None,
+    };
+    let pos = item.position();
+    let size = item.size();
+    SelectionItem {
+        id: item.id().as_str().to_owned(),
+        kind: item.kind().label().to_owned(),
+        asset_id,
+        position: (pos.x, pos.y),
+        size: (size.width, size.height),
+        summary,
+    }
+}
+
+fn build_selection_target(
+    project: &str,
+    version: u64,
+    items: &[&BoardItem],
+) -> Option<SelectionTarget> {
+    if items.is_empty() {
+        return None;
+    }
+    let selected = items
+        .iter()
+        .take(24)
+        .map(|item| selection_item(item))
+        .collect();
+    Some(SelectionTarget::new(project, version, selected))
+}
+
+fn freeze_selection_attachment(
+    attach_selection: bool,
+    target: Option<SelectionTarget>,
+) -> Result<(Option<SelectionTarget>, Option<PromptAttachment>), &'static str> {
+    if !attach_selection {
+        return Ok((None, None));
+    }
+    let target = target.ok_or("Selection disappeared. Select canvas items and send again.")?;
+    let attachment = target.attachment();
+    Ok((Some(target), Some(attachment)))
+}
+
+fn model_display(
+    result: Result<(std::path::PathBuf, mera_agent_adapter::acp::ModelFields), &'static str>,
+) -> (String, bool) {
+    match result {
+        Ok((_, model)) => (model.model, true),
+        Err(reason) => (reason.to_owned(), false),
     }
 }
 
@@ -2856,7 +3033,90 @@ fn is_safe_external_url(url: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::is_safe_external_url;
+    use super::*;
+
+    #[test]
+    fn stale_approval_button_cannot_approve_a_replacement_approval() {
+        let mut slot = ApprovalSlot::default();
+        let (first_tx, mut first_rx) = oneshot::channel();
+        let first = slot.offer("first preview".into(), first_tx);
+        assert_eq!(slot.pending().map(|p| p.id), Some(first));
+
+        let (second_tx, mut second_rx) = oneshot::channel();
+        let second = slot.offer("second preview".into(), second_tx);
+        assert_ne!(first, second);
+        assert!(matches!(first_rx.try_recv(), Ok(false)));
+
+        assert!(
+            !slot.decide(first, true),
+            "old button callback must be ignored"
+        );
+        assert!(
+            second_rx.try_recv().is_err(),
+            "new approval must stay pending"
+        );
+        assert_eq!(slot.pending().map(|p| p.id), Some(second));
+        assert!(
+            slot.pending()
+                .is_some_and(|p| p.preview == "second preview")
+        );
+
+        assert!(slot.decide(second, false));
+        assert!(matches!(second_rx.try_recv(), Ok(false)));
+        assert!(
+            !slot.decide(second, true),
+            "duplicate callback must be ignored"
+        );
+        assert!(slot.pending().is_none());
+    }
+
+    #[test]
+    fn cancel_clear_and_approval_reply_fire_the_original_decision_once() {
+        let mut slot = ApprovalSlot::default();
+        let (tx, mut rx) = oneshot::channel();
+        let id = slot.offer("approve me".into(), tx);
+        assert!(slot.decide(id, true));
+        assert!(matches!(rx.try_recv(), Ok(true)));
+        assert!(!slot.decide(id, true));
+        assert!(!slot.cancel());
+
+        let (tx, mut rx) = oneshot::channel();
+        let id = slot.offer("cancel me".into(), tx);
+        assert!(slot.cancel());
+        assert!(matches!(rx.try_recv(), Ok(false)));
+        assert!(!slot.decide(id, true));
+
+        let (tx, mut rx) = oneshot::channel();
+        let id = slot.offer("clear me".into(), tx);
+        assert!(slot.clear());
+        assert!(matches!(rx.try_recv(), Ok(false)));
+        assert!(!slot.decide(id, false));
+        assert!(!slot.clear());
+    }
+
+    #[test]
+    fn model_display_surfaces_configured_name_or_unavailable_reason() {
+        use mera_agent_adapter::acp::ModelFields;
+        let fields = ModelFields {
+            provider: "openai-chat".into(),
+            model: "fixture".into(),
+            context_window: Some(32_000),
+            auto_compact: true,
+            endpoint: "http://127.0.0.1:1/model".into(),
+        };
+        let (label, ready) = model_display(Ok((std::path::PathBuf::from("/tmp/tars"), fields)));
+        assert_eq!(label, "fixture");
+        assert!(ready);
+        for reason in [
+            "Open Settings → TARS Model to configure TARS",
+            "Missing TARS API key",
+            "Home directory unavailable",
+        ] {
+            let (label, ready) = model_display(Err(reason));
+            assert_eq!(label, reason);
+            assert!(!ready);
+        }
+    }
 
     #[test]
     fn markdown_link_filter_allows_only_http_schemes() {
@@ -2867,5 +3127,103 @@ mod tests {
         assert!(!is_safe_external_url("ssh://host"));
         assert!(!is_safe_external_url("https://"));
         assert!(!is_safe_external_url("/relative/path"));
+    }
+
+    #[test]
+    fn reopened_project_timeline_shows_the_committed_result_once() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = mera_core::model::ProjectId::new("project-a");
+        let mut timeline = TimelineState::default();
+        timeline.push_user("Add a storyboard note".into());
+        timeline.push_tool(mera_agent_adapter::acp::ToolEvent {
+            id: "call-1".into(),
+            title: Some("board__add_notes".into()),
+            kind: Some("edit".into()),
+            status: Some("completed".into()),
+            path: None,
+            detail: Some("1 note".into()),
+            diff: None,
+        });
+        timeline.push_text("Committed one note.".into());
+        let mut stored = ProjectTimeline::default();
+        stored.topic_id();
+        stored.active_items = timeline.items.clone();
+        assert!(store::save_timeline(temp.path(), &project, &stored));
+
+        for _ in 0..2 {
+            let loaded = store::load_timeline(temp.path(), &project);
+            let mut reopened = TimelineState::default();
+            reopened.load(loaded.active_items.clone());
+            reopened.load(loaded.active_items);
+            assert_eq!(reopened.items.len(), timeline.items.len());
+            assert_eq!(
+                reopened
+                    .items
+                    .iter()
+                    .filter(|item| matches!(item, TimelineItem::Tool { id, .. } if id == "call-1"))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                reopened
+                    .items
+                    .iter()
+                    .filter(|item| matches!(
+                        item,
+                        TimelineItem::Assistant { text } if text == "Committed one note."
+                    ))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn selection_target_freezes_committed_items_and_stops_when_selection_disappears() {
+        let asset = BoardItem::new(
+            BoardItemId::new("item-image"),
+            BoardItemKind::AssetRef {
+                artifact_id: mera_core::model::ArtifactId::new("art/img-1"),
+            },
+            mera_core::board::BoardItemPosition::new(10, 20),
+            mera_core::board::BoardItemSize::new(320, 180),
+        );
+        let note = BoardItem::new(
+            BoardItemId::new("item-note"),
+            BoardItemKind::Note {
+                content: "committed note text\nsecond line".into(),
+            },
+            mera_core::board::BoardItemPosition::new(0, 0),
+            mera_core::board::BoardItemSize::new(240, 120),
+        );
+        let items = [&asset, &note];
+        let target = build_selection_target("project-a", 4, &items).expect("selection");
+        assert_eq!(target.project, "project-a");
+        assert_eq!(target.board, "board-project-a");
+        assert_eq!(target.version, 4);
+        assert_eq!(target.items.len(), 2);
+        assert_eq!(target.items[0].asset_id.as_deref(), Some("art/img-1"));
+        assert_eq!(target.items[1].asset_id, None);
+        let text = target.text();
+        assert!(text.contains("project=project-a"));
+        assert!(text.contains("board=board-project-a"));
+        assert!(text.contains("version=4"));
+        assert!(text.contains("pass base_version=4 explicitly"));
+        assert!(text.contains("asset=art/img-1"));
+        assert!(text.contains("unsaved drafts excluded"));
+        assert_eq!(build_selection_target("project-a", 4, &[]), None);
+        assert_eq!(
+            freeze_selection_attachment(true, None).unwrap_err(),
+            "Selection disappeared. Select canvas items and send again."
+        );
+        assert_eq!(
+            freeze_selection_attachment(false, None).unwrap(),
+            (None, None)
+        );
+        let (frozen, attachment) = freeze_selection_attachment(true, Some(target.clone())).unwrap();
+        assert_eq!(frozen, Some(target.clone()));
+        assert!(attachment.is_some());
+        assert!(target.label().contains("board-project-a"));
+        assert!(target.label().contains("asset art/img-1"));
     }
 }

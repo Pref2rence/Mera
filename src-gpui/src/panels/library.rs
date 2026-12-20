@@ -230,7 +230,15 @@ impl LibraryPanel {
         if item_ids.is_empty() {
             return;
         }
-        let (x, y) = canvas_place_coords(&self.canvas, cx);
+        let (x, y) = canvas_place_coords(
+            &self.canvas,
+            if item_ids.len() == 1 {
+                (240, 160)
+            } else {
+                (300, 200)
+            },
+            cx,
+        );
         self.store.update(cx, |store, cx| {
             store.place_library_items(item_ids, x, y, None, cx);
         });
@@ -308,6 +316,12 @@ impl Render for LibraryPanel {
             .flex_col()
             .gap_4()
             .text_color(palette.fg)
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(palette.fg2)
+                    .child("Shared across projects · Placing an item adds a copy to this project"),
+            )
             // Top horizontal toolbar row
             .child(
                 div()

@@ -297,8 +297,10 @@ impl HostBridge {
             .block_on(self.host.set_active_project(project_id))
     }
 
-    pub fn list_project_assets(&self) -> Result<Vec<ProjectAssetItem>, AppHostError> {
-        let project_id = self.host.active_project_id();
+    pub fn list_project_assets(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<ProjectAssetItem>, AppHostError> {
         let result = self.runtime.block_on(self.host.op_invoke(
             project_id.as_str(),
             "asset.list".to_owned(),
@@ -310,10 +312,26 @@ impl HostBridge {
             .and_then(serde_json::Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let store = AssetStore::new(
+            self.host
+                .workspace_arc()
+                .config()
+                .paths()
+                .project_dir(project_id.as_str()),
+        );
+        let mut previews: std::collections::HashMap<_, _> = self
+            .runtime
+            .block_on(store.list())
+            .map_err(|d| AppHostError::Diagnostic(Box::new(d)))?
+            .into_iter()
+            .filter(|r| r.media_type.starts_with("image/"))
+            .map(|r| (r.id.as_str().to_owned(), store.content_path(&r.hash)))
+            .collect();
         Ok(assets
             .into_iter()
             .filter_map(|val| {
                 Some(ProjectAssetItem {
+                    preview: previews.remove(val.get("id")?.as_str()?),
                     id: val.get("id")?.as_str()?.to_owned(),
                     name: val.get("name")?.as_str()?.to_owned(),
                     media_type: val
@@ -336,11 +354,15 @@ impl HostBridge {
             .collect())
     }
 
-    pub fn import_project_assets(&self, paths: Vec<PathBuf>) -> Result<Vec<String>, AppHostError> {
+    pub fn import_project_assets(
+        &self,
+        project_id: &ProjectId,
+        paths: Vec<PathBuf>,
+    ) -> Result<Vec<String>, AppHostError> {
         if paths.is_empty() {
             return Ok(Vec::new());
         }
-        let project_id = self.host.active_project_id();
+
         let path_strings: Vec<String> = paths
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -363,13 +385,15 @@ impl HostBridge {
 
     pub fn place_asset_on_board(
         &self,
+        project_id: &ProjectId,
         asset_id: AssetId,
         x: i64,
         y: i64,
-    ) -> Result<(), AppHostError> {
+    ) -> Result<BoardItemId, AppHostError> {
+        let id = self.next_item_id("asset");
         let size = BoardItemSize::new(260, 220);
         let cmd = BoardCommand::AddItem {
-            item_id: self.next_item_id("asset"),
+            item_id: id.clone(),
             kind: BoardItemKind::AssetRef {
                 artifact_id: ArtifactId::new(asset_id.as_str()),
             },
@@ -379,7 +403,28 @@ impl HostBridge {
             ),
             size,
         };
-        self.apply_commands_blocking(vec![cmd])
+        self.runtime
+            .block_on(self.host.workspace_arc().board_service().apply_commands(
+                project_id,
+                &Self::human_context(),
+                None,
+                vec![cmd],
+            ))?;
+        Ok(id)
+    }
+
+    pub fn collect_asset(
+        &self,
+        project: &ProjectId,
+        id: &str,
+        name: &str,
+    ) -> Result<(), AppHostError> {
+        self.runtime.block_on(self.host.op_invoke(
+            project.as_str(),
+            "library.collect".into(),
+            serde_json::json!({"items":[{"asset":id,"name":name}]}),
+        ))?;
+        Ok(())
     }
 
     pub fn list_library_items(
@@ -418,18 +463,19 @@ impl HostBridge {
 
     pub fn place_library_items_on_board(
         &self,
+        project_id: &ProjectId,
         library_items: Vec<String>,
         x: i64,
         y: i64,
         name: Option<String>,
-    ) -> Result<serde_json::Value, AppHostError> {
+    ) -> Result<BoardItemId, AppHostError> {
         if library_items.is_empty() {
             return Err(bridge_error(
                 "EMPTY_LIBRARY_SELECTION",
                 "Select at least one library item to place.",
             ));
         }
-        let project_id = self.host.active_project_id();
+
         let mut input = serde_json::json!({
             "library_items": library_items,
             "position": { "x": x, "y": y },
@@ -442,7 +488,15 @@ impl HostBridge {
             "library.place".to_owned(),
             input,
         ))?;
-        Ok(result.output)
+        result.output["board_item_id"]
+            .as_str()
+            .and_then(|id| BoardItemId::try_new(id).ok())
+            .ok_or_else(|| {
+                bridge_error(
+                    "INVALID_PLACEMENT",
+                    "Missing board item after library placement",
+                )
+            })
     }
 
     #[allow(dead_code)]
@@ -837,7 +891,10 @@ impl HostBridge {
     }
 
     pub fn snapshot_blocking(&self) -> Result<BoardSnapshotData, AppHostError> {
-        let project_id = self.host.active_project_id();
+        self.snapshot_for(self.host.active_project_id())
+    }
+
+    pub fn snapshot_for(&self, project_id: ProjectId) -> Result<BoardSnapshotData, AppHostError> {
         let workspace = self.host.workspace_arc();
         let (doc, (can_undo, can_redo)) = self.runtime.block_on(async {
             let doc = workspace.board_service().snapshot(&project_id).await?;
@@ -891,9 +948,23 @@ impl HostBridge {
         self.apply_commands_blocking(commands)
     }
 
-    pub fn update_note(&self, item_id: BoardItemId, content: String) -> Result<(), AppHostError> {
+    /// Bind delayed writes to the project and snapshot displayed at submission.
+    pub fn update_note(
+        &self,
+        project: &ProjectId,
+        version: u64,
+        item_id: BoardItemId,
+        content: String,
+    ) -> Result<(), AppHostError> {
         let cmd = BoardCommand::UpdateNote { item_id, content };
-        self.apply_commands_blocking(vec![cmd])
+        self.runtime
+            .block_on(self.host.workspace_arc().board_service().apply_commands(
+                project,
+                &Self::human_context(),
+                Some(mera_core::model::DocumentVersion::new(version)),
+                vec![cmd],
+            ))?;
+        Ok(())
     }
 
     #[allow(dead_code)]
@@ -1187,6 +1258,7 @@ pub fn slugify_project_id(name: &str, existing: &[ProjectDto]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectAssetItem {
+    pub preview: Option<PathBuf>,
     pub id: String,
     pub name: String,
     pub media_type: String,
@@ -1287,6 +1359,30 @@ mod tests {
     use super::*;
     use mera_agent_adapter::{AgentAdapter, ConnectionRegistry, HostContext};
     use mera_core::event::Event;
+
+    #[test]
+    fn note_rejects_stale_and_deleted_targets_and_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let open = || HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+        let bridge = open();
+        let project = bridge.active_project_id();
+        let before = bridge.snapshot_blocking().unwrap();
+        let id = before.items[0].id().clone();
+        let save = |v, text: &str| bridge.update_note(&project, v, id.clone(), text.to_owned());
+        save(before.version, "雨夜分镜").unwrap();
+        assert!(save(before.version, "stale").is_err());
+        let after = bridge.snapshot_blocking().unwrap();
+        bridge.remove_item(id.clone()).unwrap();
+        assert!(save(after.version, "deleted").is_err());
+        assert!(bridge.undo().unwrap());
+        bridge.shutdown();
+        drop(bridge);
+        let reopened = open();
+        let board = reopened.snapshot_blocking().unwrap();
+        let note = board.items.iter().find(|i| i.id() == &id).unwrap();
+        assert_eq!(crate::state::note_preview(note), "雨夜分镜");
+        reopened.shutdown();
+    }
 
     #[test]
     fn bridge_roundtrip_event_and_undo_redo() {
@@ -1551,6 +1647,46 @@ mod tests {
     }
 
     #[test]
+    fn delayed_import_and_placement_target_the_initiating_project() {
+        let temp = tempfile::tempdir().unwrap();
+        let host = HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+        let source = host.active_project_id();
+        let path = temp.path().join("delayed.txt");
+        std::fs::write(&path, b"private brief").unwrap();
+        host.create_project(
+            "other".into(),
+            ProjectMetadataInputDto {
+                name: "Other".into(),
+                description: String::new(),
+                created_at: None,
+                updated_at: None,
+            },
+        )
+        .unwrap();
+        host.set_active_project("other").unwrap();
+        let current = host.active_project_id();
+        let ids = host.import_project_assets(&source, vec![path]).unwrap();
+        let placed = host
+            .place_asset_on_board(&source, AssetId::new(&ids[0]), 120, 240)
+            .unwrap();
+        assert_eq!(host.active_project_id(), current);
+        assert!(host.list_project_assets(&current).unwrap().is_empty());
+        assert!(host.snapshot_blocking().unwrap().items.is_empty());
+        assert_eq!(
+            host.list_project_assets(&source).unwrap()[0].name,
+            "delayed.txt"
+        );
+        assert!(
+            host.snapshot_for(source)
+                .unwrap()
+                .items
+                .iter()
+                .any(|i| i.id() == &placed)
+        );
+        host.shutdown();
+    }
+
+    #[test]
     fn bridge_asset_import_and_library_add_list_place_onto_board() {
         let temp = tempfile::tempdir().expect("tempdir");
         let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
@@ -1560,18 +1696,20 @@ mod tests {
 
         // Project asset import -> list -> place on board.
         let imported_ids = bridge
-            .import_project_assets(vec![sample_txt.clone()])
+            .import_project_assets(&bridge.active_project_id(), vec![sample_txt.clone()])
             .expect("import project asset");
         assert_eq!(imported_ids.len(), 1);
 
-        let project_assets = bridge.list_project_assets().expect("list project assets");
+        let project_assets = bridge
+            .list_project_assets(&bridge.active_project_id())
+            .expect("list project assets");
         assert_eq!(project_assets.len(), 1);
         assert_eq!(project_assets[0].id, imported_ids[0]);
         assert_eq!(project_assets[0].name, "brief.txt");
 
         let asset_id = AssetId::try_new(&imported_ids[0]).expect("valid asset id");
         bridge
-            .place_asset_on_board(asset_id, 320, 240)
+            .place_asset_on_board(&bridge.active_project_id(), asset_id, 320, 240)
             .expect("place project asset");
         let after_asset_place = bridge.snapshot_blocking().expect("board after asset place");
         assert!(after_asset_place.items.iter().any(|item| matches!(
@@ -1595,12 +1733,15 @@ mod tests {
         assert_eq!(listed[0].id.as_str(), lib_item_id);
 
         let place_output = bridge
-            .place_library_items_on_board(vec![lib_item_id], 500, 300, None)
+            .place_library_items_on_board(
+                &bridge.active_project_id(),
+                vec![lib_item_id],
+                500,
+                300,
+                None,
+            )
             .expect("place library item");
-        let placed_board_id = place_output
-            .get("board_item_id")
-            .and_then(|v| v.as_str())
-            .expect("board_item_id");
+        let placed_board_id = place_output.as_str();
         let after_lib_place = bridge
             .snapshot_blocking()
             .expect("board after library place");
@@ -1625,7 +1766,7 @@ mod tests {
         std::fs::write(&img_b, b"asset b").expect("write b");
 
         let imported = bridge
-            .import_project_assets(vec![img_a, img_b])
+            .import_project_assets(&bridge.active_project_id(), vec![img_a, img_b])
             .expect("import assets");
         assert_eq!(imported.len(), 2);
 

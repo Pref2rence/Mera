@@ -21,6 +21,8 @@ pub use prompt::{
     MAX_ATTACHMENTS_PER_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_PROMPT, PromptAttachment,
     detect_image_mime, encode_image_attachment,
 };
+mod selection;
+pub use selection::{SelectionItem, SelectionTarget};
 mod protocol;
 pub use protocol::Desktop;
 mod runtime;
