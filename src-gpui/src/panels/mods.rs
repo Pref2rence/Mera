@@ -20,9 +20,9 @@ use mera_app_host::dto::{
 };
 use mera_app_host::mod_manager::UvSource;
 
-use crate::panels::{render_pill, render_status_banner};
+use crate::panels::{render_page_header, render_pill, render_refresh_pill, render_status_banner};
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
+use crate::theme::{MeraPalette, RADIUS_FULL, RADIUS_LG, RADIUS_SM, RADIUS_XS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ModsTab {
@@ -685,60 +685,36 @@ impl Render for ModsPanel {
                         .flex_col()
                         .gap_5()
                         // Top page header
-                        .child(
+                        .child(render_page_header(
+                            "Mods",
+                            None,
+                            "Manage installed extensions, inspect local packages, and configure trusted sources.",
                             div()
                                 .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap_4()
+                                .items_center()
+                                .gap_2()
                                 .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xl()
-                                                .font_semibold()
-                                                .text_color(palette.fg)
-                                                .child("Mods"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.fg2)
-                                                .child("Manage installed extensions, inspect local packages, and configure trusted sources."),
-                                        ),
+                                    Button::new("mods-open-dir-btn")
+                                        .small()
+                                        .secondary()
+                                        .rounded(px(RADIUS_FULL))
+                                        .icon(Icon::new(IconName::FolderOpen))
+                                        .label("Mods Dir")
+                                        .tooltip("Ensure and open Mods directory")
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_mods_dir(cx);
+                                        })),
                                 )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap_2()
-                                        .child(
-                                            Button::new("mods-open-dir-btn")
-                                                .small()
-                                                .secondary()
-                                                .icon(Icon::new(IconName::FolderOpen))
-                                                .label("Mods Dir")
-                                                .tooltip("Ensure and open Mods directory")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.open_mods_dir(cx);
-                                                })),
-                                        )
-                                        .child(
-                                            Button::new("mods-refresh-btn")
-                                                .small()
-                                                .ghost()
-                                                .icon(Icon::new(IconName::RefreshCw))
-                                                .label("Refresh")
-                                                .tooltip("Refresh mods, sources, and runtime")
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.reload_all(cx);
-                                                })),
-                                        ),
-                                ),
-                        )
+                                .child(render_refresh_pill(
+                                    "mods-refresh-btn",
+                                    "Refresh mods, sources, and runtime",
+                                    cx.listener(|this, _, _, cx| {
+                                        this.reload_all(cx);
+                                    }),
+                                ))
+                                .into_any_element(),
+                            &palette,
+                        ))
                         // Segmented tab bar + summary count
                         .child(
                             div()
@@ -753,7 +729,7 @@ impl Render for ModsPanel {
                                         .rounded(px(RADIUS_SM))
                                         .border_1()
                                         .border_color(palette.hair)
-                                        .bg(palette.surface)
+                                        .bg(palette.tile)
                                         .flex()
                                         .items_center()
                                         .gap_1()
@@ -768,7 +744,7 @@ impl Render for ModsPanel {
                                                 .text_xs()
                                                 .font_medium()
                                                 .when(selected, |el| {
-                                                    el.bg(palette.tile)
+                                                    el.bg(palette.surface)
                                                         .text_color(palette.fg)
                                                         .shadow_xs()
                                                 })
@@ -834,7 +810,6 @@ impl ModsPanel {
                         .border_1()
                         .border_color(palette.hair)
                         .bg(palette.surface)
-                        .shadow_xs()
                         .text_xs()
                         .text_color(palette.fg2)
                         .child("Loading mods…"),
@@ -848,7 +823,6 @@ impl ModsPanel {
                         .border_1()
                         .border_color(palette.hair)
                         .bg(palette.surface)
-                        .shadow_xs()
                         .flex()
                         .items_center()
                         .justify_between()
@@ -890,7 +864,6 @@ impl ModsPanel {
                     .border_1()
                     .border_color(palette.hair)
                     .bg(palette.surface)
-                    .shadow_xs()
                     .flex()
                     .flex_col()
                     .gap_4()
@@ -1046,7 +1019,6 @@ impl ModsPanel {
                         .border_1()
                         .border_color(palette.accent_line)
                         .bg(palette.surface)
-                        .shadow_xs()
                         .flex()
                         .flex_col()
                         .gap_4()
@@ -1322,7 +1294,6 @@ impl ModsPanel {
             .border_1()
             .border_color(palette.hair)
             .bg(palette.surface)
-            .shadow_xs()
             .overflow_hidden()
             .flex()
             .flex_col()
@@ -1750,7 +1721,6 @@ impl ModsPanel {
             .border_1()
             .border_color(palette.hair)
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .flex_col()
             .gap_3()
@@ -1948,7 +1918,6 @@ impl ModsPanel {
             .border_1()
             .border_color(palette.hair)
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .flex_col()
             .gap_3()

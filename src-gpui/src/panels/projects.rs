@@ -11,9 +11,11 @@ use gpui_kit::{
 };
 use mera_app_host::dto::ProjectDto;
 
-use crate::panels::WhenBg as _;
+use crate::panels::{WhenBg as _, styled_input_box};
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_SM, RADIUS_XS};
+use crate::theme::{
+    FONT_SIZE_CAPTION, FONT_SIZE_UI, MeraPalette, RADIUS_FULL, RADIUS_LG, RADIUS_MD, RADIUS_XS,
+};
 
 /// Left dock panel for creating, renaming, deleting, and switching projects.
 pub struct ProjectsPanel {
@@ -140,10 +142,10 @@ impl Render for ProjectsPanel {
             .text_color(palette.fg)
             .child(
                 div()
-                    .p_2p5()
-                    .rounded(px(RADIUS_SM))
+                    .p_3()
+                    .rounded(px(RADIUS_LG))
                     .border_1()
-                    .border_color(palette.hair_strong)
+                    .border_color(palette.hair)
                     .bg(palette.surface)
                     .flex()
                     .flex_col()
@@ -153,18 +155,33 @@ impl Render for ProjectsPanel {
                             .flex()
                             .items_center()
                             .gap_1p5()
-                            .text_xs()
-                            .font_semibold()
+                            .text_size(px(FONT_SIZE_UI))
+                            .font_medium()
                             .child(Icon::new(IconName::FolderPlus).size(px(14.)))
                             .child("New Project"),
                     )
-                    .child(Input::new(&self.new_name_input))
-                    .child(Input::new(&self.new_desc_input))
+                    .child(styled_input_box(
+                        &palette,
+                        Input::new(&self.new_name_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .small(),
+                    ))
+                    .child(styled_input_box(
+                        &palette,
+                        Input::new(&self.new_desc_input)
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .small(),
+                    ))
                     .child(
                         div().flex().justify_end().child(
                             Button::new("proj-create-btn")
                                 .small()
                                 .primary()
+                                .rounded(px(RADIUS_FULL))
                                 .icon(Icon::new(IconName::Plus))
                                 .label("Create & Switch")
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -187,11 +204,12 @@ impl Render for ProjectsPanel {
             })
             .child(
                 div()
-                    .text_xs()
-                    .text_color(palette.fg2)
+                    .text_size(px(FONT_SIZE_CAPTION))
+                    .font_medium()
+                    .text_color(palette.fg3)
                     .border_b_1()
-                    .border_color(palette.hair_strong)
-                    .pb_1()
+                    .border_color(palette.hair)
+                    .pb_1p5()
                     .child(format!("Workspace Projects ({})", projects.len())),
             )
             .child(
@@ -212,10 +230,10 @@ impl Render for ProjectsPanel {
                         if is_editing {
                             return div()
                                 .id(SharedString::from(format!("proj-edit-{}", project.id)))
-                                .p_2()
-                                .rounded(px(RADIUS_SM))
+                                .p_3()
+                                .rounded(px(RADIUS_MD))
                                 .border_1()
-                                .border_color(palette.accent)
+                                .border_color(palette.accent_line)
                                 .bg(palette.surface)
                                 .flex()
                                 .flex_col()
@@ -226,8 +244,22 @@ impl Render for ProjectsPanel {
                                         .text_color(palette.fg2)
                                         .child(format!("Editing `{}`", project.id)),
                                 )
-                                .child(Input::new(&self.edit_name_input))
-                                .child(Input::new(&self.edit_desc_input))
+                                .child(styled_input_box(
+                                    &palette,
+                                    Input::new(&self.edit_name_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .small(),
+                                ))
+                                .child(styled_input_box(
+                                    &palette,
+                                    Input::new(&self.edit_desc_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .small(),
+                                ))
                                 .child(
                                     div()
                                         .flex()
@@ -269,13 +301,13 @@ impl Render for ProjectsPanel {
 
                         div()
                             .id(SharedString::from(format!("proj-row-{}", project.id)))
-                            .p_2()
-                            .rounded(px(RADIUS_SM))
+                            .p_3()
+                            .rounded(px(RADIUS_MD))
                             .border_1()
                             .border_color(if is_active {
                                 palette.accent_line
                             } else {
-                                palette.hair_strong
+                                palette.hair
                             })
                             .when_bg(is_active, palette.accent_tint)
                             .when(!is_active, |el| el.bg(palette.surface))
@@ -315,20 +347,21 @@ impl Render for ProjectsPanel {
                                                 div()
                                                     .flex_1()
                                                     .truncate()
-                                                    .text_xs()
-                                                    .font_semibold()
+                                                    .text_size(px(FONT_SIZE_UI))
+                                                    .font_medium()
                                                     .child(project.name.clone()),
                                             ),
                                     )
                                     .when(is_active, |el| {
                                         el.child(
                                             div()
-                                                .px_1p5()
+                                                .px_2()
                                                 .py(px(1.))
-                                                .rounded(px(4.))
-                                                .bg(palette.accent)
-                                                .text_color(palette.on_accent)
+                                                .rounded(px(RADIUS_FULL))
+                                                .bg(palette.accent_tint)
+                                                .text_color(palette.accent)
                                                 .text_xs()
+                                                .font_medium()
                                                 .child("Active"),
                                         )
                                     }),

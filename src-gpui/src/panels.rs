@@ -35,7 +35,11 @@ use gpui_kit::{
 };
 
 use crate::canvas::BoardCanvasPanel;
-use crate::theme::{MeraPalette, RADIUS_XS};
+use crate::theme::{
+    FONT_SIZE_CAPTION, FONT_SIZE_HEADLINE_LG, FONT_SIZE_UI, MeraPalette, RADIUS_FULL, RADIUS_LG,
+    RADIUS_SM, RADIUS_XS,
+};
+use gpui_kit::AnyElement;
 
 pub(crate) trait WhenBg: Sized {
     fn when_bg(self, cond: bool, color: Hsla) -> Self;
@@ -114,12 +118,135 @@ pub(crate) fn render_pill(label: impl Into<SharedString>, fg: Hsla, bg: Hsla) ->
     div()
         .px_2()
         .py(px(2.))
-        .rounded(px(9999.))
+        .rounded(px(RADIUS_FULL))
         .bg(bg)
         .text_xs()
         .font_medium()
         .text_color(fg)
         .child(label.into())
+}
+
+/// Editorial page header matching Settings: 24px semibold title, optional badge,
+/// muted 13px subtitle, and right-aligned action controls.
+pub(crate) fn render_page_header(
+    title: &'static str,
+    badge: Option<AnyElement>,
+    subtitle: &'static str,
+    trailing: AnyElement,
+    palette: &MeraPalette,
+) -> impl IntoElement {
+    div()
+        .flex()
+        .items_start()
+        .justify_between()
+        .gap_4()
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2p5()
+                        .child(
+                            div()
+                                .text_size(px(FONT_SIZE_HEADLINE_LG))
+                                .font_semibold()
+                                .text_color(palette.fg)
+                                .child(title),
+                        )
+                        .when_some(badge, |row, el| row.child(el)),
+                )
+                .child(
+                    div()
+                        .text_size(px(FONT_SIZE_UI))
+                        .text_color(palette.fg2)
+                        .child(subtitle),
+                ),
+        )
+        .child(div().flex_shrink_0().pt_1().child(trailing))
+}
+
+/// Consistent bordered pill button for page-level refresh actions.
+pub(crate) fn render_refresh_pill(
+    id: &'static str,
+    tooltip: &'static str,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    Button::new(id)
+        .small()
+        .secondary()
+        .rounded(px(RADIUS_FULL))
+        .icon(Icon::new(IconName::RefreshCw))
+        .label("Refresh")
+        .tooltip(tooltip)
+        .on_click(on_click)
+}
+
+/// Bordered white surface card for centered empty states on editorial pages.
+pub(crate) fn render_empty_card(
+    icon: IconName,
+    title: &'static str,
+    description: &'static str,
+    palette: &MeraPalette,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .px_6()
+        .py_8()
+        .rounded(px(RADIUS_LG))
+        .border_1()
+        .border_color(palette.hair)
+        .bg(palette.surface)
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(40.))
+                .h(px(40.))
+                .rounded(px(RADIUS_LG))
+                .bg(palette.tile)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(palette.fg3)
+                .child(Icon::new(icon).size(px(18.))),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_SIZE_UI))
+                .font_medium()
+                .text_color(palette.fg)
+                .child(title),
+        )
+        .child(
+            div()
+                .text_size(px(FONT_SIZE_CAPTION))
+                .text_color(palette.fg3)
+                .child(description),
+        )
+}
+
+/// Quiet hairline-bordered input wrapper matching Settings text fields.
+pub(crate) fn styled_input_box(palette: &MeraPalette, input: impl IntoElement) -> impl IntoElement {
+    div()
+        .w_full()
+        .h(px(34.))
+        .px_2p5()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(palette.hair_strong)
+        .bg(palette.ground)
+        .flex()
+        .items_center()
+        .child(div().flex_1().min_w_0().child(input))
 }
 
 pub(crate) fn render_filter_pill(

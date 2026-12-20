@@ -18,9 +18,14 @@ use mera_core::model::CollectionId;
 
 use crate::bridge::{CollectionDetail, ProjectAssetItem};
 use crate::canvas::BoardCanvasPanel;
-use crate::panels::{WhenBg as _, canvas_place_coords, render_pill, render_status_banner};
+use crate::panels::{
+    WhenBg as _, canvas_place_coords, render_empty_card, render_page_header, render_pill,
+    render_refresh_pill, render_status_banner, styled_input_box,
+};
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
+use crate::theme::{
+    FONT_SIZE_BODY_SM, FONT_SIZE_CAPTION, MeraPalette, RADIUS_FULL, RADIUS_LG, RADIUS_SM, RADIUS_XS,
+};
 
 /// Full-page panel for creating, inspecting, and placing Collections onto the Board.
 pub struct CollectionsPanel {
@@ -266,43 +271,20 @@ impl Render for CollectionsPanel {
                         .flex_col()
                         .gap_5()
                         // Page header
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .text_xl()
-                                                .font_semibold()
-                                                .text_color(palette.fg)
-                                                .child("Collections"),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.fg2)
-                                                .child("Group project assets into multi-slot collections, inspect slots, and place them onto the canvas."),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("col-refresh-btn")
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .label("Refresh")
-                                        .tooltip("Refresh collections")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reload(cx);
-                                        })),
-                                ),
-                        )
+                        .child(render_page_header(
+                            "Collections",
+                            None,
+                            "Group project assets into multi-slot collections, inspect slots, and place them onto the canvas.",
+                            render_refresh_pill(
+                                "col-refresh-btn",
+                                "Refresh collections",
+                                cx.listener(|this, _, _, cx| {
+                                    this.reload(cx);
+                                }),
+                            )
+                            .into_any_element(),
+                            &palette,
+                        ))
                         // Status banner
                         .when_some(self.status_msg.clone(), |el, msg| {
                             el.child(render_status_banner(
@@ -376,22 +358,20 @@ impl Render for CollectionsPanel {
                                                 ),
                                         )
                                         .when(filtered.is_empty(), |el| {
-                                            el.child(
-                                                div()
-                                                    .p_5()
-                                                    .rounded(px(RADIUS_LG))
-                                                    .border_1()
-                                                    .border_color(palette.hair)
-                                                    .bg(palette.surface)
-                                                    .shadow_xs()
-                                                    .text_xs()
-                                                    .text_color(palette.fg2)
-                                                    .child(if total_count == 0 {
-                                                        "No collections in this project yet. Create one using the form on the right."
-                                                    } else {
-                                                        "No collections match your filter."
-                                                    }),
-                                            )
+                                            el.child(render_empty_card(
+                                                IconName::Layers,
+                                                if total_count == 0 {
+                                                    "No collections yet"
+                                                } else {
+                                                    "No matching collections"
+                                                },
+                                                if total_count == 0 {
+                                                    "Create a collection using the form on the right."
+                                                } else {
+                                                    "Try clearing your search filter."
+                                                },
+                                                &palette,
+                                            ))
                                         })
                                         .children(filtered.into_iter().map(|col| {
                                             let cid = col.id.as_str().to_owned();
@@ -422,7 +402,6 @@ impl Render for CollectionsPanel {
                                                 })
                                                 .when_bg(is_inspected, palette.accent_tint)
                                                 .when(!is_inspected, |d| d.bg(palette.surface))
-                                                .shadow_xs()
                                                 .flex()
                                                 .flex_col()
                                                 .gap_3()
@@ -625,7 +604,6 @@ impl Render for CollectionsPanel {
                                         .border_1()
                                         .border_color(palette.hair)
                                         .bg(palette.surface)
-                                        .shadow_xs()
                                         .flex()
                                         .flex_col()
                                         .gap_3()
@@ -639,17 +617,19 @@ impl Render for CollectionsPanel {
                                                         .flex()
                                                         .items_center()
                                                         .gap_1p5()
-                                                        .text_sm()
+                                                        .text_size(px(FONT_SIZE_BODY_SM))
                                                         .font_semibold()
+                                                        .text_color(palette.fg)
                                                         .child(
                                                             Icon::new(IconName::Layers)
-                                                                .size(px(15.)),
+                                                                .size(px(15.))
+                                                                .text_color(palette.fg2),
                                                         )
                                                         .child("Create Collection"),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_xs()
+                                                        .text_size(px(FONT_SIZE_CAPTION))
                                                         .text_color(palette.fg3)
                                                         .child(format!(
                                                             "{} picked",
@@ -657,7 +637,14 @@ impl Render for CollectionsPanel {
                                                         )),
                                                 ),
                                         )
-                                        .child(Input::new(&self.name_input))
+                                        .child(styled_input_box(
+                                            &palette,
+                                            Input::new(&self.name_input)
+                                                .appearance(false)
+                                                .bordered(false)
+                                                .focus_bordered(false)
+                                                .small(),
+                                        ))
                                         .when(!self.project_assets.is_empty(), |el| {
                                             el.child(
                                                 div()
@@ -740,7 +727,7 @@ impl Render for CollectionsPanel {
                                                 Button::new("col-create-btn")
                                                     .small()
                                                     .primary()
-                                                    .rounded(px(9999.))
+                                                    .rounded(px(RADIUS_FULL))
                                                     .icon(Icon::new(IconName::Plus))
                                                     .label("Create & Place")
                                                     .on_click(cx.listener(|this, _, window, cx| {

@@ -14,9 +14,9 @@ use mera_app_host::dto::{ModRuntimeEnvironmentDto, ScriptApprovalsSnapshotDto};
 use mera_app_host::mod_manager::UvSource;
 use mera_app_host::{ApprovedScriptRecord, OnlinePrepareReview, ScriptApprovalReview};
 
-use crate::panels::{render_pill, render_status_banner};
+use crate::panels::{render_page_header, render_pill, render_refresh_pill, render_status_banner};
 use crate::state::BoardStore;
-use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_XS};
+use crate::theme::{FONT_SIZE_BODY_SM, MeraPalette, RADIUS_LG, RADIUS_XS};
 
 /// Full-page panel displaying project script approvals, pending HITL reviews, and sandbox status.
 pub struct ScriptsPanel {
@@ -259,54 +259,20 @@ impl Render for ScriptsPanel {
                         .flex_col()
                         .gap_5()
                         // Top page header
-                        .child(
-                            div()
-                                .flex()
-                                .items_start()
-                                .justify_between()
-                                .gap_4()
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_1()
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .items_center()
-                                                .gap_2p5()
-                                                .child(
-                                                    div()
-                                                        .text_xl()
-                                                        .font_semibold()
-                                                        .text_color(palette.fg)
-                                                        .child("Scripts"),
-                                                )
-                                                .child(render_pill(
-                                                    project_id,
-                                                    palette.fg2,
-                                                    palette.tile,
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_xs()
-                                                .text_color(palette.fg2)
-                                                .child("Review sandboxed Python script execution requests, dependency prepares, and saved approvals."),
-                                        ),
-                                )
-                                .child(
-                                    Button::new("scripts-refresh-btn")
-                                        .small()
-                                        .ghost()
-                                        .icon(Icon::new(IconName::RefreshCw))
-                                        .label("Refresh")
-                                        .tooltip("Refresh script approvals and sandbox status")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.reload(cx);
-                                        })),
-                                ),
-                        )
+                        .child(render_page_header(
+                            "Scripts",
+                            Some(render_pill(project_id, palette.fg2, palette.tile).into_any_element()),
+                            "Review sandboxed Python script execution requests, dependency prepares, and saved approvals.",
+                            render_refresh_pill(
+                                "scripts-refresh-btn",
+                                "Refresh script approvals and sandbox status",
+                                cx.listener(|this, _, _, cx| {
+                                    this.reload(cx);
+                                }),
+                            )
+                            .into_any_element(),
+                            &palette,
+                        ))
                         // Feedback status banner
                         .when_some(self.status_msg.clone(), |el, msg| {
                             el.child(render_status_banner(
@@ -334,8 +300,8 @@ impl Render for ScriptsPanel {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .font_semibold()
+                                                .text_size(px(FONT_SIZE_BODY_SM))
+                                                .font_medium()
                                                 .text_color(palette.fg)
                                                 .child("Pending Reviews"),
                                         )
@@ -371,8 +337,8 @@ impl Render for ScriptsPanel {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_sm()
-                                                .font_semibold()
+                                                .text_size(px(FONT_SIZE_BODY_SM))
+                                                .font_medium()
                                                 .text_color(palette.fg)
                                                 .child("Approved Scripts"),
                                         )
@@ -407,7 +373,6 @@ impl ScriptsPanel {
             .border_1()
             .border_color(palette.hair)
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .flex_wrap()
             .items_center()
@@ -538,7 +503,6 @@ impl ScriptsPanel {
             .border_1()
             .border_color(palette.warn.opacity(0.45))
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .flex_col()
             .gap_3()
@@ -669,7 +633,6 @@ impl ScriptsPanel {
             .border_1()
             .border_color(palette.warn.opacity(0.45))
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .flex_col()
             .gap_3()
@@ -815,7 +778,6 @@ impl ScriptsPanel {
             .border_1()
             .border_color(palette.hair)
             .bg(palette.surface)
-            .shadow_xs()
             .flex()
             .items_center()
             .justify_between()
@@ -877,14 +839,18 @@ impl ScriptsPanel {
 
 fn empty_box(text: &'static str, palette: &MeraPalette) -> impl IntoElement {
     div()
-        .p_4()
+        .w_full()
+        .px_5()
+        .py_5()
         .rounded(px(RADIUS_LG))
         .border_1()
         .border_color(palette.hair)
         .bg(palette.surface)
-        .shadow_xs()
+        .flex()
+        .items_center()
+        .justify_center()
         .text_xs()
-        .text_color(palette.fg2)
+        .text_color(palette.fg3)
         .child(text)
 }
 
