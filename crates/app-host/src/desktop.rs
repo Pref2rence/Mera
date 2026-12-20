@@ -88,14 +88,18 @@ fn resolve_text_mod_path() -> Option<PathBuf> {
     text_mod_candidate(env.as_deref(), exe_dir.as_deref())
 }
 
-/// Start the bundled text mod into `registry` when no installed `text` mod
-/// is active and the bundled binary is present.
+/// Start the bundled text mod into `registry` from `candidate` when no
+/// installed `text` mod is active.
 ///
 /// A missing binary or a failed spawn never blocks application startup: the
 /// host continues without bundled text operations, and a mod that spawned
 /// but failed `mod/start` stays registered as unavailable. The child is
 /// stopped by [`WorkspaceHost::shutdown`] on exit.
-async fn register_bundled_text_mod_if_missing(registry: &ModRegistry, event_bus: &EventBus) {
+async fn register_bundled_text_mod_if_missing(
+    registry: &ModRegistry,
+    event_bus: &EventBus,
+    candidate: Option<PathBuf>,
+) {
     if registry
         .list()
         .iter()
@@ -103,7 +107,7 @@ async fn register_bundled_text_mod_if_missing(registry: &ModRegistry, event_bus:
     {
         return;
     }
-    let Some(program) = resolve_text_mod_path() else {
+    let Some(program) = candidate else {
         eprintln!("[mera] text mod not found; text operations are unavailable");
         return;
     };
@@ -233,8 +237,38 @@ impl DesktopHost {
             Self::bootstrap_isolated_roots(app_data_root, workspace_base_path, mods_root).await?;
         if !host.has_installed_mod("text") {
             let workspace = host.workspace_arc();
-            register_bundled_text_mod_if_missing(workspace.mod_registry(), workspace.event_bus())
-                .await;
+            register_bundled_text_mod_if_missing(
+                workspace.mod_registry(),
+                workspace.event_bus(),
+                resolve_text_mod_path(),
+            )
+            .await;
+        }
+        Ok(host)
+    }
+
+    /// Bootstrap explicit roots and start the bundled `text-mod` binary found
+    /// beside `packaged_dir`, ignoring `MERA_TEXT_MOD`.
+    ///
+    /// A packaged desktop shell keeps both executables in one directory, so
+    /// naming that directory resolves the sibling without depending on where
+    /// this process was started from.
+    pub async fn bootstrap_with_packaged_text_mod(
+        app_data_root: impl Into<PathBuf>,
+        workspace_base_path: impl Into<PathBuf>,
+        mods_root: impl Into<PathBuf>,
+        packaged_dir: &Path,
+    ) -> Result<Self, AppHostError> {
+        let host =
+            Self::bootstrap_isolated_roots(app_data_root, workspace_base_path, mods_root).await?;
+        if !host.has_installed_mod("text") {
+            let workspace = host.workspace_arc();
+            register_bundled_text_mod_if_missing(
+                workspace.mod_registry(),
+                workspace.event_bus(),
+                text_mod_candidate(None, Some(packaged_dir)),
+            )
+            .await;
         }
         Ok(host)
     }
@@ -1030,7 +1064,8 @@ impl DesktopHost {
         if mod_id == "text" {
             let mod_registry = Arc::clone(workspace.mod_registry());
             let event_bus = workspace.event_bus();
-            register_bundled_text_mod_if_missing(&mod_registry, event_bus).await;
+            register_bundled_text_mod_if_missing(&mod_registry, event_bus, resolve_text_mod_path())
+                .await;
             if mod_registry
                 .list()
                 .iter()

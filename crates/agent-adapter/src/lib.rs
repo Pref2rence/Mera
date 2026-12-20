@@ -12,7 +12,7 @@ mod adapter;
 mod auth;
 mod dev_mcp;
 mod host;
-mod projection;
+pub mod projection;
 mod registry;
 mod server;
 

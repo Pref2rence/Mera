@@ -77,6 +77,40 @@ impl HostBridge {
         Ok(bridge)
     }
 
+    /// Bootstrap explicit isolated roots and start the bundled `text-mod`
+    /// binary found beside `packaged_dir`, the directory a desktop bundle
+    /// places both executables in.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn bootstrap_packaged(
+        root_dir: PathBuf,
+        packaged_dir: &Path,
+    ) -> Result<Arc<Self>, AppHostError> {
+        let runtime = Self::build_runtime();
+        let app_data_dir = root_dir.join("app-data");
+        let data_dir = default_data_path(&app_data_dir);
+        let mods_dir = app_data_dir.join("mods");
+
+        let host = runtime.block_on(DesktopHost::bootstrap_with_packaged_text_mod(
+            &app_data_dir,
+            &data_dir,
+            &mods_dir,
+            packaged_dir,
+        ))?;
+
+        let bridge = Arc::new(Self {
+            runtime,
+            host,
+            app_data_dir,
+            mcp_adapter: AgentAdapterState::empty(),
+            agent: Default::default(),
+            agent_turn: Default::default(),
+            next_item_seq: AtomicU64::new(1),
+        });
+
+        bridge.ensure_default_project_and_seed()?;
+        Ok(bridge)
+    }
+
     /// Production desktop bootstrap: resolves the shared desktop workspace,
     /// mods directory, bundled `text-mod` binary, and optional env-gated MCP dev
     /// connection (`MERA_MCP_PORT` + `MERA_MCP_TOKEN`).
@@ -1935,6 +1969,192 @@ mod tests {
             .script_revoke_execution(&digest)
             .expect("revoke execution digest");
         assert!(after_revoke.approved_executions.is_empty());
+
+        bridge.shutdown();
+    }
+
+    /// The `text-mod` binary this checkout built, so the smoke test drives the
+    /// real bundled mod rather than a fixture.
+    fn locate_built_text_mod() -> Option<PathBuf> {
+        if let Some(explicit) = std::env::var_os("MERA_TEST_TEXT_MOD_BIN") {
+            let path = PathBuf::from(explicit);
+            return path.is_file().then_some(path);
+        }
+        let file_name = format!("text-mod{}", std::env::consts::EXE_SUFFIX);
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(exe) = std::env::current_exe() {
+            candidates.extend(exe.ancestors().skip(1).map(|dir| dir.join(&file_name)));
+        }
+        if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR") {
+            for profile in ["debug", "release"] {
+                candidates.push(PathBuf::from(&target_dir).join(profile).join(&file_name));
+            }
+        }
+        let target = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target");
+        for profile in ["debug", "release"] {
+            candidates.push(target.join(profile).join(&file_name));
+        }
+        candidates.into_iter().find(|candidate| candidate.is_file())
+    }
+
+    /// A packaged shell keeps both executables in one directory: bootstrap
+    /// against a staged `text-mod` sibling with no `MERA_TEXT_MOD` set, then
+    /// drive the human board, the MCP projection and an Agent operator call.
+    #[test]
+    fn bundled_text_mod_smoke_covers_human_board_mcp_projection_and_operator_action() {
+        let Some(built_text_mod) = locate_built_text_mod() else {
+            eprintln!(
+                "skipping bundled text-mod smoke: no built `text-mod` binary; \
+                 run `cargo build -p text-mod` or set MERA_TEST_TEXT_MOD_BIN"
+            );
+            return;
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let packaged_dir = temp.path().join("Mera.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&packaged_dir).expect("create packaged dir");
+        std::fs::copy(
+            &built_text_mod,
+            packaged_dir.join(format!("text-mod{}", std::env::consts::EXE_SUFFIX)),
+        )
+        .expect("stage sibling text-mod");
+
+        let bridge = HostBridge::bootstrap_packaged(temp.path().join("workspace"), &packaged_dir)
+            .expect("bootstrap with a sibling text-mod");
+
+        // 1. The bundled mod is discovered and its operations reach the table.
+        let listed_mods = bridge.mods_list();
+        assert!(
+            listed_mods.mods.iter().any(|entry| entry.id == "text"),
+            "bundled text mod is listed: {:?}",
+            listed_mods
+                .mods
+                .iter()
+                .map(|entry| entry.id.clone())
+                .collect::<Vec<_>>()
+        );
+        let operations = bridge.list_operations().expect("list operations");
+        let mut text_operations: Vec<&str> = operations
+            .iter()
+            .filter(|info| info.spec.name.starts_with("text."))
+            .map(|info| info.spec.name.as_str())
+            .collect();
+        text_operations.sort_unstable();
+        assert_eq!(
+            text_operations,
+            vec![
+                "text.inspect",
+                "text.join",
+                "text.normalize",
+                "text.replace",
+                "text.split",
+                "text.template"
+            ]
+        );
+
+        // A human operator call runs through the bundled mod process.
+        let human_call = bridge
+            .invoke_operation(
+                "text.normalize".to_owned(),
+                serde_json::json!({ "text": "Hello,   world!\r\n" }),
+            )
+            .expect("human text.normalize");
+        assert_eq!(
+            human_call.output["text"],
+            serde_json::json!("Hello, world!\n")
+        );
+
+        // 2. Human board edits and undo/redo work beside the bundled mod.
+        let seeded = bridge.snapshot_blocking().expect("seeded snapshot");
+        assert_eq!(seeded.items.len(), 2, "expected 2 seeded notes");
+        bridge
+            .add_note(140, 180, "Human edit beside the bundled mod".to_owned())
+            .expect("add note");
+        let after_add = bridge.snapshot_blocking().expect("after add");
+        assert_eq!(after_add.items.len(), 3);
+        assert!(after_add.can_undo);
+        assert!(bridge.undo().expect("undo"));
+        assert_eq!(
+            bridge.snapshot_blocking().expect("after undo").items.len(),
+            2
+        );
+        assert!(bridge.redo().expect("redo"));
+        assert_eq!(
+            bridge.snapshot_blocking().expect("after redo").items.len(),
+            3
+        );
+
+        // 3. The same host and operation table project as MCP tools.
+        let host_context: Arc<dyn HostContext> = Arc::new(bridge.desktop_host().clone());
+        let projection =
+            mera_agent_adapter::projection::project(&operations).expect("project MCP tools");
+        assert_eq!(
+            projection.operation_for("text__normalize"),
+            Some("text.normalize")
+        );
+        assert!(
+            projection
+                .tools()
+                .iter()
+                .any(|tool| tool.name == "text__normalize"),
+            "text__normalize is projected as a tool"
+        );
+
+        // The HTTP listener needs loopback binds, which a restricted sandbox
+        // can refuse; the projection and Agent call below still stand alone.
+        match bridge.runtime().block_on(AgentAdapter::start(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            Arc::clone(&host_context),
+            Arc::new(ConnectionRegistry::new()),
+        )) {
+            Ok(adapter) => {
+                assert_ne!(
+                    adapter.local_addr().port(),
+                    0,
+                    "the MCP adapter binds an ephemeral loopback port"
+                );
+                bridge.runtime().block_on(adapter.shutdown());
+            }
+            Err(error) => {
+                eprintln!("MCP loopback listener unavailable in this environment: {error:?}")
+            }
+        }
+
+        // The adapter invokes operations as its bound Agent actor; this replays
+        // that call path against the same workspace and bundled mod.
+        let project_id = bridge.active_project_id();
+        let agent_call = bridge
+            .runtime()
+            .block_on(host_context.workspace().operation_service().invoke(
+                &project_id,
+                mera_app_host::InvokeRequest {
+                    name: "text.normalize".to_owned(),
+                    input: serde_json::json!({ "text": "Agent  operator\r\n" }),
+                    context: OperationContext::new(
+                        CommandActor::new(CommandActorKind::Agent).with_id("smoke-agent-token"),
+                        CommandProvenance::Direct,
+                    ),
+                    cancel: mera_core::task::CancelToken::new(),
+                    run: None,
+                    input_sources: Default::default(),
+                },
+            ))
+            .expect("agent text.normalize");
+        assert_eq!(
+            agent_call.output["text"],
+            serde_json::json!("Agent operator\n")
+        );
+        assert_eq!(
+            bridge
+                .snapshot_blocking()
+                .expect("board after agent call")
+                .items
+                .len(),
+            3,
+            "the text operation leaves the board untouched"
+        );
 
         bridge.shutdown();
     }
