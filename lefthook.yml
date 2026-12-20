@@ -3,34 +3,22 @@
 # holds the gates. Nothing here references the machine-local trees (scripts/,
 # .agents/, docs/); those checks live in the gitignored lefthook-local.yml, which
 # lefthook merges into this file at run time.
-# Install: brew install lefthook && lefthook install (or: bunx lefthook install).
+# Install: brew install lefthook && lefthook install.
 
 glob_matcher: doublestar
 
 pre-commit:
   parallel: true
   jobs:
-    - name: frontend lint (staged)
-      root: "ui/" # globs and {staged_files} are relative to root
-      glob: "**/*.{ts,tsx,js,jsx,mjs,cjs}"
-      run: bunx eslint --fix {staged_files}
-      stage_fixed: true
-
-    - name: frontend format (staged)
-      root: "ui/"
-      glob: "**/*.{ts,tsx,js,jsx,json,md,css}"
-      run: bunx prettier --write {staged_files}
-      stage_fixed: true
-
     - name: rust fmt
-      glob: "{crates/**/*.rs,src-tauri/**/*.rs,mods/**/*.rs,Cargo.toml}"
+      glob: "{crates/**/*.rs,src-gpui/**/*.rs,mods/**/*.rs,Cargo.toml}"
       run: cargo fmt --all --check
 
     - name: whitespace
       run: git diff --cached --check
 
     - name: module layout
-      glob: "{crates/**,src-tauri/**,mods/**}"
+      glob: "{crates/**,src-gpui/**,mods/**}"
       run: python3 .github/scripts/check-module-layout.py
 
 commit-msg:

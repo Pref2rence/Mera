@@ -5,12 +5,10 @@
 # Mera
 
 **An agent-native workbench for creative projects**
-**Materials, notes, recipes and dynamic workflows on one canvas, in a single Rust + React workspace.**
+**Materials, notes, recipes and dynamic workflows on one canvas, in a single Rust workspace.**
 
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-blue?style=flat-square)](LICENSE)
 [![Rust](https://img.shields.io/badge/Rust-1.100%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org)
-[![Bun](https://img.shields.io/badge/Bun-black?style=flat-square&logo=bun)](https://bun.sh)
-[![Tauri 2](https://img.shields.io/badge/Tauri-2-purple?style=flat-square&logo=tauri)](https://tauri.app)
 
 </div>
 
@@ -98,12 +96,12 @@ up to 128 single-file entries of 64 KiB each. Keep secrets out of them.
   unaffected. External MCP servers are not configurable here.
 
 The hosted preview requires macOS Seatbelt. Linux and Windows launches fail
-closed until equivalent network restrictions are available. Tauri has no
-TARS panel yet. Each turn restricts outbound TCP to the local MCP and model
-proxy ports. Mera issues separate temporary tokens, attaches the upstream
-key itself and refuses redirects. Requests are limited to 16 MiB. Model
-requests can include file contents and tool results. Trust the provider
-and the host profile directory.
+closed until equivalent network restrictions are available. Each turn
+restricts outbound TCP to the local MCP and model proxy ports. Mera issues
+separate temporary tokens, attaches the upstream key itself and refuses
+redirects. Requests are limited to 16 MiB. Model requests can include file
+contents and tool results. Trust the provider and the host profile
+directory.
 
 With the TARS runtime extension, GPUI keeps one **Read only** connection
 for up to two minutes between prompts. The process retains read access to
@@ -272,47 +270,43 @@ out-of-process **Mods** over JSON-RPC (`mod-sdk`).
 
 ### Desktop app
 
-The engine runs as a **desktop app** with the canvas editor (`src-tauri`).
+`mera-gpui` is the GPUI desktop shell driving `mera-app-host` in-process.
 
 ## Stack
 
-| Layer             | Technology               |
-| ----------------- | ------------------------ |
-| Domain / host     | Rust 2024 workspace      |
-| Desktop host      | Tauri 2                  |
-| Extensibility     | Sandboxed mods (`mod-sdk`) |
-| UI                | React 19 + Vite 7 (Bun)  |
+| Layer             | Technology                    |
+| ----------------- | ----------------------------- |
+| Domain / host     | Rust 2024 workspace           |
+| Desktop shell     | GPUI + gpui-kit (`mera-gpui`) |
+| Extensibility     | Sandboxed mods (`mod-sdk`)    |
 
 ## Requirements
 
 - Rust MSRV **1.100**
-- Bun
-- Platform prerequisites for **Tauri 2** (see the Tauri docs for your OS)
+- Linux system dependencies: `bubblewrap`, `build-essential`, `curl`,
+  `libssl-dev`, `libfontconfig1-dev`, `libxkbcommon-dev`,
+  `libxkbcommon-x11-dev`, `libxcb1-dev`, `libwayland-dev` and `pkg-config`
+  (installed by the CI `quality` job, plus `gpui-compile` without `bubblewrap`)
 
 ## Quick start
 
 ```bash
-# Desktop host (Vite HMR + Tauri window)
-cd ui && bun install && cd ..
-cd src-tauri && cargo tauri dev
-
-# Parallel GPUI desktop shell
+# GPUI desktop shell
 cargo run -p mera-gpui
 
-# Frontend build only
-cd ui && bun run build
+# Release binaries
+cargo build --release -p mera-gpui -p text-mod --locked
 ```
 
 ## Workspace layout
 
-All 10 active Cargo workspace members are listed here; `Cargo.toml` `[workspace]`
+All 9 active Cargo workspace members are listed here; `Cargo.toml` `[workspace]`
 is the authority. Legacy AIGC, Burn, worker, and static-workflow crates are
 consolidated in `crates/aigc/` as a read-only source archive excluded from the
 workspace.
 
 ```text
-src-tauri/                mera - Tauri 2 desktop shell, thin IPC layer
-src-gpui/                 mera-gpui - parallel GPUI + gpui-kit desktop shell (in-process app-host)
+src-gpui/                 mera-gpui - GPUI + gpui-kit desktop shell, sole desktop entry (in-process app-host)
 crates/core/              mera-core - project, board, collections, workflow/command models, history, events
 crates/config/            mera-config - workspace config, path layout, storage budget config
 crates/mod-sdk/           mod-sdk - mod manifest, interface, JSON-RPC protocol, SDK, registry, process host, conformance kit
@@ -322,11 +316,10 @@ crates/app-host/          mera-app-host - WorkspaceHost, Project/Board/Library/C
 crates/agent-adapter/     mera-agent-adapter - operator adapter: MCP tools and TARS ACP client
 crates/package-installer/ mera-package-installer - shared TUF Ed25519 verification, safe archive extraction, atomic staging/promote
 crates/aigc/              sealed read-only archive of 10 AIGC/worker/runtime crates (excluded from workspace)
-ui/                       React 19 + Vite 7 frontend, Bun-managed
-assets/                   brand icons and static assets
+assets/                   brand icons, relocated icons in `assets/icons/`, and static assets
 ```
 
-`src-tauri/` is the thin desktop host adapter driving the `mera-app-host`
+`src-gpui/` is the thin desktop host adapter driving the `mera-app-host`
 facade; domain logic lives under `crates/`, and the first-party text mod lives
 under `mods/text/`.
 
@@ -335,7 +328,8 @@ lives in the sibling repository `../agent-stack-oss` (`Causa`: `causa`,
 `causa-kernel`, `causa-protocol`, `causa-runtime`, `causa-provider`,
 `causa-extension`). Agents reach the operation pipeline through
 `mera-agent-adapter` above `mera-app-host`: it serves the operation table as an
-MCP server, does not depend on Causa, and only desktop entry crates (`src-tauri`, `src-gpui`) depend on it.
+MCP server, does not depend on Causa, and only the desktop entry crate
+(`src-gpui`) depends on it.
 
 ## Conventions
 
@@ -358,8 +352,7 @@ Mera is in active development; internal APIs and document schemas will still
 change. Where it stands today:
 
 - The Project, Board, Library, Collection, Recipe, Dynamic Workflow, Storage
-  Budget, and Mod Manager systems are implemented in Rust with a React three-pane
-  workbench UI.
+  Budget, and Mod Manager systems are implemented in Rust with a GPUI workbench UI.
 - First-party and third-party capabilities run as sandboxed out-of-process mods
   via `mod-sdk`; legacy AIGC/Burn crates are sealed in `crates/aigc/` pending
   future AIGC mod isolation.

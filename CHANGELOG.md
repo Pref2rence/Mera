@@ -2,7 +2,7 @@
 
 All notable changes to Mera are recorded here. The format follows
 Keep a Changelog; the version is the app version in `Cargo.toml`
-`[workspace.package]` and in `src-tauri/tauri.conf.json`.
+`[workspace.package]`.
 
 A breaking commit (`!` before the colon, or a `BREAKING CHANGE:` footer) must
 add its note here in the same push - the commit-msg hook and the CI guards job
@@ -63,6 +63,12 @@ both check it.
 
 ### Removed
 
+- The Tauri 2 desktop shell `src-tauri/` (the `mera` crate and its IPC layer)
+  and the React 19 + Vite 7 frontend `ui/`. The Tauri icons moved to
+  `assets/icons/`, and `mera-gpui` (GPUI + gpui-kit) is the sole desktop shell.
+  The CI workflow is now `ci.yml` (renamed from `ci-tauri.yml`). Run the app
+  with `cargo run -p mera-gpui` and build the release binaries with
+  `cargo build --release -p mera-gpui -p text-mod --locked`.
 - The `reimagine-plugin` crate. Its plugin and extension descriptors had no
   caller; the plugin and extension ids moved to `reimagine-inference`, and the
   new `mod-sdk` crate defines the mod manifest, interface and registry.

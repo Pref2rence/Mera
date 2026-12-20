@@ -1,6 +1,6 @@
 # cargo-deny: security advisories, licenses, duplicate versions and
 # dependency sources for the workspace graph (dev-dependencies included).
-# CI runs `cargo deny check` in the ci-tauri "guards" job.
+# CI runs `cargo deny check` in the ci.yml "guards" job.
 #
 # Mera ships binaries built from this Cargo.lock, so users get exactly
 # the versions locked here: an advisory against a locked version reaches them.
@@ -11,7 +11,7 @@ all-features = true
 [advisories]
 # Vulnerabilities and unsound advisories fail everywhere. Unmaintained
 # advisories fail only for crates a workspace crate depends on directly;
-# unmaintained crates deeper in the Tauri or async trees are their upstream's
+# unmaintained crates deeper in the async dependency trees are their upstream's
 # to replace.
 unmaintained = "workspace"
 # An accepted advisory goes here with the reason beside it.
@@ -48,7 +48,7 @@ confidence-threshold = 0.93
 ignore = true
 
 [bans]
-# Tauri and the async stack pull several versions of some crates;
+# The async and GPUI stacks pull several versions of some crates;
 # report them without failing.
 multiple-versions = "warn"
 wildcards = "deny"

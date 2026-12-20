@@ -2,7 +2,7 @@ use mera_core::event::Timestamp;
 use mera_core::project::{Project, ProjectMetadata};
 use serde::{Deserialize, Serialize};
 
-/// Stable project projection shared by Tauri and other host adapters.
+/// Stable project projection shared by the desktop shell and other host adapters.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectDto {

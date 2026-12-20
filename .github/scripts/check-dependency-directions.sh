@@ -6,12 +6,12 @@
 # Dev-dependencies are exempt by design: tests may wire layers together,
 # shipped code may not.
 #
-# Active workspace crates (10):
+# Active workspace crates (9):
 #   leaves     mera-core, mod-sdk, mera-package-installer, mera-sandbox
 #   domain     mera-config (reaches only mera-core)
 #   host       mera-app-host
 #   adapter    mera-agent-adapter (may depend on mera-app-host)
-#   entries    mera (src-tauri), mera-gpui (src-gpui)
+#   entries    mera-gpui (src-gpui; sole desktop entry)
 #   mods       mods/text (text-mod; direct normal deps only mod-sdk or general libraries)
 #
 # Sealed AIGC/Worker/static-workflow crates under `crates/aigc/` and GPU/Burn
@@ -24,8 +24,8 @@
 # agent kernel crates, causa*). The operation pipeline in app-host serves
 # humans and agents alike; an agent integration is an operator adapter above
 # it, and the change that adds one grants that crate the only exception:
-# `mera-agent-adapter` may depend on app-host, and only desktop entries
-# (`mera`, `mera-gpui`) may depend on it. Its name still contains the agent-stack
+# `mera-agent-adapter` may depend on app-host, and only the desktop entry
+# (`mera-gpui`) may depend on it. Its name still contains the agent-stack
 # prefix, so the agent check below skips that one edge; the adapter's own
 # graph is checked against the same agent-stack pattern (minus itself), and
 # every other member is explicitly banned from depending on it.
@@ -39,7 +39,7 @@ TAURI='tauri(-[a-z-]+)? v'
 AGENT='(mera-agent-[a-z-]+|mera-ai-protocol|mera-context-kernel|causa(-[a-z]+)?) v'
 ADAPTER='mera-agent-adapter v'
 APP_HOST='mera-app-host v'
-ENTRIES='(mera|mera-gpui) v'
+ENTRIES='mera-gpui v'
 SEALED_NO_WGPU='(aigc|mera-runtime|mera-nodes|mera-inference|mera-inference-burn|mera-inference-burn-worker|mera-model-manager|mera-model-acquisition|mera-backend-worker-protocol|mera-backend-worker-host|burn(-[a-z]+)?|cubecl(-[a-z]+)?) v'
 SEALED='(aigc|mera-runtime|mera-nodes|mera-inference|mera-inference-burn|mera-inference-burn-worker|mera-model-manager|mera-model-acquisition|mera-backend-worker-protocol|mera-backend-worker-host|burn(-[a-z]+)?|cubecl(-[a-z]+)?|wgpu) v'
 HTTP_SERVER='axum v'
@@ -72,9 +72,9 @@ check() {
 
 # check_agent CRATE PATTERN... — like check, but the operator adapter edge is
 # skipped. `mera-agent-adapter` is the one agent-stack name an operator
-# adapter is allowed to depend on, and only the desktop entry points (`mera`,
-# `mera-gpui`) may reach it; the adapter's own graph still goes through this
-# check, and the loop below bans the adapter for every other member. The pattern
+# adapter is allowed to depend on, and only `mera-gpui` may reach it; the
+# adapter's own graph still goes through this check, and the loop below bans
+# the adapter for every other member. The pattern
 # can then keep matching the whole `mera-agent-*` family.
 check_agent() {
   local root="$1"
@@ -140,9 +140,6 @@ check mera-config 'mod-sdk v' 'mera-package-installer v' "$APP_HOST" "$ADAPTER" 
 # respects agent-stack, Tauri, app-host, and entry boundaries.
 while read -r crate; do
   case "$crate" in
-    mera)
-      check_agent "$crate" "$AGENT" "$ENTRIES" "$SEALED"
-      ;;
     mera-gpui)
       # `gpui_platform_linux` pulls `notify-rust -> tauri-winrt-notification`
       # (standalone WinRT toast wrapper, unrelated to the Tauri framework).

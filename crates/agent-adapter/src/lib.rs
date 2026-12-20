@@ -5,7 +5,7 @@
 //! workspace through [`HostContext`] on every request, authenticates each
 //! connection with a bearer token, and invokes workspace operations as the
 //! bound actor. Hosted shell turns also expose an isolated command runner.
-//! It never depends on Tauri.
+//! It never depends on the desktop shell or its UI toolkit.
 
 pub mod acp;
 mod adapter;

@@ -158,7 +158,7 @@ pub(crate) fn value_chip(palette: &MeraPalette, text: impl Into<SharedString>) -
         .into_any_element()
 }
 
-/// Recessed segmented-control track matching Tauri's Appearance and Budget toggles.
+/// Recessed segmented-control track for the Appearance and Budget toggles.
 pub(crate) fn segmented_track(
     palette: &MeraPalette,
     items: impl IntoIterator<Item = AnyElement>,
@@ -216,7 +216,7 @@ pub(crate) fn segmented_item(
         .into_any_element()
 }
 
-/// Section title matching Tauri's `text-headline-lg` (24px semibold).
+/// Section title style: headline-large (24px semibold).
 pub(crate) fn settings_section_heading(
     palette: &MeraPalette,
     title: impl Into<SharedString>,

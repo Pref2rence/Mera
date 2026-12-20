@@ -1,4 +1,4 @@
-name: ci-tauri
+name: ci
 
 on:
   push:
@@ -6,9 +6,7 @@ on:
     paths:
       - 'crates/**'
       - 'mods/**'
-      - 'src-tauri/**'
       - 'src-gpui/**'
-      - 'ui/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
@@ -20,9 +18,7 @@ on:
     paths:
       - 'crates/**'
       - 'mods/**'
-      - 'src-tauri/**'
       - 'src-gpui/**'
-      - 'ui/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'deny.toml'
@@ -34,7 +30,7 @@ on:
 # A new push to a pull request cancels its older run. Every other run (pushes
 # to main, manual dispatches) gets a group of its own, so none is cancelled.
 concurrency:
-  group: ci-tauri-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -62,7 +58,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Tauri system dependencies
+      - name: Install system dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
@@ -70,18 +66,13 @@ jobs:
             bubblewrap \
             build-essential \
             curl \
-            file \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
             libssl-dev \
-            libwebkit2gtk-4.1-dev \
             libfontconfig1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libxcb1-dev \
             libwayland-dev \
-            pkg-config \
-            wget
+            pkg-config
 
       - name: Setup Rust 1.100
         uses: dtolnay/rust-toolchain@1.100
@@ -92,31 +83,7 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.1
         with:
           workspaces: .
-          shared-key: tauri-${{ matrix.platform }}
-
-      - name: Setup Bun
-        if: matrix.platform == 'linux'
-        uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: latest
-
-      - name: Cache Bun global store
-        if: matrix.platform == 'linux'
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('ui/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Install frontend dependencies
-        if: matrix.platform == 'linux'
-        working-directory: ui
-        run: bun install --frozen-lockfile
-
-      - name: Type-check and build frontend
-        if: matrix.platform == 'linux'
-        working-directory: ui
-        run: bun run build
+          shared-key: mera-${{ matrix.platform }}
 
       - name: Module layout guard
         if: matrix.platform == 'linux'
@@ -154,48 +121,10 @@ jobs:
         run: >
           cargo test
           --workspace
-          --exclude mera
           --locked
 
-  ui-static:
-    name: ui-static
-    runs-on: ubuntu-26.04
-    timeout-minutes: 15
-
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: latest
-
-      - name: Cache Bun global store
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('ui/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Install frontend dependencies
-        working-directory: ui
-        run: bun install --frozen-lockfile
-
-      - name: Lint frontend
-        working-directory: ui
-        run: bun run lint
-
-      - name: Check frontend formatting
-        working-directory: ui
-        run: bun run format:check
-
-      - name: Frontend tests
-        working-directory: ui
-        run: bun run test:run
-
   compile:
-    name: tauri-compile (${{ matrix.platform }})
+    name: gpui-compile (${{ matrix.platform }})
     needs: quality
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -214,25 +143,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Install Tauri system dependencies
+      - name: Install GPUI system dependencies
         if: matrix.platform == 'linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             build-essential \
             curl \
-            file \
-            libayatana-appindicator3-dev \
-            librsvg2-dev \
             libssl-dev \
-            libwebkit2gtk-4.1-dev \
             libfontconfig1-dev \
             libxkbcommon-dev \
             libxkbcommon-x11-dev \
             libxcb1-dev \
             libwayland-dev \
-            pkg-config \
-            wget
+            pkg-config
 
       - name: Setup Rust 1.100
         uses: dtolnay/rust-toolchain@1.100
@@ -241,28 +165,15 @@ jobs:
         uses: Swatinem/rust-cache@v2.9.1
         with:
           workspaces: .
-          shared-key: tauri-${{ matrix.platform }}
+          shared-key: mera-${{ matrix.platform }}
 
-      - name: Setup Bun
-        uses: oven-sh/setup-bun@v2.2.0
-        with:
-          bun-version: latest
-
-      - name: Cache Bun global store
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ hashFiles('ui/bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-
-
-      - name: Install frontend dependencies
-        working-directory: ui
-        run: bun install --frozen-lockfile
-
-      - name: Compile Tauri application
-        uses: tauri-apps/tauri-action@v1
-        with:
-          args: --no-bundle
+      - name: Build release binaries
+        run: >
+          cargo build
+          --release
+          -p mera-gpui
+          -p text-mod
+          --locked
 
   guards:
     name: guards

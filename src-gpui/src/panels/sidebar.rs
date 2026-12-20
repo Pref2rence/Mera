@@ -32,7 +32,7 @@ const SEARCH_HINT: &str = "⌘K";
 #[cfg(not(target_os = "macos"))]
 const SEARCH_HINT: &str = "Ctrl+K";
 
-/// Fixed 264px left workbench rail matching the Tauri `WorkbenchSidebar` layout.
+/// Fixed 264px left workbench rail matching the workbench shell layout.
 pub struct WorkbenchSidebar {
     focus_handle: FocusHandle,
     store: Entity<BoardStore>,

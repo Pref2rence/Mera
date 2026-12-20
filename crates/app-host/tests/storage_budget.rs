@@ -195,7 +195,7 @@ async fn accounting_covers_all_managed_roots_and_excludes_external_dirs() {
     assert_eq!(status.projects[0].name, "Default");
     assert_eq!(status.projects[0].history_bytes, 400);
 
-    // Verify camelCase IPC JSON shape expected by UI/Tauri.
+    // Verify camelCase IPC JSON shape expected by the desktop shell.
     let json = serde_json::to_value(&status).unwrap();
     assert!(json.get("totalBytes").is_some());
     assert!(json.get("showFiftyGbNudge").is_some());

@@ -140,7 +140,7 @@ async fn register_bundled_text_mod_if_missing(
     }
 }
 
-/// Tauri-independent desktop host assembly and string-ID facade.
+/// Desktop-shell-independent host assembly and string-ID facade.
 ///
 /// Wraps [`AppHost`] and the active [`ProjectId`] behind shared locks so clones
 /// observe the same live workspace and active-project transitions.
@@ -1326,7 +1326,7 @@ pub fn resolve_app_data_dir(
 }
 
 /// Resolve the platform-conventional application data directory for `com.inceptae.mera`
-/// without requiring a Tauri runtime.
+/// without requiring a desktop shell runtime.
 pub fn resolve_default_app_data_dir(
     home_dir: Option<&Path>,
     xdg_data_home: Option<&Path>,

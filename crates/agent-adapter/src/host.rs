@@ -1,10 +1,10 @@
 //! The host boundary the adapter runs against.
 //!
 //! The adapter is an operator layer above `app-host`; it must not depend on
-//! Tauri. A desktop shell implements this trait and hands the adapter the
-//! workspace that is current at call time, because the workspace can be
-//! rebuilt (for example after a backend switch) while the server keeps
-//! running.
+//! the desktop shell or its UI toolkit. A desktop shell implements this trait
+//! and hands the adapter the workspace that is current at call time, because
+//! the workspace can be rebuilt (for example after a backend switch) while
+//! the server keeps running.
 
 use std::sync::Arc;
 
