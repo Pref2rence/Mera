@@ -217,13 +217,13 @@ pub fn build_palette_entries(
         (
             ShellRoute::Library,
             "Go to Library",
-            "Global reusable asset library",
+            "Project assets & import",
             None,
         ),
         (
             ShellRoute::Assets,
             "Go to Assets",
-            "Project assets & import",
+            "Global reusable asset library",
             None,
         ),
         (

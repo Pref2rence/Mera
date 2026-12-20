@@ -262,8 +262,9 @@ impl MeraWorkbench {
     fn focus_active_route(&self, window: &mut Window, cx: &mut App) {
         let handle = match self.active_route {
             ShellRoute::Canvas => self.canvas.read(cx).focus_handle(cx),
-            ShellRoute::Library => self.library.read(cx).focus_handle(cx),
-            ShellRoute::Assets => self.assets.read(cx).focus_handle(cx),
+            // Project-scoped asset browser backs `/library`; global reusable library backs `/assets`.
+            ShellRoute::Library => self.assets.read(cx).focus_handle(cx),
+            ShellRoute::Assets => self.library.read(cx).focus_handle(cx),
             ShellRoute::Collections => self.collections.read(cx).focus_handle(cx),
             ShellRoute::Mods => self.mods.read(cx).focus_handle(cx),
             ShellRoute::Scripts => self.scripts.read(cx).focus_handle(cx),
@@ -732,8 +733,9 @@ impl MeraWorkbench {
     fn render_active_route(&self) -> impl IntoElement {
         match self.active_route {
             ShellRoute::Canvas => self.canvas.clone().into_any_element(),
-            ShellRoute::Library => self.library.clone().into_any_element(),
-            ShellRoute::Assets => self.assets.clone().into_any_element(),
+            // Project-scoped asset browser backs `/library`; global reusable library backs `/assets`.
+            ShellRoute::Library => self.assets.clone().into_any_element(),
+            ShellRoute::Assets => self.library.clone().into_any_element(),
             ShellRoute::Collections => self.collections.clone().into_any_element(),
             ShellRoute::Mods => self.mods.clone().into_any_element(),
             ShellRoute::Scripts => self.scripts.clone().into_any_element(),
