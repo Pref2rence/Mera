@@ -30,7 +30,21 @@ impl TimelineState {
         self.clear();
         self.bytes = items.iter().map(TimelineItem::byte_len).sum();
         self.items = items;
+        self.settle_active_delegations("interrupted");
         self.trim();
+    }
+
+    /// Marks any still-active delegation cards with a terminal status when the
+    /// owning turn is cancelled, interrupted, or restored without a live agent.
+    pub fn settle_active_delegations(&mut self, next_status: &str) {
+        for item in &mut self.items {
+            if let TimelineItem::Delegation { status, .. } = item
+                && matches!(status.as_str(), "registered" | "creating" | "running")
+            {
+                self.bytes = self.bytes.saturating_sub(status.len()) + next_status.len();
+                *status = next_status.into();
+            }
+        }
     }
 
     pub fn push_user(&mut self, text: String) {
@@ -378,6 +392,11 @@ mod tests {
             &state.items[0],
             TimelineItem::Delegation { operation_id: Some(op), status, summary: Some(sum), .. }
                 if op == "op-1" && status == "running" && sum == "tool: read_file"
+        ));
+        state.settle_active_delegations("cancelled");
+        assert!(matches!(
+            &state.items[0],
+            TimelineItem::Delegation { status, .. } if status == "cancelled"
         ));
     }
 

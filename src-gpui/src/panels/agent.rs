@@ -20,9 +20,10 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement as _, PathPromptOptions, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    App, AppContext as _, Context, Entity, Focusable as _, ImageCacheError, ImageSource,
+    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use mera_agent_adapter::acp::{
     Access, Action, Activity, Conversation, ElicitationResponse, Event, MAX_ATTACHMENTS_PER_PROMPT,
@@ -80,6 +81,7 @@ pub struct AgentPanel {
     approval: Option<(String, oneshot::Sender<bool>)>,
     elicitation: Option<PendingElicitation>,
     cancel_agent: Option<tokio::sync::mpsc::Sender<String>>,
+    pending_new_session: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -155,6 +157,7 @@ impl AgentPanel {
                 this.status = "Ready".into();
                 this.approval = None;
                 this.cancel_agent = None;
+                this.pending_new_session = false;
                 if let Some(mut form) = this.elicitation.take() {
                     form.send(ElicitationResponse::Cancel);
                 }
@@ -222,6 +225,7 @@ impl AgentPanel {
             approval: None,
             elicitation: None,
             cancel_agent: None,
+            pending_new_session: false,
             _subs: vec![enter, projects],
         };
         panel.watch_jobs(cx);
@@ -420,17 +424,22 @@ impl AgentPanel {
         self.picker = false;
         self.menu_open = false;
         self.store.read(cx).bridge().disconnect_agent();
-        if let (Some(session), Some(title)) = (previous_session, archived_title)
-            && (self.selected.is_some() || self.mcp)
-        {
-            self.request(
-                Action::Rename {
-                    session,
-                    title: format!("[Archived] {title}"),
-                },
-                cx,
-            );
+        if self.selected.is_some() || self.mcp {
+            if let (Some(session), Some(title)) = (previous_session, archived_title) {
+                self.pending_new_session = true;
+                self.request(
+                    Action::Rename {
+                        session,
+                        title: format!("[Archived] {title}"),
+                    },
+                    cx,
+                );
+            } else {
+                self.pending_new_session = false;
+                self.request(Action::New, cx);
+            }
         } else {
+            self.pending_new_session = false;
             self.status = "Started new topic".into();
             cx.notify();
         }
@@ -799,6 +808,15 @@ impl AgentPanel {
                             Event::Finished(result) => {
                                 panel.refresh_open_jobs(cx);
                                 panel.timeline.end_streams();
+                                match &result {
+                                    Ok("Cancelled") => {
+                                        panel.timeline.settle_active_delegations("cancelled");
+                                    }
+                                    Err(_) => {
+                                        panel.timeline.settle_active_delegations("interrupted");
+                                    }
+                                    _ => {}
+                                }
                                 panel.persist_timeline(cx);
                                 panel.status = result.unwrap_or_else(|e| e).into();
                                 panel.running = false;
@@ -806,6 +824,10 @@ impl AgentPanel {
                                 panel.approval = None;
                                 if let Some(mut form) = panel.elicitation.take() {
                                     form.send(ElicitationResponse::Cancel);
+                                }
+                                if background_rename && panel.pending_new_session {
+                                    panel.pending_new_session = false;
+                                    panel.request(Action::New, cx);
                                 }
                             }
                         }
@@ -1343,7 +1365,13 @@ impl AgentPanel {
                         TextView::markdown(("assistant-md", index), text.clone())
                             .selectable(true)
                             .text_sm()
-                            .text_color(p.fg),
+                            .text_color(p.fg)
+                            .image_source(|_| blocked_markdown_image())
+                            .on_link_click(|url, _, _, cx| {
+                                if is_safe_external_url(url.as_ref()) {
+                                    cx.open_url(url.as_ref());
+                                }
+                            }),
                     )
                     .child(
                         div().flex().justify_start().child(
@@ -2834,4 +2862,38 @@ fn runtime_summary(state: RuntimeSnapshot) -> String {
         ]);
     }
     lines.join("\n")
+}
+
+/// Blocks implicit remote and local image fetches from untrusted model Markdown.
+fn blocked_markdown_image() -> ImageSource {
+    ImageSource::from(|_: &mut Window, _: &mut App| {
+        Some(Err(ImageCacheError::Asset(
+            "External images are disabled in agent replies".into(),
+        )))
+    })
+}
+
+/// Allows only explicit `http://` or `https://` links to open from model Markdown.
+fn is_safe_external_url(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    !rest.is_empty()
+        && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_safe_external_url;
+
+    #[test]
+    fn markdown_link_filter_allows_only_http_schemes() {
+        assert!(is_safe_external_url("https://example.com/path"));
+        assert!(is_safe_external_url("HTTP://example.com"));
+        assert!(!is_safe_external_url("file:///etc/passwd"));
+        assert!(!is_safe_external_url("javascript:alert(1)"));
+        assert!(!is_safe_external_url("ssh://host"));
+        assert!(!is_safe_external_url("https://"));
+        assert!(!is_safe_external_url("/relative/path"));
+    }
 }
