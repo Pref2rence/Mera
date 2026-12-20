@@ -5,7 +5,7 @@ use super::agents;
 use super::elicitation::{ElicitationForm, ElicitationResponse};
 use super::runtime::{KEY, RuntimeSnapshot};
 use super::timeline::{self, NoticeSeverity};
-use super::{Action, Event, Gate, Result, launch::Launch, selection};
+use super::{Action, Capabilities, Event, Gate, Result, launch::Launch, selection};
 pub use desktop::Desktop;
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -321,62 +321,18 @@ impl Client {
                 }),
             )
             .await?;
-        if init["protocolVersion"] != 1
-            || init["agentCapabilities"]["mcpCapabilities"]["http"] != true
-        {
-            return Err("Need TARS ACP v1 with HTTP MCP support");
-        }
-        self.activity = init["agentCapabilities"]["_meta"][activity::KEY] == 1;
-        self.agents = init["agentCapabilities"]["_meta"][agents::KEY] == 1;
-        self.runtime = init["agentCapabilities"]["_meta"][KEY] == 1;
-        self.can_close = init["agentCapabilities"]["sessionCapabilities"]["close"].is_object();
-        self.can_title = init["agentCapabilities"]["sessionCapabilities"]["title"].is_object();
-        self.can_delete = init["agentCapabilities"]["sessionCapabilities"]["delete"].is_object();
+        let extensions = Extensions::negotiate(&init)?;
+        self.activity = extensions.activity;
+        self.agents = extensions.agents;
+        self.runtime = extensions.runtime;
+        self.can_close = extensions.close;
+        self.can_title = extensions.title;
+        self.can_delete = extensions.delete;
         if matches!(action, Action::Inspect) {
-            let caps = &init["agentCapabilities"];
-            let mut sessions = Vec::new();
-            if caps["loadSession"] == true {
-                sessions.push("load")
-            }
-            for name in ["list", "resume", "close", "delete", "title"] {
-                if caps["sessionCapabilities"][name].is_object() {
-                    sessions.push(name)
-                }
-            }
-            if self.runtime {
-                sessions.push("runtime snapshot");
-            }
-            if self.activity {
-                sessions.push("live activity");
-            }
-            let mut prompts = vec!["text"];
-            for (name, label) in [
-                ("image", "images"),
-                ("audio", "audio"),
-                ("embeddedContext", "embedded context"),
-            ] {
-                if caps["promptCapabilities"][name] == true {
-                    prompts.push(label)
-                }
-            }
-            let version = init["agentInfo"]["version"]
-                .as_str()
-                .filter(|s| {
-                    s.len() <= 48
-                        && s.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
-                })
-                .unwrap_or("unknown")
-                .to_owned();
-            let compatible = ["list", "resume", "load"]
-                .iter()
-                .all(|s| sessions.contains(s));
+            let report = inspect_report(&init, &extensions);
+            let compatible = conversations_supported(&report);
             self.tx
-                .send(Event::Capabilities(super::Capabilities {
-                    version,
-                    sessions,
-                    prompts,
-                }))
+                .send(Event::Capabilities(report))
                 .await
                 .map_err(|_| IO_ERROR)?;
             if !compatible {
@@ -387,6 +343,110 @@ impl Client {
         let params = json!({"cwd":self.launch.cwd,"mcpServers":servers});
         self.select_session(params, action).await
     }
+}
+
+/// Optional ACP extensions Mera may use. Every flag is off unless the agent
+/// advertised exactly that capability in its `initialize` result, so an older
+/// binary that omits `_meta` or `sessionCapabilities` keeps standard single-turn
+/// ACP v1 behavior: no `session/close`, no runtime snapshot (and therefore no
+/// idle connection reuse), no sub-agent cancellation and no rename or delete.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Extensions {
+    /// `_meta` `tars.dev/sessionRuntime`: enables `_tars/session/runtime`.
+    runtime: bool,
+    /// `_meta` `tars.dev/sessionActivity`: enables `_tars/session/activity`.
+    activity: bool,
+    /// `_meta` `tars.dev/sessionAgents`: enables sub-agent events and cancel.
+    agents: bool,
+    /// `sessionCapabilities.close`: enables `session/close`.
+    close: bool,
+    /// `sessionCapabilities.title`: enables `session/set_title`.
+    title: bool,
+    /// `sessionCapabilities.delete`: enables `session/delete`.
+    delete: bool,
+}
+
+impl Extensions {
+    /// ACP v1 with HTTP MCP is the baseline Mera cannot work without; the
+    /// optional extensions are read only after that check passes.
+    fn negotiate(init: &Value) -> Result<Self> {
+        if init["protocolVersion"] != 1
+            || init["agentCapabilities"]["mcpCapabilities"]["http"] != true
+        {
+            return Err("Need TARS ACP v1 with HTTP MCP support");
+        }
+        let caps = &init["agentCapabilities"];
+        let sessions = &caps["sessionCapabilities"];
+        Ok(Self {
+            runtime: caps["_meta"][KEY] == 1,
+            activity: caps["_meta"][activity::KEY] == 1,
+            agents: caps["_meta"][agents::KEY] == 1,
+            close: sessions["close"].is_object(),
+            title: sessions["title"].is_object(),
+            delete: sessions["delete"].is_object(),
+        })
+    }
+}
+
+/// The **Check** report in Settings → Agent. It lists only advertised items, so
+/// an older agent simply reports fewer rows and an unusable version falls back
+/// to `unknown`.
+fn inspect_report(init: &Value, extensions: &Extensions) -> Capabilities {
+    let caps = &init["agentCapabilities"];
+    let sessions_caps = &caps["sessionCapabilities"];
+    let mut sessions = Vec::new();
+    if caps["loadSession"] == true {
+        sessions.push("load")
+    }
+    for (name, advertised) in [
+        ("list", sessions_caps["list"].is_object()),
+        ("resume", sessions_caps["resume"].is_object()),
+        ("close", extensions.close),
+        ("delete", extensions.delete),
+        ("title", extensions.title),
+    ] {
+        if advertised {
+            sessions.push(name)
+        }
+    }
+    if extensions.runtime {
+        sessions.push("runtime snapshot");
+    }
+    if extensions.activity {
+        sessions.push("live activity");
+    }
+    let mut prompts = vec!["text"];
+    for (name, label) in [
+        ("image", "images"),
+        ("audio", "audio"),
+        ("embeddedContext", "embedded context"),
+    ] {
+        if caps["promptCapabilities"][name] == true {
+            prompts.push(label)
+        }
+    }
+    let version = init["agentInfo"]["version"]
+        .as_str()
+        .filter(|s| {
+            s.len() <= 48
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b".-+".contains(&b))
+        })
+        .unwrap_or("unknown")
+        .to_owned();
+    Capabilities {
+        version,
+        sessions,
+        prompts,
+    }
+}
+
+/// Conversations need listing, loading and resuming before **Check** reports
+/// success. These are baseline ACP v1 features, not optional extensions.
+fn conversations_supported(report: &Capabilities) -> bool {
+    ["list", "resume", "load"]
+        .iter()
+        .all(|name| report.sessions.contains(name))
 }
 
 /// Check a board write against the frozen selection and the live board.
@@ -916,5 +976,208 @@ mod tests {
         // The gate only hands out a grant; it never writes the board itself.
         assert_eq!(board_version(&f.workspace, &f.project).await, version);
         assert_eq!(grant_count(&f), 0);
+    }
+
+    // Optional `_tars/*` extension negotiation against older agent binaries.
+    // No real older TARS binary ships in the workspace, so these drive the
+    // negotiation used by `Client::open` from recorded `initialize` results.
+
+    /// An older agent: ACP v1 with HTTP MCP and the baseline session features
+    /// Mera needs, and nothing else. No `_meta` extensions, no
+    /// `close`/`title`/`delete`, no `promptCapabilities` and no `agentInfo`.
+    fn legacy_initialize() -> Value {
+        json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "mcpCapabilities": { "http": true },
+                "sessionCapabilities": { "list": {}, "resume": {} }
+            }
+        })
+    }
+
+    /// A current agent advertising every optional extension.
+    fn extended_initialize() -> Value {
+        json!({
+            "protocolVersion": 1,
+            "agentInfo": { "name": "tars", "version": "1.2.3-rc+4" },
+            "agentCapabilities": {
+                "loadSession": true,
+                "mcpCapabilities": { "http": true },
+                "_meta": { (KEY): 1, (activity::KEY): 1, (agents::KEY): 1 },
+                "sessionCapabilities": {
+                    "list": {}, "resume": {}, "close": {}, "delete": {}, "title": {}
+                },
+                "promptCapabilities": {
+                    "image": true, "audio": false, "embeddedContext": true
+                }
+            }
+        })
+    }
+
+    #[test]
+    fn legacy_agent_negotiates_with_every_optional_extension_off() {
+        let init = legacy_initialize();
+        let extensions = Extensions::negotiate(&init).expect("legacy agent negotiates");
+        assert_eq!(extensions, Extensions::default());
+        assert!(!extensions.runtime && !extensions.activity && !extensions.agents);
+        assert!(!extensions.close && !extensions.title && !extensions.delete);
+
+        let report = inspect_report(&init, &extensions);
+        assert_eq!(report.version, "unknown");
+        assert_eq!(report.sessions, ["load", "list", "resume"]);
+        assert_eq!(report.prompts, ["text"]);
+        assert!(
+            conversations_supported(&report),
+            "the compatibility check succeeds"
+        );
+    }
+
+    #[test]
+    fn initialize_without_http_mcp_is_refused() {
+        let base = "Need TARS ACP v1 with HTTP MCP support";
+        let mut no_http = legacy_initialize();
+        no_http["agentCapabilities"]["mcpCapabilities"]["http"] = json!(false);
+        assert_eq!(Extensions::negotiate(&no_http).unwrap_err(), base);
+
+        // Optional extensions never replace the HTTP MCP baseline.
+        let mut extended = extended_initialize();
+        extended["agentCapabilities"]
+            .as_object_mut()
+            .expect("capabilities object")
+            .remove("mcpCapabilities");
+        assert_eq!(Extensions::negotiate(&extended).unwrap_err(), base);
+
+        let mut future = extended_initialize();
+        future["protocolVersion"] = json!(2);
+        assert_eq!(Extensions::negotiate(&future).unwrap_err(), base);
+
+        let mut missing = legacy_initialize();
+        missing
+            .as_object_mut()
+            .expect("initialize object")
+            .remove("protocolVersion");
+        assert_eq!(Extensions::negotiate(&missing).unwrap_err(), base);
+    }
+
+    #[test]
+    fn optional_extensions_are_enabled_only_when_exactly_negotiated() {
+        let init = extended_initialize();
+        let all = Extensions::negotiate(&init).expect("extended agent negotiates");
+        assert_eq!(
+            all,
+            Extensions {
+                runtime: true,
+                activity: true,
+                agents: true,
+                close: true,
+                title: true,
+                delete: true,
+            }
+        );
+        let report = inspect_report(&init, &all);
+        assert_eq!(report.version, "1.2.3-rc+4");
+        assert_eq!(
+            report.sessions,
+            [
+                "load",
+                "list",
+                "resume",
+                "close",
+                "delete",
+                "title",
+                "runtime snapshot",
+                "live activity"
+            ]
+        );
+        assert_eq!(report.prompts, ["text", "images", "embedded context"]);
+
+        // Only the negotiated value `1` enables an extension: a boolean, a
+        // later version or a weaker session capability leaves it off, so no
+        // optional request is sent on a guess.
+        let mut drifted = init.clone();
+        drifted["agentCapabilities"]["_meta"][KEY] = json!(true);
+        drifted["agentCapabilities"]["_meta"][activity::KEY] = json!(2);
+        drifted["agentCapabilities"]["_meta"][agents::KEY] = json!("1");
+        drifted["agentCapabilities"]["sessionCapabilities"]["close"] = json!(true);
+        drifted["agentCapabilities"]["sessionCapabilities"]["title"] = json!("yes");
+        drifted["agentCapabilities"]["sessionCapabilities"]["delete"] = json!(1);
+        let extensions = Extensions::negotiate(&drifted).expect("still negotiates");
+        assert_eq!(
+            extensions,
+            Extensions {
+                runtime: false,
+                activity: false,
+                agents: false,
+                close: false,
+                title: false,
+                delete: false,
+            }
+        );
+        let report = inspect_report(&drifted, &extensions);
+        assert_eq!(report.sessions, ["load", "list", "resume"]);
+        assert_eq!(report.prompts, ["text", "images", "embedded context"]);
+
+        // One extension alone stays isolated from the other two.
+        let mut single = legacy_initialize();
+        single["agentCapabilities"]["_meta"] = json!({ (agents::KEY): 1 });
+        let extensions = Extensions::negotiate(&single).expect("one extension negotiates");
+        assert_eq!(
+            extensions,
+            Extensions {
+                agents: true,
+                ..Extensions::default()
+            }
+        );
+        assert_eq!(
+            inspect_report(&single, &extensions).sessions,
+            ["load", "list", "resume"]
+        );
+    }
+
+    #[test]
+    fn compatibility_check_requires_list_load_and_resume() {
+        let init = extended_initialize();
+        let extensions = Extensions::negotiate(&init).expect("extended agent negotiates");
+        assert!(conversations_supported(&inspect_report(&init, &extensions)));
+
+        let mut no_load = init.clone();
+        no_load["agentCapabilities"]["loadSession"] = json!(false);
+        assert!(!conversations_supported(&inspect_report(
+            &no_load,
+            &extensions
+        )));
+
+        let mut no_resume = init.clone();
+        no_resume["agentCapabilities"]["sessionCapabilities"]["resume"] = json!(true);
+        assert!(!conversations_supported(&inspect_report(
+            &no_resume,
+            &extensions
+        )));
+
+        let mut no_list = init.clone();
+        no_list["agentCapabilities"]["sessionCapabilities"]
+            .as_object_mut()
+            .expect("session capabilities object")
+            .remove("list");
+        assert!(!conversations_supported(&inspect_report(
+            &no_list,
+            &extensions
+        )));
+    }
+
+    #[test]
+    fn inspect_report_falls_back_to_an_unknown_version() {
+        let extensions = Extensions::negotiate(&extended_initialize()).expect("negotiates");
+        let long = "9".repeat(49);
+        for version in ["1.2.3\nfake", "0.1;drop", long.as_str()] {
+            let mut init = extended_initialize();
+            init["agentInfo"]["version"] = json!(version);
+            assert_eq!(inspect_report(&init, &extensions).version, "unknown");
+        }
+        assert_eq!(
+            inspect_report(&extended_initialize(), &extensions).version,
+            "1.2.3-rc+4"
+        );
     }
 }

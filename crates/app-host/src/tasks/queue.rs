@@ -1,3 +1,5 @@
+#[cfg(test)]
+use super::fixture;
 use super::{DailySummary, TaskFailure, TaskKind, TaskRecord, TaskResult};
 use crate::{
     AppHostError, AppHostResult, BoardService,
@@ -412,6 +414,12 @@ impl Queue {
         // Recovery writes, like submissions, belong to the worker even
         // when the client that opened the queue has already disconnected.
         let mut recovered = false;
+        #[cfg(test)]
+        let project_root = self
+            .path
+            .parent()
+            .expect("project task directory")
+            .to_path_buf();
         for record in &mut self.journal.records {
             if record.state == TaskState::Queued && record.kind == TaskKind::OfflineShell {
                 record.state = TaskState::Failed;
@@ -419,6 +427,10 @@ impl Queue {
                 record.updated_ms = now();
                 recovered = true;
             } else if record.state == TaskState::Running {
+                #[cfg(test)]
+                if record.kind == TaskKind::Artifact {
+                    fixture::discard_partial(&project_root, &record.id);
+                }
                 record.state = TaskState::Failed;
                 record.failure = Some(TaskFailure::Interrupted);
                 record.updated_ms = now();
@@ -550,6 +562,12 @@ async fn execute(boards: &BoardService, task: &TaskRecord) -> Result<TaskResult,
         TaskKind::OfflineShell => Err(TaskFailure::ApprovalExpired),
         #[cfg(test)]
         TaskKind::Wait => std::future::pending().await,
+        #[cfg(test)]
+        TaskKind::Artifact => {
+            let path = boards.board_path(&task.project);
+            let root = path.parent().ok_or(TaskFailure::ArtifactUnavailable)?;
+            fixture::execute(root, &task.id).await
+        }
         TaskKind::BoardSummary => {
             let path = boards.board_path(&task.project);
             if path.is_symlink() || !path.is_file() {
@@ -569,47 +587,361 @@ async fn execute(boards: &BoardService, task: &TaskRecord) -> Result<TaskResult,
         }
     }
 }
-
-#[tokio::test]
-async fn daily_occurrence_and_cursor_commit_together() {
+#[cfg(test)]
+mod tests {
+    use super::*;
     use crate::{WorkspaceHost, WorkspaceScope};
-    let dir = tempfile::tempdir().unwrap();
-    let host = WorkspaceHost::try_with_defaults(WorkspaceScope::new("daily"), dir.path())
+    use mera_core::command::CommandActorKind;
+    use std::fs;
+
+    fn actor() -> CommandActor {
+        CommandActor::new(CommandActorKind::Agent).with_id("tars")
+    }
+
+    async fn paths_for_test() -> (tempfile::TempDir, AppPaths, ProjectId) {
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::try_with_defaults(WorkspaceScope::new("task-queue"), dir.path())
+            .await
+            .unwrap();
+        let paths = host.project_service().paths().clone();
+        host.shutdown().await;
+        (dir, paths, ProjectId::new("default"))
+    }
+
+    async fn open_queue(paths: &AppPaths, project: &ProjectId) -> Queue {
+        Queue::open(paths, project, tokio::sync::watch::channel(()).0)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn daily_occurrence_and_cursor_commit_together() {
+        let (_dir, paths, project) = paths_for_test().await;
+        let mut q = open_queue(&paths, &project).await;
+        let before = "2026-11-01T13:59:59Z".parse().unwrap();
+        let due = "2026-11-01T14:00:00Z".parse().unwrap();
+        q.journal.daily = Some(DailySummary::new("America/New_York".into(), before).unwrap());
+        q.tick(before, false).await.unwrap();
+        assert!(q.journal.records.is_empty());
+        q.tick(due, false).await.unwrap();
+        drop(q);
+        let mut q = open_queue(&paths, &project).await;
+        q.tick(due, false).await.unwrap();
+        assert_eq!(q.journal.records.len(), 1);
+        assert_eq!(
+            q.journal.records[0].id,
+            format!("daily-{}", due.as_millisecond())
+        );
+        assert_eq!(q.journal.records[0].kind, TaskKind::BoardSummary);
+        q.tick("2026-11-05T15:00:00Z".parse().unwrap(), true)
+            .await
+            .unwrap();
+        drop(q);
+        let q = open_queue(&paths, &project).await;
+        assert_eq!(q.journal.records.len(), 1);
+        let daily = q.journal.daily.unwrap();
+        assert_eq!(
+            daily.next,
+            "2026-11-06T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_eq!(
+            daily.last_skipped,
+            Some("2026-11-05T14:00:00Z".parse().unwrap())
+        );
+    }
+
+    #[tokio::test]
+    async fn daily_dst_transitions_and_duplicate_ticks_execute_once() {
+        let (_dir, paths, project) = paths_for_test().await;
+        let mut q = open_queue(&paths, &project).await;
+        let before_spring: jiff::Timestamp = "2026-03-06T15:00:00Z".parse().unwrap();
+        q.journal.daily =
+            Some(DailySummary::new("America/New_York".into(), before_spring).unwrap());
+        // 2026-03-08 is the spring-forward day: local 09:00 moves to 13:00Z.
+        let spring_due: jiff::Timestamp = "2026-03-07T14:00:00Z".parse().unwrap();
+        assert_eq!(q.journal.daily.as_ref().unwrap().next, spring_due);
+        q.tick(spring_due, false).await.unwrap();
+        q.tick(spring_due, false).await.unwrap();
+        assert_eq!(q.journal.records.len(), 1);
+        assert_eq!(
+            q.journal.records[0].id,
+            format!("daily-{}", spring_due.as_millisecond())
+        );
+        let after_spring = q.journal.daily.clone().unwrap();
+        assert_eq!(
+            after_spring.next,
+            "2026-03-08T13:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_eq!(after_spring.last_skipped, None);
+        // Repeating an old due instant or ticking before the next one is ignored.
+        q.tick(spring_due, false).await.unwrap();
+        q.tick("2026-03-08T12:59:59Z".parse().unwrap(), false)
+            .await
+            .unwrap();
+        assert_eq!(q.journal.records.len(), 1);
+        // 2026-11-01 is the fall-back day: local 09:00 moves from 13:00Z to 14:00Z.
+        q.journal.daily = Some(DailySummary {
+            zone: "America/New_York".into(),
+            next: "2026-10-31T13:00:00Z".parse().unwrap(),
+            last_skipped: None,
+        });
+        let fall_due: jiff::Timestamp = "2026-10-31T13:00:00Z".parse().unwrap();
+        q.tick(fall_due, false).await.unwrap();
+        q.tick(fall_due, false).await.unwrap();
+        assert_eq!(q.journal.records.len(), 2);
+        assert_eq!(
+            q.journal.daily.as_ref().unwrap().next,
+            "2026-11-01T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        let fall_back: jiff::Timestamp = "2026-11-01T14:00:00Z".parse().unwrap();
+        q.tick(fall_back, false).await.unwrap();
+        q.tick(fall_back, false).await.unwrap();
+        assert_eq!(q.journal.records.len(), 3);
+        assert_eq!(
+            q.journal.daily.as_ref().unwrap().next,
+            "2026-11-02T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        // Reopening and replaying the same due instants never duplicates records.
+        drop(q);
+        let mut q = open_queue(&paths, &project).await;
+        q.tick(fall_due, false).await.unwrap();
+        q.tick(fall_back, false).await.unwrap();
+        assert_eq!(q.journal.records.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn restart_skips_overdue_occurrences_and_records_latest_missed_date() {
+        let (_dir, paths, project) = paths_for_test().await;
+        let mut q = open_queue(&paths, &project).await;
+        let start: jiff::Timestamp = "2026-03-06T15:00:00Z".parse().unwrap();
+        q.journal.daily = Some(DailySummary::new("America/New_York".into(), start).unwrap());
+        assert_eq!(
+            q.journal.daily.as_ref().unwrap().next,
+            "2026-03-07T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        q.save().await.unwrap();
+        drop(q);
+        // Reopen at 2026-03-09 10:00 EDT after local 09:00 was missed while closed.
+        let mut q = open_queue(&paths, &project).await;
+        let reopened: jiff::Timestamp = "2026-03-09T14:00:00Z".parse().unwrap();
+        q.tick(reopened, true).await.unwrap();
+        assert!(q.journal.records.is_empty());
+        let daily = q.journal.daily.clone().unwrap();
+        assert_eq!(
+            daily.next,
+            "2026-03-10T13:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_eq!(
+            daily.last_skipped,
+            Some("2026-03-09T13:00:00Z".parse().unwrap())
+        );
+        // Repeated recovery ticks are idempotent.
+        q.tick(reopened, true).await.unwrap();
+        assert_eq!(q.journal.daily, Some(daily));
+        assert!(q.journal.records.is_empty());
+        // Before today's 09:00, the latest missed date is yesterday.
+        q.journal.daily = Some(DailySummary {
+            zone: "America/New_York".into(),
+            next: "2026-03-07T14:00:00Z".parse().unwrap(),
+            last_skipped: None,
+        });
+        q.tick("2026-03-09T12:00:00Z".parse().unwrap(), true)
+            .await
+            .unwrap();
+        let before_nine = q.journal.daily.clone().unwrap();
+        assert_eq!(
+            before_nine.next,
+            "2026-03-09T13:00:00Z".parse::<jiff::Timestamp>().unwrap()
+        );
+        assert_eq!(
+            before_nine.last_skipped,
+            Some("2026-03-08T13:00:00Z".parse().unwrap())
+        );
+        assert!(q.journal.records.is_empty());
+        drop(q);
+        let q = open_queue(&paths, &project).await;
+        assert_eq!(q.journal.daily, Some(before_nine));
+        assert!(q.journal.records.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scheduled_and_fixture_tasks_never_inherit_or_serialize_shell_grants() {
+        let (_dir, paths, project) = paths_for_test().await;
+        let mut q = open_queue(&paths, &project).await;
+        // A command job cannot be queued without a live one-shot approval.
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Submit(
+            actor(),
+            TaskKind::OfflineShell,
+            None,
+            None,
+            tx,
+        ))
         .await
         .unwrap();
-    let project = ProjectId::new("default");
-    let paths = host.project_service().paths().clone();
-    host.shutdown().await;
-    let open = || Queue::open(&paths, &project, tokio::sync::watch::channel(()).0);
-    let mut q = open().await.unwrap();
-    let before = "2026-11-01T13:59:59Z".parse().unwrap();
-    let due = "2026-11-01T14:00:00Z".parse().unwrap();
-    q.journal.daily = Some(DailySummary::new("America/New_York".into(), before).unwrap());
-    q.tick(before, false).await.unwrap();
-    assert!(q.journal.records.is_empty());
-    q.tick(due, false).await.unwrap();
-    drop(q);
-    let mut q = open().await.unwrap();
-    q.tick(due, false).await.unwrap();
-    assert_eq!(q.journal.records.len(), 1);
-    assert_eq!(
-        q.journal.records[0].id,
-        format!("daily-{}", due.as_millisecond())
-    );
-    assert_eq!(q.journal.records[0].kind, TaskKind::BoardSummary);
-    q.tick("2026-11-05T15:00:00Z".parse().unwrap(), true)
+        assert!(rx.await.unwrap().is_err());
+        assert!(q.journal.records.is_empty());
+        // A scheduled occurrence is always a read-only board summary.
+        let due: jiff::Timestamp = "2026-12-20T14:00:00Z".parse().unwrap();
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::SetDaily(
+            Some(DailySummary {
+                zone: "America/New_York".into(),
+                next: due,
+                last_skipped: None,
+            }),
+            tx,
+        ))
         .await
         .unwrap();
-    drop(q);
-    let q = open().await.unwrap();
-    assert_eq!(q.journal.records.len(), 1);
-    let daily = q.journal.daily.unwrap();
-    assert_eq!(
-        daily.next,
-        "2026-11-06T14:00:00Z".parse::<jiff::Timestamp>().unwrap()
-    );
-    assert_eq!(
-        daily.last_skipped,
-        Some("2026-11-05T14:00:00Z".parse().unwrap())
-    );
+        rx.await.unwrap().unwrap();
+        q.tick(due, false).await.unwrap();
+        let daily = q
+            .journal
+            .records
+            .iter()
+            .find(|r| r.id == format!("daily-{}", due.as_millisecond()))
+            .unwrap()
+            .clone();
+        assert_eq!(daily.kind, TaskKind::BoardSummary);
+        assert_eq!(
+            daily.actor,
+            CommandActor::new(CommandActorKind::System).with_id("daily-summary")
+        );
+        assert!(daily.request.is_none() && daily.origin.is_none());
+        // Fixture artifact jobs also carry no shell authority.
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Submit(actor(), TaskKind::Artifact, None, None, tx))
+            .await
+            .unwrap();
+        let artifact = rx.await.unwrap().unwrap();
+        assert!(q.grants.is_empty());
+        assert!(!q.grants.contains_key(&daily.id));
+        assert!(!q.grants.contains_key(&artifact.id));
+        // The journal has no grant field and no command text.
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&q.path).unwrap()).unwrap();
+        assert!(saved.get("grants").is_none());
+        assert_eq!(saved["records"][0]["kind"], "BoardSummary");
+        assert_eq!(saved["records"][1]["kind"], "Artifact");
+        let daily_json = saved["daily"].as_object().unwrap();
+        assert!(
+            daily_json
+                .keys()
+                .all(|key| matches!(key.as_str(), "zone" | "next" | "last_skipped"))
+        );
+        // Reopening never restores an in-memory grant.
+        drop(q);
+        let q = open_queue(&paths, &project).await;
+        assert!(q.grants.is_empty());
+        assert_eq!(q.journal.records.len(), 2);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn daily_occurrence_never_reuses_a_live_shell_grant() {
+        use crate::offline::{ApprovedCommand, OfflineRoot};
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::try_with_defaults(WorkspaceScope::new("daily-grant"), dir.path())
+            .await
+            .unwrap();
+        let project = ProjectId::new("default");
+        let folder = host
+            .project_service()
+            .add_folder(&project, cwd.path())
+            .await
+            .unwrap();
+        let service = host.task_service();
+        let make_grant = |command: &str| {
+            ApprovedCommand::new(
+                project.clone(),
+                OfflineRoot::new(cwd.path().canonicalize().unwrap(), vec![]).unwrap(),
+                vec![folder.clone()],
+                command.into(),
+                service.command_scope(),
+            )
+            .unwrap()
+        };
+        let grant = make_grant("echo grant-command-marker");
+        let stray = make_grant("echo stray-command");
+        let paths = host.project_service().paths().clone();
+        host.shutdown().await;
+        let mut q = open_queue(&paths, &project).await;
+        // A one-shot shell approval cannot be attached to a fixture artifact job.
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Submit(
+            actor(),
+            TaskKind::Artifact,
+            Some(Box::new(stray)),
+            None,
+            tx,
+        ))
+        .await
+        .unwrap();
+        assert!(rx.await.unwrap().is_err());
+        assert!(q.grants.is_empty());
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Submit(
+            actor(),
+            TaskKind::OfflineShell,
+            Some(Box::new(grant)),
+            None,
+            tx,
+        ))
+        .await
+        .unwrap();
+        let shell = rx.await.unwrap().unwrap();
+        assert!(q.grants.contains_key(&shell.id));
+        assert_eq!(q.grants.len(), 1);
+        let due: jiff::Timestamp = "2026-12-20T14:00:00Z".parse().unwrap();
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::SetDaily(
+            Some(DailySummary {
+                zone: "America/New_York".into(),
+                next: due,
+                last_skipped: None,
+            }),
+            tx,
+        ))
+        .await
+        .unwrap();
+        rx.await.unwrap().unwrap();
+        q.tick(due, false).await.unwrap();
+        let daily = q
+            .journal
+            .records
+            .iter()
+            .find(|r| r.id == format!("daily-{}", due.as_millisecond()))
+            .unwrap()
+            .clone();
+        assert_eq!(daily.kind, TaskKind::BoardSummary);
+        assert_eq!(
+            daily.actor,
+            CommandActor::new(CommandActorKind::System).with_id("daily-summary")
+        );
+        // The scheduled occurrence neither consumes nor creates a grant.
+        assert_eq!(q.grants.len(), 1);
+        assert!(q.grants.contains_key(&shell.id));
+        assert!(!q.grants.contains_key(&daily.id));
+        // Cancelling the scheduled record leaves the shell grant untouched.
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Cancel(daily.id.clone(), None, tx))
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap().unwrap().state, TaskState::Cancelled);
+        assert!(q.grants.contains_key(&shell.id));
+        // Command text is never journaled.
+        let saved = fs::read_to_string(&q.path).unwrap();
+        assert!(!saved.contains("grant-command-marker"));
+        assert!(!saved.contains("command"));
+        let (tx, rx) = oneshot::channel();
+        q.handle(Message::Cancel(shell.id.clone(), None, tx))
+            .await
+            .unwrap();
+        assert_eq!(rx.await.unwrap().unwrap().state, TaskState::Cancelled);
+        assert!(q.grants.is_empty());
+        drop(q);
+        let q = open_queue(&paths, &project).await;
+        assert!(q.grants.is_empty());
+    }
 }

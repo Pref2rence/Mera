@@ -2,6 +2,8 @@
 //! Only typed, restart-safe requests can be recovered from disk.
 mod daily;
 pub use daily::DailySummary;
+#[cfg(test)]
+mod fixture;
 mod queue;
 mod service;
 
@@ -20,14 +22,21 @@ pub enum TaskKind {
     OfflineShell,
     #[cfg(test)]
     Wait,
+    #[cfg(test)]
+    Artifact,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TaskResult {
     OfflineShell,
     BoardSummary {
         version: DocumentVersion,
         items: usize,
+    },
+    #[cfg(test)]
+    Artifact {
+        progress: u32,
+        reference: String,
     },
 }
 
@@ -38,6 +47,8 @@ pub enum TaskFailure {
     ApprovalExpired,
     CommandFailed,
     TimedOut,
+    #[cfg(test)]
+    ArtifactUnavailable,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
