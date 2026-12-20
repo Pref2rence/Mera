@@ -96,7 +96,7 @@ impl Settings {
             || profile.join("config.toml").is_symlink()
             || !profile.join("config.toml").is_file()
         {
-            return Err("Open Settings → Agent to configure TARS");
+            return Err("Open Settings → TARS Model to configure TARS");
         }
         Ok((self.binary.clone(), Model::load(&profile)?))
     }

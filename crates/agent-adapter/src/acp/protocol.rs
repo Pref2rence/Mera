@@ -17,7 +17,7 @@ use tokio::{
     time::timeout,
 };
 
-const IO_ERROR: &str = "TARS disconnected. Check the ACP executable in Settings → Agent.";
+const IO_ERROR: &str = "TARS disconnected. Check the ACP executable in Settings → TARS Model.";
 const INVALID: &str = "Invalid ACP response";
 const LIMIT: u64 = 2 * 1024 * 1024;
 

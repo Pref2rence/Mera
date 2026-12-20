@@ -851,11 +851,22 @@ impl HostBridge {
     }
 
     pub fn add_note(&self, x: i64, y: i64, content: String) -> Result<(), AppHostError> {
+        self.add_note_sized(x, y, 280, 140, content)
+    }
+
+    pub fn add_note_sized(
+        &self,
+        x: i64,
+        y: i64,
+        width: i64,
+        height: i64,
+        content: String,
+    ) -> Result<(), AppHostError> {
         let cmd = BoardCommand::AddItem {
             item_id: self.next_item_id("note"),
             kind: BoardItemKind::Note { content },
             position: BoardItemPosition::new(x, y),
-            size: BoardItemSize::new(280, 140),
+            size: BoardItemSize::new(width.max(160) as u64, height.max(100) as u64),
         };
         self.apply_commands_blocking(vec![cmd])
     }

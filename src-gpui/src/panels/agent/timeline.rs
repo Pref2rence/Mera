@@ -9,6 +9,7 @@ pub(super) struct TimelineState {
     pub items: Vec<TimelineItem>,
     pub expanded_tools: HashSet<String>,
     pub expanded_thoughts: HashSet<usize>,
+    pub undone_tools: HashSet<String>,
     bytes: usize,
     streaming_assistant: bool,
     streaming_thought: bool,
@@ -19,6 +20,7 @@ impl TimelineState {
         self.items.clear();
         self.expanded_tools.clear();
         self.expanded_thoughts.clear();
+        self.undone_tools.clear();
         self.bytes = 0;
         self.streaming_assistant = false;
         self.streaming_thought = false;

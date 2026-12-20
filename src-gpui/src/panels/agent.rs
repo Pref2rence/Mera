@@ -16,6 +16,7 @@ use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -904,7 +905,12 @@ impl AgentPanel {
         let active_pill = if self.running && a.phase == Phase::Running {
             let mut parts = Vec::new();
             if !a.tools.is_empty() {
-                parts.push(format!("{} tools", a.tools.len()));
+                let n = a.tools.len();
+                parts.push(if n == 1 {
+                    "1 tool".into()
+                } else {
+                    format!("{n} tools")
+                });
             }
             if let Some(bg) = a.background.filter(|n| *n > 0) {
                 parts.push(format!("{bg} bg"));
@@ -1331,7 +1337,14 @@ impl AgentPanel {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(div().text_sm().text_color(p.fg).child(text.clone()))
+                    .w_full()
+                    .min_w_0()
+                    .child(
+                        TextView::markdown(("assistant-md", index), text.clone())
+                            .selectable(true)
+                            .text_sm()
+                            .text_color(p.fg),
+                    )
                     .child(
                         div().flex().justify_start().child(
                             Button::new(("pin-reply", index))
@@ -1401,6 +1414,8 @@ impl AgentPanel {
                     .and_then(|name| name.to_str())
                     .map(str::to_owned);
                 let tool_id = id.clone();
+                let undo_tool_id = id.clone();
+                let was_undone = self.timeline.undone_tools.contains(id);
                 let links = timeline::extract_tool_links(detail.as_deref());
                 let matched_ids: Vec<BoardItemId> = {
                     let store = self.store.read(cx);
@@ -1416,7 +1431,8 @@ impl AgentPanel {
                         })
                         .collect()
                 };
-                let can_undo = status_text == "completed"
+                let can_undo = !was_undone
+                    && status_text == "completed"
                     && (links.history_entry_id.is_some() || !matched_ids.is_empty())
                     && self.store.read(cx).can_undo();
                 let undo_entry = links
@@ -1504,6 +1520,9 @@ impl AgentPanel {
                                                 })),
                                         )
                                     })
+                                    .when(was_undone, |row| {
+                                        row.child(div().text_xs().text_color(p.fg3).child("Undone"))
+                                    })
                                     .when(can_undo, |row| {
                                         row.child(
                                             Button::new(("tool-undo", index))
@@ -1512,9 +1531,35 @@ impl AgentPanel {
                                                 .tooltip("Undo this board change")
                                                 .on_click(cx.listener(move |panel, _, _, cx| {
                                                     let expected = undo_entry.clone();
-                                                    panel.store.update(cx, |store, cx| {
-                                                        store.undo_entry(expected, cx);
-                                                    });
+                                                    let undone_id = undo_tool_id.clone();
+                                                    let bridge = std::sync::Arc::clone(
+                                                        panel.store.read(cx).bridge(),
+                                                    );
+                                                    cx.spawn(async move |this, cx| {
+                                                        let result = cx
+                                                            .background_executor()
+                                                            .spawn(async move {
+                                                                bridge.undo_entry(expected)
+                                                            })
+                                                            .await;
+                                                        let _ = this.update(cx, |panel, cx| {
+                                                            match result {
+                                                                Ok(true) => {
+                                                                    panel
+                                                                        .timeline
+                                                                        .undone_tools
+                                                                        .insert(undone_id);
+                                                                    panel.persist_timeline(cx);
+                                                                }
+                                                                Ok(false) => {}
+                                                                Err(err) => {
+                                                                    panel.status = err.to_string();
+                                                                }
+                                                            }
+                                                            cx.notify();
+                                                        });
+                                                    })
+                                                    .detach();
                                                     cx.stop_propagation();
                                                 })),
                                         )
@@ -2658,12 +2703,16 @@ impl Render for AgentPanel {
                     .children(timeline_elements),
             )
             .when_some(self.approval.as_ref(), |el, (preview, _)| {
+                let mono = cx.theme().mono_font_family.clone();
                 el.child(
                     div()
                         .flex()
                         .flex_col()
                         .gap_2()
                         .p_2p5()
+                        .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .rounded(px(RADIUS_SM))
                         .bg(p.agent_soft)
                         .border_1()
@@ -2671,11 +2720,22 @@ impl Render for AgentPanel {
                         .child(
                             div()
                                 .id("tars-preview")
+                                .w_full()
+                                .min_w_0()
                                 .max_h(px(210.))
-                                .overflow_y_scrollbar()
+                                .overflow_scrollbar()
+                                .font_family(mono)
                                 .text_xs()
                                 .text_color(p.fg)
-                                .child(preview.clone()),
+                                .child(div().flex().flex_col().px_0p5().children(
+                                    preview.split('\n').map(|line| {
+                                        div().whitespace_nowrap().child(if line.is_empty() {
+                                            " ".to_owned()
+                                        } else {
+                                            line.to_owned()
+                                        })
+                                    }),
+                                )),
                         )
                         .child(
                             div()
@@ -2746,8 +2806,9 @@ fn runtime_summary(state: RuntimeSnapshot) -> String {
         } else {
             "unavailable"
         };
+        let label = if server.tools == 1 { "tool" } else { "tools" };
         lines.push(format!(
-            "MCP · {} · {status} · {} tools",
+            "MCP · {} · {status} · {} {label}",
             server.id, server.tools
         ));
     }

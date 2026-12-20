@@ -146,7 +146,7 @@ pub(super) async fn prepare(
     let home = s
         .home
         .canonicalize()
-        .map_err(|_| "Open Settings → Agent to configure TARS")?;
+        .map_err(|_| "Open Settings → TARS Model to configure TARS")?;
     let profile = home.join("profile");
     let app = s
         .app_data

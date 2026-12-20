@@ -680,6 +680,20 @@ impl BoardStore {
         self.dispatch_bg(cx, move |bridge| bridge.add_note(x, y, content));
     }
 
+    pub fn add_note_sized(
+        &mut self,
+        x: i64,
+        y: i64,
+        width: i64,
+        height: i64,
+        content: String,
+        cx: &mut Context<Self>,
+    ) {
+        self.dispatch_bg(cx, move |bridge| {
+            bridge.add_note_sized(x, y, width, height, content)
+        });
+    }
+
     pub fn move_items(&mut self, moves: Vec<(BoardItemId, i64, i64)>, cx: &mut Context<Self>) {
         if moves.is_empty() {
             return;
@@ -705,14 +719,6 @@ impl BoardStore {
 
     pub fn undo(&mut self, cx: &mut Context<Self>) {
         self.dispatch_bg(cx, |bridge| bridge.undo().map(|_| ()));
-    }
-
-    pub fn undo_entry(
-        &mut self,
-        expected: Option<mera_core::model::HistoryEntryId>,
-        cx: &mut Context<Self>,
-    ) {
-        self.dispatch_bg(cx, move |bridge| bridge.undo_entry(expected).map(|_| ()));
     }
 
     pub fn redo(&mut self, cx: &mut Context<Self>) {

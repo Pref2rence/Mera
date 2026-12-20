@@ -136,8 +136,16 @@ impl MeraWorkbench {
             cx.subscribe(&agent, |this, _, event: &panels::PinReplyToCanvas, cx| {
                 let (cx_w, cy_w) = this.canvas.read(cx).viewport_center_world();
                 let content = event.0.clone();
+                let (width, height) = estimate_note_size(&content);
                 this.store.update(cx, |store, cx| {
-                    store.add_note(cx_w - 140, cy_w - 70, content, cx);
+                    store.add_note_sized(
+                        cx_w - width / 2,
+                        cy_w - height / 2,
+                        width,
+                        height,
+                        content,
+                        cx,
+                    );
                 });
             });
 
@@ -1305,6 +1313,29 @@ fn resolve_gpui_dir_override() -> Option<PathBuf> {
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+/// Estimate a board note box that wraps prose and unbroken JSON tokens without clipping.
+fn estimate_note_size(content: &str) -> (i64, i64) {
+    let total_cols: usize = content
+        .chars()
+        .map(|c| if c.is_ascii() { 1 } else { 2 })
+        .sum();
+    let (width, cols_per_line) = if total_cols > 140 {
+        (360_i64, 42_usize)
+    } else {
+        (280_i64, 32_usize)
+    };
+    let mut lines = 0_usize;
+    for raw_line in content.split('\n') {
+        let line_cols: usize = raw_line
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum();
+        lines += line_cols.max(1).div_ceil(cols_per_line);
+    }
+    let height = (lines as i64 * 20 + 44).clamp(140, 520);
+    (width, height)
+}
+
 #[cfg(target_os = "macos")]
 const COMMAND_PALETTE_KEYSTROKE: &str = "cmd-k";
 #[cfg(not(target_os = "macos"))]
@@ -1349,4 +1380,18 @@ fn main() {
         });
 
     bridge_for_exit.shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::estimate_note_size;
+
+    #[test]
+    fn estimate_note_size_grows_for_long_json_replies() {
+        assert_eq!(estimate_note_size("Short note"), (280, 140));
+        let long_json = r#"Done! Tool output received: {"version":2,"history_entry_id":"board-history:batch-board-18f2d33b63f987b0-2","board_item_ids":["item-note-8faa332d08ab8fee24cd6b0bbcab9f59"],"item_ids":["item-note-8faa332d08ab8fee24cd6b0bbcab9f59"]}"#;
+        let (w, h) = estimate_note_size(long_json);
+        assert_eq!(w, 360);
+        assert!(h >= 160, "expected taller note for long reply, got {h}");
+    }
 }
