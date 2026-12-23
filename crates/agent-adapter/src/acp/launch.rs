@@ -186,6 +186,7 @@ pub(super) async fn prepare(
     if s.home.starts_with(&app) || s.home.starts_with(&data) {
         return Err("Keep Mera TARS settings outside Mera app data");
     }
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

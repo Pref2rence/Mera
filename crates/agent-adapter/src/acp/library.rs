@@ -40,6 +40,7 @@ fn directory(path: &Path, create: bool) -> Result<bool> {
         Ok(m) if m.is_dir() => Ok(true),
         Err(e) if e.kind() == ErrorKind::NotFound => {
             if create {
+                #[cfg_attr(not(unix), allow(unused_mut))]
                 let mut builder = fs::DirBuilder::new();
                 #[cfg(unix)]
                 {

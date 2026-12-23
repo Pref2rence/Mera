@@ -308,6 +308,7 @@ pub(super) fn read_toml(path: &Path) -> Result<Value> {
 
 fn write_atomic_toml(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().ok_or("Invalid TARS config directory")?;
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     {

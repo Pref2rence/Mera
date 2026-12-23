@@ -145,6 +145,7 @@ impl Settings {
         {
             return Err("Use a private Mera TARS home outside app data");
         }
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut builder = fs::DirBuilder::new();
         #[cfg(unix)]
         {
