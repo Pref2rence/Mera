@@ -164,6 +164,31 @@ fn read_board(path: &Path) -> Value {
     serde_json::from_str(&fs::read_to_string(path).expect("board file")).expect("board json")
 }
 
+/// Every `*.port` model-proxy marker file under `root`, recursively and never
+/// following symlinks. The direct TARS architecture must leave none behind.
+fn port_files(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() {
+                pending.push(path);
+            } else if path.extension().is_some_and(|ext| ext == "port") {
+                found.push(path);
+            }
+        }
+    }
+    found.sort();
+    found
+}
+
 async fn activity_records(host: &WorkspaceHost, project: &ProjectId) -> Vec<Value> {
     let result = host
         .operation_service()
@@ -956,7 +981,7 @@ async fn mod_visibility_changes_push_tool_list_changed_notification() {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "set MERA_TARS_BIN to an ACP-capable TARS executable"]
+#[ignore = "requires MERA_TARS_BIN pointing to an ACP-capable TARS executable"]
 async fn hosted_tars() {
     use mera_agent_adapter::acp::{Access, Event, Settings, Turn};
     let project = ProjectId::new("default");
@@ -1077,11 +1102,18 @@ async fn hosted_tars() {
         }),
     );
     let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    // Mera's own store/library home stays a separate temp dir. The pinned temp
+    // `tars_home` holds `config.toml` and a 0600 `credentials.toml` directly, so
+    // profile reads/writes and `tars auth` never reach real `~/.tars` or any
+    // ambient `TARS_HOME`.
     let home = tempfile::tempdir().unwrap();
-    let profile = home.path().join("profile");
-    fs::create_dir(&profile).unwrap();
+    let tars_home = tempfile::tempdir().unwrap();
+    let tars_dir = tars_home.path();
+    let skills_dir = home.path().join("library").join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    let skills_dir = fs::canonicalize(&skills_dir).unwrap();
     fs::write(
-        profile.join("config.toml"),
+        tars_dir.join("config.toml"),
         format!(
             r#"version=1
 default_profile="test"
@@ -1090,7 +1122,10 @@ provider="openai-chat"
 model="fixture"
 context_window=32000
 endpoint="http://{addr}/chat"
-"#
+skill_dirs=["{}"]
+include_workspace_skills=false
+"#,
+            skills_dir.display()
         ),
     )
     .unwrap();
@@ -1098,7 +1133,7 @@ endpoint="http://{addr}/chat"
         .create_new(true)
         .write(true)
         .mode(0o600)
-        .open(profile.join("credentials.toml"))
+        .open(tars_dir.join("credentials.toml"))
         .unwrap()
         .write_all(b"version=1\n[credentials.test]\napi_key='fake-test-only'\n")
         .unwrap();
@@ -1111,9 +1146,24 @@ endpoint="http://{addr}/chat"
             .pop(),
         access: Access::Read,
         app_data: h.base.clone(),
-        binary: std::env::var_os("MERA_TARS_BIN").unwrap().into(),
+        binary: std::env::var_os("MERA_TARS_BIN")
+            .expect("set MERA_TARS_BIN to an ACP-capable TARS executable")
+            .into(),
         home: home.path().into(),
+        tars_home: tars_dir.to_path_buf(),
     };
+    // The direct config/auth path is the pinned temp dir, never `~/.tars` or an
+    // ambient `TARS_HOME`.
+    assert_eq!(settings.tars_config_dir().unwrap(), tars_dir.to_path_buf());
+    assert_eq!(
+        settings.tars_config_path().unwrap(),
+        tars_dir.join("config.toml")
+    );
+    assert_eq!(
+        settings.global_default_profile().as_deref(),
+        Some("test"),
+        "the global default_profile starts as test"
+    );
     let desktop = mera_agent_adapter::acp::Desktop::default();
     use mera_agent_adapter::acp::Phase;
     let activity = desktop.activity();
@@ -1121,11 +1171,6 @@ endpoint="http://{addr}/chat"
     let mut pid = None;
     let mut saved = None;
     for i in 0..4 {
-        if i == 1 {
-            // Adopt the same model in desktop settings and resume the original store.
-            let (binary, fields) = settings.current().unwrap();
-            settings.save(&binary, &fields, "", false).unwrap();
-        }
         let cancel = tokio_util::sync::CancellationToken::new();
         let prompt = match i {
             2 => "cancel probe".to_owned(),
@@ -1157,7 +1202,8 @@ endpoint="http://{addr}/chat"
                 | Event::Usage(..)
                 | Event::Notice(..)
                 | Event::Thought(_)
-                | Event::Delegation(_) => {}
+                | Event::Delegation(_)
+                | Event::TurnChanges(_) => {}
                 Event::Capabilities(_) | Event::Conversations(..) | Event::History(_) => {
                     panic!("unexpected replay")
                 }
@@ -1184,6 +1230,7 @@ endpoint="http://{addr}/chat"
                     asked = true;
                     decision.send(i == 1).unwrap();
                 }
+                Event::WorkspaceTrustConfirmed { .. } => {}
                 Event::Finished(result) => {
                     assert_eq!(result, Ok(if i == 2 { "Cancelled" } else { "Ready" }));
                     break;
@@ -1194,7 +1241,14 @@ endpoint="http://{addr}/chat"
         assert_eq!(stores.len(), 1);
         let id =
             fs::read_to_string(stores[0].as_ref().unwrap().path().join("mera-session")).unwrap();
+        // Session continuity: every turn reuses the single persisted session
+        // store, and the global default_profile is never mutated.
         assert_eq!(saved.get_or_insert(id.clone()), &id);
+        assert_eq!(
+            settings.global_default_profile().as_deref(),
+            Some("test"),
+            "turn {i} left the global default_profile at test"
+        );
         assert_eq!(asked, i != 2);
         assert_eq!(
             activity.borrow().phase,
@@ -1209,7 +1263,10 @@ endpoint="http://{addr}/chat"
         let current = desktop.idle_process_id();
         match i {
             0 => pid = Some(current.expect("parked process")),
-            1 => assert_eq!(current, pid, "same process despite profile migration"),
+            1 => assert_eq!(
+                current, pid,
+                "same process across turns while the config fingerprint is unchanged"
+            ),
             2 => assert_eq!(current, None, "cancellation retires the process"),
             _ => assert_ne!(current.expect("reconnected"), pid.unwrap()),
         }
@@ -1229,18 +1286,9 @@ endpoint="http://{addr}/chat"
     use mera_agent_adapter::acp::{Action, History};
     desktop.shutdown().await;
     assert_eq!(desktop.idle_process_id(), None);
-    // Verify both the idle deadline and explicit panel disconnect release
-    // the model port. A transient lock on the slot is not proof of cleanup.
-    let port_path = fs::read_dir(home.path())
-        .unwrap()
-        .flatten()
-        .map(|e| e.path())
-        .find(|p| p.extension().is_some_and(|v| v == "port"))
-        .unwrap();
-    let port = fs::read_to_string(port_path)
-        .unwrap()
-        .parse::<u16>()
-        .unwrap();
+    // Verify both the idle deadline and an explicit panel disconnect release
+    // the parked direct ACP process. A transient lock on the slot is not proof
+    // of cleanup, so wait for the child to be gone and the phase to settle.
     for explicit in [false, true] {
         let short = if explicit {
             mera_agent_adapter::acp::Desktop::default()
@@ -1249,6 +1297,7 @@ endpoint="http://{addr}/chat"
                 150,
             ))
         };
+        let short_activity = short.activity();
         let mut restore = short.request(
             h.host.clone(),
             project.clone(),
@@ -1263,20 +1312,31 @@ endpoint="http://{addr}/chat"
             }
         }
         assert!(short.idle_process_id().is_some());
-        let bind = || std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port));
-        assert!(bind().is_err());
         if explicit {
             short.disconnect();
         }
         tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            while bind().is_err() {
+            while short.idle_process_id().is_some()
+                || short_activity.borrow().phase != Phase::Disconnected
+            {
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
         })
         .await
-        .expect("idle proxy released");
+        .expect("parked ACP process released");
         assert!(short.idle_process_id().is_none());
-        assert_eq!(short.activity().borrow().phase, Phase::Disconnected);
+        assert_eq!(short_activity.borrow().phase, Phase::Disconnected);
+    }
+    // The direct architecture keeps TARS's config in the pinned temp dir and
+    // writes no model-proxy `*.port` files under the Mera store home, the
+    // TARS config dir or the app data.
+    for root in [home.path(), tars_dir, h.base.as_path()] {
+        let found = port_files(root);
+        assert!(
+            found.is_empty(),
+            "no model-proxy port files under {}: {found:?}",
+            root.display()
+        );
     }
     let browse = |action| {
         let mut turn = Turn::request(
@@ -1310,20 +1370,56 @@ endpoint="http://{addr}/chat"
             }
         }
     };
-    let (binary, original) = settings.current().unwrap();
-    let mut second = original.clone();
-    second.model = "other-model".into();
-    settings
-        .save_model(&binary, &second, "", false, true)
-        .unwrap();
-    assert!(
-        browse(Action::History(None))
-            .await
-            .unwrap()
-            .sessions
-            .is_empty()
+    // `list_model_profiles` reads the pinned temp `config.toml`; `has_credential`
+    // comes from the real `tars auth list --json` run with `TARS_HOME` at that
+    // temp dir and may be false if the subcommand fails, but the profile listing
+    // itself must still work.
+    let saved_profiles = settings.list_model_profiles().unwrap();
+    assert!(!saved_profiles.is_empty());
+    let saved_test = saved_profiles
+        .iter()
+        .find(|profile| profile.name == "test")
+        .expect("the pinned test profile is listed");
+    assert_eq!(saved_test.provider, "openai-chat");
+    assert_eq!(saved_test.model, "fixture");
+    assert_eq!(saved_test.context_window, Some(32000));
+    assert_eq!(
+        saved_test.endpoint,
+        Some(format!("http://{addr}/chat")),
+        "the endpoint comes from the pinned temp config.toml"
     );
-    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
+    assert_eq!(
+        settings.global_default_profile().as_deref(),
+        Some("test"),
+        "profile listing never mutates the global default_profile"
+    );
+    let original_profile = saved_test.clone();
+    let history = browse(Action::History(None)).await.unwrap();
+    assert_eq!(history.current, saved);
+    assert_eq!(history.sessions.len(), 1);
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 1);
+    // Changing the active Model Profile changes the TARS config fingerprint
+    // (and so the next process), but not the store: sessions stay continuous in
+    // the same project/folder/access scope.
+    let mut switched_profile = original_profile.clone();
+    switched_profile.model = "other-model".into();
+    settings
+        .save_model_profile(&switched_profile, None)
+        .unwrap();
+    assert_eq!(
+        settings.global_default_profile().as_deref(),
+        Some("test"),
+        "saving a Model Profile never mutates the global default_profile"
+    );
+    assert_eq!(
+        settings
+            .list_model_profiles()
+            .unwrap()
+            .iter()
+            .find(|profile| profile.name == "test")
+            .map(|profile| profile.model.as_str()),
+        Some("other-model")
+    );
     use mera_agent_adapter::acp::Instruction;
     let skill = Instruction {
         skill: true,
@@ -1341,6 +1437,25 @@ endpoint="http://{addr}/chat"
     };
     settings.save_instruction(&skill, None).unwrap();
     settings.save_instruction(&command, None).unwrap();
+    let sync_commands = || {
+        let target = tars_dir.join("commands");
+        fs::create_dir_all(&target).unwrap();
+        for entry in fs::read_dir(&target).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::remove_file(entry.path()).unwrap();
+            }
+        }
+        let source = home.path().join("library").join("commands");
+        if let Ok(entries) = fs::read_dir(&source) {
+            for entry in entries.flatten() {
+                if entry.file_type().unwrap().is_file() {
+                    fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+                }
+            }
+        }
+    };
+    sync_commands();
     settings.set_mcp(false).unwrap();
     for (prompt, expected) in [
         ("/review library-probe", "command-ok"),
@@ -1365,6 +1480,7 @@ endpoint="http://{addr}/chat"
             }
             settings.set_mcp(true).unwrap();
         }
+        sync_commands();
         let mut turn = desktop.request(
             h.host.clone(),
             project.clone(),
@@ -1424,12 +1540,21 @@ endpoint="http://{addr}/chat"
             Default::default(),
         );
         let mut used = 0;
+        let mut turn_records = 0;
         loop {
             match turn.events.recv().await.unwrap() {
                 Event::Runtime(_) | Event::Controls(_) | Event::Thought(_) => {}
                 Event::Text(text) => assert_eq!(text, "done"),
                 Event::Usage(n, 32000) => used = n,
                 Event::Notice(_, status) => progress.push(status),
+                Event::TurnChanges(record) => {
+                    assert_eq!(
+                        record.outcome,
+                        mera_app_host::file_history::TurnOutcome::Completed
+                    );
+                    assert!(record.changes.is_empty(), "{record:?}");
+                    turn_records += 1;
+                }
                 Event::Finished(result) => {
                     assert_eq!(result, Ok("Ready"));
                     break;
@@ -1438,9 +1563,29 @@ endpoint="http://{addr}/chat"
             }
         }
         assert!(used >= 26000, "usage {used}");
+        assert_eq!(
+            turn_records, 1,
+            "one file-history record per compaction prompt"
+        );
     }
     assert_eq!(progress, ["Compacting context…", "Context compacted"]);
-    settings.activate_model(&original).unwrap();
+    settings
+        .save_model_profile(&original_profile, None)
+        .unwrap();
+    assert_eq!(
+        settings.global_default_profile().as_deref(),
+        Some("test"),
+        "restoring the Model Profile leaves default_profile at test"
+    );
+    assert_eq!(
+        settings
+            .list_model_profiles()
+            .unwrap()
+            .iter()
+            .find(|profile| profile.name == "test")
+            .map(|profile| profile.model.as_str()),
+        Some("fixture")
+    );
     let mut inspect = Turn::request(
         h.host.clone(),
         project.clone(),
@@ -1455,15 +1600,25 @@ endpoint="http://{addr}/chat"
     assert_ne!(caps.version, "unknown");
     assert!(matches!(
         inspect.events.recv().await,
-        Some(Event::Conversations(..))
+        Some(Event::Runtime(_))
     ));
     assert!(matches!(
         inspect.events.recv().await,
-        Some(Event::Finished(Ok("Ready")))
+        Some(Event::Conversations(..))
     ));
-    let first = browse(Action::History(None)).await.unwrap();
+    while let Some(event) = inspect.events.recv().await {
+        match event {
+            Event::Runtime(_) => {}
+            Event::Finished(result) => {
+                assert_eq!(result, Ok("Ready"));
+                break;
+            }
+            _ => panic!("unexpected inspect event"),
+        }
+    }
+    let first = browse(Action::History(saved.clone())).await.unwrap();
     assert_eq!(first.current, saved);
-    assert_eq!(first.sessions.len(), 1);
+    assert_eq!(first.sessions.len(), 2);
     assert!(
         first.items.iter().any(|item| matches!(
             item,
@@ -1526,7 +1681,7 @@ endpoint="http://{addr}/chat"
     );
     configure(sid, "thought_level", "default").await.unwrap();
     let new = browse(Action::New).await.unwrap();
-    assert_eq!(new.sessions.len(), 2);
+    assert_eq!(new.sessions.len(), 3);
     assert_ne!(new.current, saved);
     assert!(new.items.is_empty());
     assert!(
@@ -1542,7 +1697,7 @@ endpoint="http://{addr}/chat"
         Default::default(),
     );
     assert!(
-        matches!(list.events.recv().await,Some(Event::Conversations(rows,current)) if rows.len()==2 && current==new.current)
+        matches!(list.events.recv().await,Some(Event::Conversations(rows,current)) if rows.len()==3 && current==new.current)
     );
     assert!(matches!(
         list.events.recv().await,
@@ -1600,7 +1755,7 @@ endpoint="http://{addr}/chat"
             3
         );
     }
-    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 2);
     h.host.set_active(project.clone());
     let mut selected = settings.clone();
     selected.folder = Some(
@@ -1674,7 +1829,7 @@ endpoint="http://{addr}/chat"
         fs::read_to_string(extra.path().join(filename)).unwrap(),
         "updated"
     );
-    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(home.path().join("stores")).unwrap().count(), 3);
     selected.access = Access::Commands;
     for (background, allow) in [(false, false), (false, true), (true, false), (true, true)] {
         let mut turn = desktop.request_in_topic(

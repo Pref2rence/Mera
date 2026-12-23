@@ -266,30 +266,6 @@ impl Settings {
         }
         Ok(())
     }
-
-    pub(super) fn project_library(&self, profile: &Path, lib: &Library) -> Result<PathBuf> {
-        let skills = self.library_root(true)?.join("skills");
-        directory(&skills, true)?;
-        let skills = skills.canonicalize().map_err(|_| IO)?;
-        let config = profile.join("config.toml");
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .open(config)
-            .map_err(|_| IO)?;
-        writeln!(
-            file,
-            "skill_dirs=[{}]\ninclude_workspace_skills=false",
-            toml::Value::String(skills.to_str().ok_or(IO)?.into())
-        )
-        .map_err(|_| IO)?;
-        let commands = profile.join("commands");
-        directory(&commands, true)?;
-        for item in lib.items.iter().filter(|i| i.enabled && !i.skill) {
-            fs::write(commands.join(format!("{}.md", item.name)), item.markdown()?)
-                .map_err(|_| IO)?;
-        }
-        Ok(skills)
-    }
 }
 
 impl Library {
@@ -320,6 +296,7 @@ mod tests {
             folder: None,
             access: Default::default(),
             binary: base.join("bin"),
+            tars_home: base.join("tars-home"),
         }
     }
     #[test]

@@ -13,9 +13,16 @@ pub use elicitation::{ElicitationField, ElicitationForm, ElicitationKind, Elicit
 mod launch;
 mod library;
 pub use library::{Instruction, Library};
-mod model;
 mod preferences;
-pub use preferences::ModelFields;
+pub use preferences::{LegacyDesktopInfo, ModelFields};
+pub mod tars_config;
+pub use tars_config::{
+    INPUT_MODALITIES, ModelLimitEntry, ModelProfileEntry, PROVIDER_PRESETS, ProviderPreset,
+    SUPPORTED_PROVIDERS, fetch_models, fetch_models_in_thread, models_endpoint,
+    provider_endpoint_path, resolve_endpoint, strip_endpoint_protocol_suffix,
+};
+pub mod workspace_profiles;
+pub use workspace_profiles::{WorkspaceAgentProfile, WorkspaceProfileConfig};
 mod prompt;
 pub use prompt::{
     MAX_ATTACHMENTS_PER_PROMPT, MAX_IMAGE_BYTES, MAX_IMAGES_PER_PROMPT, PromptAttachment,
@@ -26,9 +33,15 @@ pub use selection::{SelectionItem, SelectionTarget};
 mod protocol;
 pub use protocol::Desktop;
 mod runtime;
-pub use runtime::{ContextEstimate, RuntimeSnapshot, ServerStatus};
+pub use runtime::{
+    ArtifactDigestInfo, CommandsTrust, ContextEstimate, RuntimeSnapshot, ServerStatus,
+    WorkspaceAgentMeta, WorkspaceAgentsTrust, WorkspaceArtifacts, WorkspaceConfigTrust,
+    WorkspaceRuntimeInfo,
+};
 mod timeline;
-pub use timeline::{NoticeSeverity, TimelineItem, ToolEvent};
+pub use timeline::{
+    MAX_TIMELINE_TURN_FILES, NoticeSeverity, TimelineItem, TimelineTurnFile, ToolEvent,
+};
 
 use crate::{AgentAdapter, ConnectionBinding, ConnectionRegistry, ConnectionScope, HostContext};
 use mera_app_host::WorkspaceHost;
@@ -65,6 +78,10 @@ pub enum Action {
     },
     Delete {
         session: String,
+    },
+    TrustWorkspaceArtifact {
+        artifact: String,
+        sha256: String,
     },
 }
 
@@ -109,6 +126,14 @@ pub enum Event {
         form: ElicitationForm,
         decision: oneshot::Sender<ElicitationResponse>,
     },
+    /// File-history summary of a completed workspace turn. Emitted before
+    /// [`Event::Finished`] for every prompt turn.
+    TurnChanges(mera_app_host::file_history::WorkspaceTurnRecord),
+    WorkspaceTrustConfirmed {
+        artifact: String,
+        sha256: String,
+        requires_restart: bool,
+    },
     Finished(Result<&'static str>),
 }
 
@@ -125,7 +150,12 @@ pub struct Settings {
     pub folder: Option<WorkspaceFolder>,
     pub access: Access,
     pub binary: PathBuf,
+    /// Mera's own TARS store home (sessions, library, legacy migration input).
     pub home: PathBuf,
+    /// TARS user-global config directory for this instance: the resolved
+    /// `TARS_HOME`, else `~/.tars`. Pinned once in [`Settings::desktop`] so
+    /// profile reads and writes never depend on process-wide env state.
+    pub tars_home: PathBuf,
     pub app_data: PathBuf,
 }
 
@@ -141,6 +171,7 @@ impl Settings {
             home: std::env::var_os("MERA_TARS_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".mera-tars")),
+            tars_home: tars_config::default_tars_config_dir()?,
             app_data,
         })
     }
@@ -188,6 +219,9 @@ impl Turn {
 struct Gate {
     topic: Option<String>,
     session: Mutex<Option<String>>,
+    /// Turn id bound for the live workspace turn, if any. Only a prompt turn
+    /// sets it; ACP `fs/write_text_file` writes are attributed to it.
+    turn: Mutex<Option<String>>,
     host: Arc<dyn HostContext>,
     project: ProjectId,
     stop: CancellationToken,
@@ -235,6 +269,14 @@ impl HostContext for Gate {
 }
 
 impl Gate {
+    fn turn_id(&self) -> Option<String> {
+        self.turn.lock().ok().and_then(|id| id.clone())
+    }
+    fn set_turn_id(&self, id: Option<String>) {
+        if let Ok(mut turn) = self.turn.lock() {
+            *turn = id;
+        }
+    }
     async fn folders(&self) -> Result<Vec<WorkspaceFolder>> {
         if self.active_project() != self.project {
             return Err("Project changed");
@@ -267,6 +309,7 @@ mod tests {
         let mut gate = Gate {
             topic: None,
             session: Default::default(),
+            turn: Default::default(),
             host: Arc::new(Stub),
             project: ProjectId::new("other"),
             stop: CancellationToken::new(),

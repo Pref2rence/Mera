@@ -1,4 +1,5 @@
 mod desktop;
+mod fs;
 mod sessions;
 use super::activity;
 use super::agents;
@@ -35,6 +36,7 @@ struct Client {
     reporter: activity::Reporter,
     activity: bool,
     agents: bool,
+    workspace_trust: bool,
     cancel_rx: Option<mpsc::Receiver<String>>,
     next_cancel_id: u32,
     pending_cancels: HashSet<u32>,
@@ -131,6 +133,9 @@ impl Client {
                     "session/resume" => "Could not resume saved TARS session",
                     "session/set_title" => "Cannot rename TARS conversation",
                     "session/delete" => "Cannot delete TARS conversation",
+                    super::runtime::WORKSPACE_TRUST_METHOD => {
+                        "Trust confirmation rejected (hash mismatch, symlink, or invalid file)"
+                    }
                     _ => "Turn failed. Check saved state before retrying.",
                 });
             };
@@ -140,18 +145,27 @@ impl Client {
                 .as_deref()
                 .is_some_and(|sid| params["sessionId"] == sid);
             if msg.get("id").is_some() {
-                let reply = if matching && method == "session/prompt" {
-                    if name == "session/request_permission" {
+                let reply = match ClientRequest::classify(matching, method, name) {
+                    ClientRequest::Permission => {
                         let outcome = self.permission(params).await?;
                         json!({"jsonrpc":"2.0","id":msg["id"],"result":{"outcome":outcome}})
-                    } else if name == "elicitation/create" {
+                    }
+                    ClientRequest::Elicitation => {
                         let result = self.elicitation(params).await?;
                         json!({"jsonrpc":"2.0","id":msg["id"],"result":result})
-                    } else {
-                        json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
                     }
-                } else {
-                    json!({"jsonrpc":"2.0","id":msg["id"],"error":{"code":-32601,"message":"Unsupported request"}})
+                    ClientRequest::FsWrite => {
+                        fs::write_reply(
+                            &self.gate,
+                            self.launch.access,
+                            &self.launch.cwd,
+                            &self.launch.folders,
+                            &msg["id"],
+                            params,
+                        )
+                        .await
+                    }
+                    ClientRequest::Unsupported => unsupported_request(&msg["id"]),
                 };
                 self.write(reply).await?;
             } else if matching
@@ -307,17 +321,31 @@ impl Client {
     }
 
     async fn open(&mut self, url: Option<&str>, action: &Action) -> Result<()> {
+        let mut capabilities = json!({
+            "_meta": {
+                (KEY): 1,
+                (super::runtime::WORKSPACE_TRUST_KEY): 1,
+                (activity::KEY): 1,
+                (agents::KEY): 1
+            },
+            "session": { "compaction": {}, "notices": {} },
+            "elicitation": { "form": {} }
+        });
+        // Advertise the ACP `fs` client capability only when this launch has
+        // one authorized writable root that matches the agent's cwd.
+        if super::launch::unchanged(&self.launch.folders)
+            && let Some(fs) =
+                fs::capability(self.launch.access, &self.launch.folders, &self.launch.cwd)
+        {
+            capabilities["fs"] = fs;
+        }
         let init = self
             .rpc(
                 1,
                 "initialize",
                 json!({
                     "protocolVersion": 1,
-                    "clientCapabilities": {
-                        "_meta": { (KEY): 1, (activity::KEY): 1, (agents::KEY): 1 },
-                        "session": { "compaction": {}, "notices": {} },
-                        "elicitation": { "form": {} }
-                    }
+                    "clientCapabilities": capabilities
                 }),
             )
             .await?;
@@ -325,6 +353,7 @@ impl Client {
         self.activity = extensions.activity;
         self.agents = extensions.agents;
         self.runtime = extensions.runtime;
+        self.workspace_trust = extensions.workspace_trust;
         self.can_close = extensions.close;
         self.can_title = extensions.title;
         self.can_delete = extensions.delete;
@@ -345,6 +374,36 @@ impl Client {
     }
 }
 
+/// What Mera does with an agent-initiated JSON-RPC request (a message that
+/// carries an `id`). Only requests inside the live `session/prompt` RPC for
+/// the current session are served; everything else gets the standard
+/// `-32601` unsupported-method error and the connection stays alive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClientRequest {
+    Permission,
+    Elicitation,
+    FsWrite,
+    Unsupported,
+}
+
+impl ClientRequest {
+    fn classify(matching: bool, method: &str, name: &str) -> Self {
+        if !matching || method != "session/prompt" {
+            return Self::Unsupported;
+        }
+        match name {
+            "session/request_permission" => Self::Permission,
+            "elicitation/create" => Self::Elicitation,
+            fs::METHOD => Self::FsWrite,
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+fn unsupported_request(id: &Value) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Unsupported request"}})
+}
+
 /// Optional ACP extensions Mera may use. Every flag is off unless the agent
 /// advertised exactly that capability in its `initialize` result, so an older
 /// binary that omits `_meta` or `sessionCapabilities` keeps standard single-turn
@@ -358,6 +417,8 @@ struct Extensions {
     activity: bool,
     /// `_meta` `tars.dev/sessionAgents`: enables sub-agent events and cancel.
     agents: bool,
+    /// `_meta` `tars.dev/workspaceTrust`: enables workspace trust summary and RPC.
+    workspace_trust: bool,
     /// `sessionCapabilities.close`: enables `session/close`.
     close: bool,
     /// `sessionCapabilities.title`: enables `session/set_title`.
@@ -381,6 +442,7 @@ impl Extensions {
             runtime: caps["_meta"][KEY] == 1,
             activity: caps["_meta"][activity::KEY] == 1,
             agents: caps["_meta"][agents::KEY] == 1,
+            workspace_trust: caps["_meta"][super::runtime::WORKSPACE_TRUST_KEY] == 1,
             close: sessions["close"].is_object(),
             title: sessions["title"].is_object(),
             delete: sessions["delete"].is_object(),
@@ -414,6 +476,9 @@ fn inspect_report(init: &Value, extensions: &Extensions) -> Capabilities {
     }
     if extensions.activity {
         sessions.push("live activity");
+    }
+    if extensions.workspace_trust {
+        sessions.push("workspace trust");
     }
     let mut prompts = vec!["text"];
     for (name, label) in [
@@ -517,9 +582,13 @@ impl Gate {
         if yes == no {
             return Ok(cancelled);
         }
-        // A cancelled turn or a switched project must not open new approvals.
-        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+        // A cancelled turn must not open new approvals; a switched project
+        // invalidates the turn deterministically.
+        if self.stop.is_cancelled() {
             return Ok(cancelled);
+        }
+        if self.host.active_project() != self.project {
+            return Err("Workspace changed. Start a new turn.");
         }
         if let Err(reason) = verify_selection(self, selection, tool, args).await {
             deny_board_write(tx, reason).await?;
@@ -579,8 +648,11 @@ impl Gate {
                 return Ok(cancelled);
             }
         };
-        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+        if self.stop.is_cancelled() {
             return Ok(cancelled);
+        }
+        if self.host.active_project() != self.project {
+            return Err("Workspace changed. Start a new turn.");
         }
         let (decision, rx) = oneshot::channel();
         tx.send(Event::Approval { preview, decision })
@@ -591,8 +663,11 @@ impl Gate {
             _ = self.stop.cancelled() => false,
             reply = rx => reply.unwrap_or(false),
         };
-        if self.stop.is_cancelled() || self.host.active_project() != self.project {
+        if self.stop.is_cancelled() {
             return Ok(cancelled);
+        }
+        if self.host.active_project() != self.project {
+            return Err("Workspace changed. Start a new turn.");
         }
         if approved && (self.folders().await? != folders || !super::launch::unchanged(folders)) {
             return Err("Workspace changed. Start a new turn.");
@@ -684,6 +759,7 @@ mod tests {
         let gate = Arc::new(Gate {
             topic: None,
             session: Default::default(),
+            turn: Default::default(),
             host: dyn_host,
             project: project.clone(),
             stop: CancellationToken::new(),
@@ -866,8 +942,8 @@ mod tests {
             }
         );
         assert_eq!(
-            outcome.expect("permission result"),
-            json!({"outcome":"cancelled"})
+            outcome.expect_err("project switch must invalidate the pending approval"),
+            "Workspace changed. Start a new turn."
         );
         assert_eq!(grant_count(&f), 0);
         assert_eq!(board_version(&f.workspace, &f.project).await, version);
@@ -978,10 +1054,107 @@ mod tests {
         assert_eq!(grant_count(&f), 0);
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn revoked_folder_invalidates_pending_approval_without_touching_files() {
+        let mut f = fixture().await;
+        let repo = tempfile::tempdir().expect("workspace repo");
+        let folder = f
+            .workspace
+            .project_service()
+            .add_folder(&f.project, repo.path())
+            .await
+            .expect("authorize folder");
+        let version = add_note(&f.workspace, &f.project, "note-1").await;
+        let target = frozen_selection(version, "note-1");
+        let params = board_write(version);
+        let workspace = Arc::clone(&f.workspace);
+        let project = f.project.clone();
+        let folder_id = folder.id().clone();
+        let folders = vec![folder.clone()];
+        let cwd = folder.path();
+        let (outcome, ()) = tokio::join!(
+            f.gate.permission(
+                Some(&target),
+                Access::Edit,
+                std::path::Path::new(cwd),
+                &folders,
+                &f.tx,
+                &params
+            ),
+            async {
+                let Event::Approval { decision, .. } = f.rx.recv().await.expect("approval") else {
+                    panic!("expected an approval request");
+                };
+                workspace
+                    .project_service()
+                    .remove_folder(&project, &folder_id)
+                    .await
+                    .expect("revoke folder");
+                decision.send(true).expect("approve");
+            }
+        );
+        assert_eq!(
+            outcome.expect_err("revoked folder must invalidate the approval"),
+            "Workspace changed. Start a new turn."
+        );
+        assert_eq!(grant_count(&f), 0);
+        assert!(
+            repo.path().is_dir(),
+            "revoking folder authorization never deletes files"
+        );
+    }
+
+    #[test]
+    fn client_request_dispatch_serves_only_supported_prompt_methods() {
+        assert_eq!(
+            ClientRequest::classify(true, "session/prompt", "session/request_permission"),
+            ClientRequest::Permission
+        );
+        assert_eq!(
+            ClientRequest::classify(true, "session/prompt", "elicitation/create"),
+            ClientRequest::Elicitation
+        );
+        assert_eq!(
+            ClientRequest::classify(true, "session/prompt", "fs/write_text_file"),
+            ClientRequest::FsWrite
+        );
+        // Mera does not implement fs/read_text_file: the capability advertises
+        // it false and the request is refused like any unsupported method.
+        assert_eq!(
+            ClientRequest::classify(true, "session/prompt", "fs/read_text_file"),
+            ClientRequest::Unsupported
+        );
+        assert_eq!(
+            ClientRequest::classify(true, "session/prompt", "terminal/create"),
+            ClientRequest::Unsupported
+        );
+        // Requests outside the live prompt RPC, or for another session, are
+        // never served.
+        assert_eq!(
+            ClientRequest::classify(true, "session/new", "fs/write_text_file"),
+            ClientRequest::Unsupported
+        );
+        assert_eq!(
+            ClientRequest::classify(false, "session/prompt", "fs/write_text_file"),
+            ClientRequest::Unsupported
+        );
+        assert_eq!(
+            ClientRequest::classify(false, "session/prompt", "elicitation/create"),
+            ClientRequest::Unsupported
+        );
+        assert_eq!(
+            unsupported_request(&json!(5)),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "error": {"code": -32601, "message": "Unsupported request"}
+            })
+        );
+    }
+
     // Optional `_tars/*` extension negotiation against older agent binaries.
     // No real older TARS binary ships in the workspace, so these drive the
     // negotiation used by `Client::open` from recorded `initialize` results.
-
     /// An older agent: ACP v1 with HTTP MCP and the baseline session features
     /// Mera needs, and nothing else. No `_meta` extensions, no
     /// `close`/`title`/`delete`, no `promptCapabilities` and no `agentInfo`.
@@ -1004,7 +1177,12 @@ mod tests {
             "agentCapabilities": {
                 "loadSession": true,
                 "mcpCapabilities": { "http": true },
-                "_meta": { (KEY): 1, (activity::KEY): 1, (agents::KEY): 1 },
+                "_meta": {
+                    (KEY): 1,
+                    (crate::acp::runtime::WORKSPACE_TRUST_KEY): 1,
+                    (activity::KEY): 1,
+                    (agents::KEY): 1
+                },
                 "sessionCapabilities": {
                     "list": {}, "resume": {}, "close": {}, "delete": {}, "title": {}
                 },
@@ -1020,7 +1198,12 @@ mod tests {
         let init = legacy_initialize();
         let extensions = Extensions::negotiate(&init).expect("legacy agent negotiates");
         assert_eq!(extensions, Extensions::default());
-        assert!(!extensions.runtime && !extensions.activity && !extensions.agents);
+        assert!(
+            !extensions.runtime
+                && !extensions.activity
+                && !extensions.agents
+                && !extensions.workspace_trust
+        );
         assert!(!extensions.close && !extensions.title && !extensions.delete);
 
         let report = inspect_report(&init, &extensions);
@@ -1070,6 +1253,7 @@ mod tests {
                 runtime: true,
                 activity: true,
                 agents: true,
+                workspace_trust: true,
                 close: true,
                 title: true,
                 delete: true,
@@ -1087,7 +1271,8 @@ mod tests {
                 "delete",
                 "title",
                 "runtime snapshot",
-                "live activity"
+                "live activity",
+                "workspace trust"
             ]
         );
         assert_eq!(report.prompts, ["text", "images", "embedded context"]);
@@ -1097,6 +1282,7 @@ mod tests {
         // optional request is sent on a guess.
         let mut drifted = init.clone();
         drifted["agentCapabilities"]["_meta"][KEY] = json!(true);
+        drifted["agentCapabilities"]["_meta"][crate::acp::runtime::WORKSPACE_TRUST_KEY] = json!(2);
         drifted["agentCapabilities"]["_meta"][activity::KEY] = json!(2);
         drifted["agentCapabilities"]["_meta"][agents::KEY] = json!("1");
         drifted["agentCapabilities"]["sessionCapabilities"]["close"] = json!(true);
@@ -1109,6 +1295,7 @@ mod tests {
                 runtime: false,
                 activity: false,
                 agents: false,
+                workspace_trust: false,
                 close: false,
                 title: false,
                 delete: false,

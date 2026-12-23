@@ -219,8 +219,60 @@ impl Client {
         action: &Action,
     ) -> Result<()> {
         let path = self.launch.store.join("mera-session");
+        if let Action::TrustWorkspaceArtifact { artifact, sha256 } = action {
+            if !self.workspace_trust {
+                return Err("TARS does not advertise workspace trust confirmation support");
+            }
+            let previous = saved(&path).unwrap_or_default();
+            let sid = if let Some(id) = previous {
+                params["sessionId"] = json!(id);
+                self.session = Some(id.clone());
+                let _ = self.rpc(2, "session/resume", params).await?;
+                id
+            } else {
+                let result = self.rpc(2, "session/new", params).await?;
+                let id = session_id(&result)?;
+                save(&path, &id)?;
+                self.session = Some(id.clone());
+                id
+            };
+            let reply = self
+                .rpc(
+                    11,
+                    crate::acp::runtime::WORKSPACE_TRUST_METHOD,
+                    json!({
+                        "sessionId": sid,
+                        "artifact": artifact,
+                        "sha256": sha256,
+                    }),
+                )
+                .await?;
+            let confirmed_artifact = reply["artifact"].as_str().unwrap_or(artifact).to_owned();
+            let confirmed_sha = reply["sha256"].as_str().unwrap_or(sha256).to_owned();
+            let requires_restart = reply["requiresRestart"].as_bool().unwrap_or(true);
+            let _ = self.snapshot(12).await;
+            return self
+                .tx
+                .send(Event::WorkspaceTrustConfirmed {
+                    artifact: confirmed_artifact,
+                    sha256: confirmed_sha,
+                    requires_restart,
+                })
+                .await
+                .map_err(|_| "Panel closed");
+        }
         if matches!(action, Action::List | Action::Inspect) {
             let sessions = self.conversations().await?;
+            if let Action::Inspect = action
+                && self.workspace_trust
+                && let Some(id) = saved(&path).unwrap_or_default()
+            {
+                params["sessionId"] = json!(id);
+                self.session = Some(id.clone());
+                if self.rpc(3, "session/resume", params).await.is_ok() {
+                    let _ = self.snapshot(12).await;
+                }
+            }
             return self
                 .tx
                 .send(Event::Conversations(

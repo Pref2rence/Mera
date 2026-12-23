@@ -1,7 +1,13 @@
+//! Direct launcher for the trusted first-party `tars acp` process.
+//!
+//! No host-side model proxy, no persistent `*.port` files, and no projected
+//! temporary `config.toml` credentials. TARS connects directly to its configured
+//! upstream providers via `~/.tars/config.toml` + `0600` `credentials.toml`.
+//! OS-level sandboxing remains strictly on tool execution (`tars`'s `run_command`
+//! and Mera's `offline_shell`), keeping `.tars/` write-protected.
+
 use super::{Access, Result, Settings};
-use mera_app_host::build_agent_workspace_sandbox_policy;
 use mera_core::{model::ProjectId, project::WorkspaceFolder};
-use mera_sandbox::{SandboxLaunch, resolve_sandbox_launch};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::OsString,
@@ -11,60 +17,82 @@ use std::{
 };
 use tokio::process::{Child, Command};
 
+const PASSTHROUGH_ENV: &[&str] = &[
+    "PATH",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "HTTPS_PROXY",
+    "HTTP_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "https_proxy",
+    "http_proxy",
+    "all_proxy",
+    "no_proxy",
+];
+
 pub(super) struct Launch {
     profile_id: [u8; 32],
-    wrapper: SandboxLaunch,
+    binary: PathBuf,
+    args: Vec<OsString>,
+    tars_home: PathBuf,
     pub commands: Option<super::CommandScope>,
     pub access: Access,
     pub cwd: PathBuf,
     pub folders: Vec<WorkspaceFolder>,
-    pub proxy: super::model::Proxy,
     pub store: PathBuf,
 }
-impl Drop for Launch {
-    fn drop(&mut self) {
-        self.wrapper.cleanup_synthetic_paths();
-    }
-}
-fn profile_id(binary: &Path, model: &super::model::Model) -> [u8; 32] {
+
+fn config_fingerprint(binary: &Path, tars_home: &Path) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(binary.as_os_str().as_encoded_bytes());
     hash.update([0]);
-    hash.update(model.identity());
-    hash.update([0, model.auto_compact as u8]);
-    hash.update(model.context_window.unwrap_or_default().to_le_bytes());
-    hash.update(model.key.as_bytes());
+    hash.update(tars_home.as_os_str().as_encoded_bytes());
+    hash.update([0]);
+    if let Ok(bytes) = fs::read(tars_home.join("config.toml")) {
+        hash.update(bytes);
+    }
     hash.finalize().into()
 }
 
 impl Launch {
     pub fn same_profile(&self, s: &Settings) -> bool {
-        s.effective().is_ok_and(|(binary, model)| {
-            binary
-                .canonicalize()
-                .is_ok_and(|path| profile_id(&path, &model) == self.profile_id)
-        })
+        let Ok(binary) = s.effective_binary() else {
+            return false;
+        };
+        let Ok(tars_home) = s.tars_config_dir() else {
+            return false;
+        };
+        binary
+            .canonicalize()
+            .is_ok_and(|path| config_fingerprint(&path, &tars_home) == self.profile_id)
     }
 
     pub fn spawn(&self) -> Result<Child> {
-        Command::new(&self.wrapper.program)
-            .args(&self.wrapper.args)
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(&self.args)
             .current_dir(&self.cwd)
             .env_clear()
-            .envs(self.wrapper.env.iter().cloned())
             .env("HOME", &self.store)
-            .env("TARS_HOME", self.proxy.dir.path())
-            .env("MERA_MODEL_TOKEN", &self.proxy.token)
-            .env("PATH", "/usr/bin:/bin")
-            .env("TMPDIR", &self.store)
-            .stdin(Stdio::piped())
+            .env("TARS_HOME", &self.tars_home)
+            .env("TMPDIR", &self.store);
+        for key in PASSTHROUGH_ENV {
+            if let Some(val) = std::env::var_os(key) {
+                cmd.env(key, val);
+            }
+        }
+        if std::env::var_os("PATH").is_none() {
+            cmd.env("PATH", "/usr/bin:/bin");
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|_| "Cannot launch sandboxed TARS")
+            .map_err(|_| "Cannot launch TARS ACP executable")
     }
 }
+
 pub fn unchanged(folders: &[WorkspaceFolder]) -> bool {
     folders.iter().all(|f| {
         let path = Path::new(f.path());
@@ -105,7 +133,7 @@ pub(super) async fn prepare(
     folders: &[WorkspaceFolder],
     data: &Path,
     mcp: Option<u16>,
-    library: &super::Library,
+    _library: &super::Library,
     stop: super::CancellationToken,
 ) -> Result<Launch> {
     let selected = s.folder.as_ref();
@@ -136,18 +164,18 @@ pub(super) async fn prepare(
     if !unchanged(folders) {
         return Err("Workspace folder moved or missing");
     }
-    if !s.binary.is_absolute() || !s.home.is_absolute() {
+    let executable = s.effective_binary()?;
+    if !executable.is_absolute() || !s.home.is_absolute() {
         return Err("Use absolute TARS paths");
     }
-    let (executable, model) = s.effective()?;
     let binary = executable
         .canonicalize()
         .map_err(|_| "Set MERA_TARS_BIN to a trusted TARS executable with ACP v1")?;
-    let home = s
-        .home
-        .canonicalize()
-        .map_err(|_| "Open Settings → TARS Model to configure TARS")?;
-    let profile = home.join("profile");
+    let tars_home = s.tars_config_dir()?;
+    let config_path = tars_home.join("config.toml");
+    if !config_path.is_file() {
+        return Err("Open Settings → TARS Model to configure a TARS Model Profile");
+    }
     let app = s
         .app_data
         .canonicalize()
@@ -155,6 +183,24 @@ pub(super) async fn prepare(
     let data = data
         .canonicalize()
         .map_err(|_| "Cannot resolve project data")?;
+    if s.home.starts_with(&app) || s.home.starts_with(&data) {
+        return Err("Keep Mera TARS settings outside Mera app data");
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    if !s.home.is_dir() {
+        builder
+            .create(&s.home)
+            .map_err(|_| "Cannot create Mera TARS home")?;
+    }
+    let home = s
+        .home
+        .canonicalize()
+        .map_err(|_| "Cannot resolve Mera TARS home")?;
     for folder in folders {
         let root = Path::new(folder.path());
         if [&home, &app, &data, &binary]
@@ -166,8 +212,6 @@ pub(super) async fn prepare(
     }
 
     let mut digest = Sha256::new();
-    digest.update(model.identity());
-    digest.update([0]);
     digest.update(data.as_os_str().as_encoded_bytes());
     digest.update([0]);
     digest.update(project.as_str().as_bytes());
@@ -176,7 +220,6 @@ pub(super) async fn prepare(
         digest.update(&serde_json::to_vec(folders).map_err(|_| "Invalid folders")?);
         digest.update([0]);
         let first = folders.first();
-        // Preserve existing read-only sessions for the first folder.
         if Some(selected) != first || s.access != Access::Read {
             if s.access == Access::Commands {
                 digest.update(b"offline-shell");
@@ -186,17 +229,12 @@ pub(super) async fn prepare(
             digest.update(selected.path().as_bytes());
         }
     } else {
-        // Keep canvas-only sessions independent from later folder authorizations.
         digest.update(b"canvas-only");
         digest.update([0]);
-    }
-    if home.starts_with(&app) || home.starts_with(&data) {
-        return Err("Keep TARS settings outside Mera app data");
     }
     let stores = home.join("stores");
     let id = hex::encode(digest.finalize());
     let store = stores.join(&id);
-    let port_file = home.join(format!("{id}.port"));
     for dir in [&stores, &store] {
         ensure_private_dir(dir)?;
     }
@@ -209,65 +247,46 @@ pub(super) async fn prepare(
             .canonicalize()
             .map_err(|_| "Cannot resolve canvas-only workspace")?
     };
-    let profile_id = profile_id(&binary, &model);
-    let proxy = model.start(&store, &port_file, stop.clone()).await?;
-    let sandbox_folders = selected.map(std::slice::from_ref).unwrap_or(&[]);
-    let mut policy =
-        build_agent_workspace_sandbox_policy(sandbox_folders, &app).with_allow_host_paths(false);
-    if !data.starts_with(&app) {
-        policy.deny_paths.push(data);
-    }
-    // With MCP disconnected the fixed two-port allowlist contains only the model port.
-    policy.network =
-        mera_sandbox::NetworkPolicy::AgentPorts([mcp.unwrap_or(proxy.port), proxy.port]);
-    let skills = s.project_library(proxy.dir.path(), library)?;
-    policy.read_only_paths.push(skills);
-    policy.deny_paths.push(profile);
-    if let Some(selected) = selected {
-        for other in folders.iter().filter(|f| *f != selected) {
-            policy.deny_paths.push(other.path().into());
+
+    let commands = if s.access == Access::Commands {
+        let mut deny = vec![home.clone(), app.clone(), tars_home.clone()];
+        if !data.starts_with(&app) {
+            deny.push(data.clone());
         }
+        for other in folders.iter().filter(|f| Some(*f) != selected) {
+            deny.push(other.path().into());
+        }
+        Some(super::CommandScope::new(
+            cwd.clone(),
+            folders,
+            deny,
+            home,
+            stop,
+        )?)
     } else {
-        policy.read_only_paths.push(cwd.clone());
-        for other in folders {
-            policy.deny_paths.push(other.path().into());
-        }
-    }
-    let commands = (s.access == Access::Commands)
-        .then(|| {
-            super::CommandScope::new(cwd.clone(), folders, policy.deny_paths.clone(), home, stop)
-        })
-        .transpose()?;
-    if s.access != Access::Edit {
-        policy.read_only_paths.append(&mut policy.read_write_paths);
-    }
-    let profile = proxy
-        .dir
-        .path()
-        .canonicalize()
-        .map_err(|_| "Cannot resolve agent profile")?;
-    policy.read_only_paths.push(profile.clone());
-    policy.read_write_paths.push(store.clone());
+        None
+    };
+
+    let profile_id = config_fingerprint(&binary, &tars_home);
     let args: Vec<OsString> = vec![
         "acp".into(),
         "--allow-client-http-mcp".into(),
         "--config".into(),
-        profile.join("config.toml").into(),
+        config_path.into(),
         "--store".into(),
         store.clone().into(),
         "--tools".into(),
         tools.into(),
     ];
-    let wrapper = resolve_sandbox_launch(&binary, &args, &policy)
-        .map_err(|_| "Agent workspace sandbox unavailable")?;
     Ok(Launch {
         profile_id,
+        binary,
+        args,
+        tars_home,
         commands,
         access: s.access,
-        wrapper,
         folders: folders.to_vec(),
         cwd,
-        proxy,
         store,
     })
 }

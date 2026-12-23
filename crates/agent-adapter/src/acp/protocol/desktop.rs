@@ -2,13 +2,18 @@
 //! one-shot API synchronous with process and adapter shutdown.
 use super::{Client, INVALID};
 use crate::acp::*;
+use mera_app_host::file_history::TurnOutcome;
+use mera_core::command::{CommandActor, CommandActorKind};
 use serde_json::json;
-use std::sync::atomic::Ordering;
 use tokio::{io::BufReader, process::Child, time::timeout};
 
 type Slot = Arc<tokio::sync::Mutex<Option<Live>>>;
 
 const MAX_IDLE: Duration = Duration::from_secs(120);
+/// Grace window for an ACP child to exit after `session/cancel`.
+const AGENT_GRACEFUL_STOP: Duration = Duration::from_secs(5);
+/// Bound on waiting after a forced child kill before continuing.
+const AGENT_FORCED_STOP: Duration = Duration::from_secs(2);
 
 pub struct Desktop {
     reporter: activity::Reporter,
@@ -100,6 +105,7 @@ impl Desktop {
             let gate = Arc::new(Gate {
                 topic,
                 session: Default::default(),
+                turn: Default::default(),
                 host,
                 project,
                 stop: CancellationToken::new(),
@@ -148,9 +154,6 @@ impl Live {
         let folders = gate.folders().await?;
         let approvals = gate.workspace().task_service().command_scope();
         let data = gate.workspace().config().paths().base_path().to_path_buf();
-        if !cfg!(target_os = "macos") {
-            return Err("Hosted TARS requires macOS Seatbelt port isolation");
-        }
         let registry = Arc::new(ConnectionRegistry::new());
         let token = registry.issue(ConnectionBinding {
             id: "tars".into(),
@@ -211,6 +214,7 @@ impl Live {
             reporter: lease.reporter,
             activity: false,
             agents: false,
+            workspace_trust: false,
             cancel_rx: None,
             next_cancel_id: 10_000,
             pending_cancels: Default::default(),
@@ -301,7 +305,6 @@ impl Live {
         let blocks = prompt::to_wire_blocks(prompt, attachments);
         let params = json!({"sessionId":client.session,"prompt":blocks});
         self.next_id += 1;
-        client.launch.proxy.enabled.store(true, Ordering::Release);
         let msg = client.rpc(self.next_id, "session/prompt", params).await?;
         match msg["stopReason"].as_str() {
             Some("end_turn") => Ok("Ready"),
@@ -371,36 +374,168 @@ async fn run(
         }
     };
     let folders = live.client.launch.folders.clone();
-    let monitor = async {
-        loop {
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            if gate.folders().await.as_ref() != Ok(&folders) || !launch::unchanged(&folders) {
-                break;
+
+    // Only prompt actions are workspace turns. A turn records file history:
+    // a baseline scan before the agent runs and an end scan after it. Other
+    // actions (inspect, configure, list, history, new, rename, delete) never
+    // create turn records or scans.
+    let prompt_turn = matches!(
+        action,
+        Action::Prompt(_) | Action::PromptWithAttachments { .. }
+    );
+    let mut turn_id: Option<String> = None;
+    let mut refusal: Option<Result<&'static str>> = None;
+    if prompt_turn {
+        let id = next_turn_id();
+        let actor = CommandActor::new(CommandActorKind::Agent).with_id("tars");
+        let file_history = gate.workspace().file_history().clone();
+        let scan_cancel = mera_core::task::CancelToken::new();
+        let mut begin = Box::pin(file_history.begin_turn_with_cancel(
+            &gate.project,
+            gate.topic.clone(),
+            Some(id.clone()),
+            Some(actor),
+            scan_cancel.clone(),
+        ));
+        let begin_result = tokio::select! {
+            result = &mut begin => result,
+            _ = cancel.cancelled() => {
+                // Cancel the baseline scan, then wait for the scan to persist
+                // its incomplete record before deciding the turn outcome.
+                scan_cancel.cancel();
+                let _ = file_history.cancel_turn_scan(&gate.project, &id);
+                begin.await
+            }
+        };
+        match begin_result {
+            Ok(record) if record.baseline_complete => {
+                // ACP `fs/write_text_file` writes are attributed to this turn
+                // while the prompt runs.
+                live.client.gate.set_turn_id(Some(id.clone()));
+                turn_id = Some(id);
+            }
+            Ok(record) => {
+                // An incomplete baseline cannot anchor a turn, so TARS does
+                // not run. The UI still sees the incomplete record.
+                let _ = tx.send(Event::TurnChanges(record)).await;
+                refusal = Some(if cancel.is_cancelled() {
+                    Ok("Cancelled")
+                } else {
+                    Err("Cannot record workspace file history")
+                });
+            }
+            Err(_) => {
+                refusal = Some(if cancel.is_cancelled() {
+                    Ok("Cancelled")
+                } else {
+                    Err("Cannot record workspace file history")
+                });
             }
         }
-    };
-    let mut revoked = false;
-    let result = tokio::select! {
-        biased;
-        _=cancel.cancelled()=>Ok("Cancelled"),
-        _=monitor=>{
-            revoked = true;
-            Err("Workspace changed. Start a new turn.")
-        },
-        r=timeout(Duration::from_secs(900),live.execute(action,reuse))=>r.unwrap_or(Err("Turn timed out")),
-    };
-    if revoked {
-        let _ = live.child.start_kill();
     }
+    let mut revoked = false;
+    let result = match refusal {
+        Some(refusal) => refusal,
+        // A cancel that arrived while the baseline was scanned still ends the
+        // turn without running the agent.
+        None if turn_id.is_some() && cancel.is_cancelled() => Ok("Cancelled"),
+        None => {
+            let monitor = async {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    if gate.folders().await.as_ref() != Ok(&folders) || !launch::unchanged(&folders)
+                    {
+                        break;
+                    }
+                }
+            };
+            let mut result = tokio::select! {
+                biased;
+                _=cancel.cancelled()=>Ok("Cancelled"),
+                _=monitor=>{
+                    revoked = true;
+                    Err("Workspace changed. Start a new turn.")
+                },
+                r=timeout(Duration::from_secs(900),live.execute(action,reuse))=>r.unwrap_or(Err("Turn timed out")),
+            };
+            if matches!(result, Ok("Ready"))
+                && !cancel.is_cancelled()
+                && (gate.active_project() != gate.project
+                    || gate.folders().await.as_ref() != Ok(&folders)
+                    || !launch::unchanged(&folders))
+            {
+                result = Err("Workspace changed. Start a new turn.");
+            }
+            result
+        }
+    };
     let client = &mut live.client;
     client.cancel_rx = None;
     client.pending_cancels.clear();
-    client.launch.proxy.enabled.store(false, Ordering::Release);
     client.gate.grants.lock().unwrap().clear();
-    if cancel.is_cancelled() && client.session.is_some() {
+
+    // Stop the agent before `finish_turn` scans the workspace: a timed-out,
+    // failed or cancelled turn must not leave a child process still mutating
+    // files while the end boundary scan runs.
+    let mut forced_kill = false;
+    if revoked {
+        // The workspace changed, so the launch is no longer valid: kill it
+        // without waiting for a graceful shutdown.
+        let _ = live.child.start_kill();
+        forced_kill = true;
+    }
+    if abnormal_stop_required(&result, cancel.is_cancelled()) {
         client.gate.stop.cancel();
-        let message = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":client.session}});
-        let _ = client.write(message).await;
+        let has_session = client.session.is_some();
+        if let Some(session) = client.session.clone() {
+            let message =
+                json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":session}});
+            let _ = client.write(message).await;
+        }
+        if !forced_kill {
+            if has_session {
+                // Give the agent a bounded grace window to honour
+                // `session/cancel` and exit on its own.
+                if !wait_for_child_exit(&mut live.child, AGENT_GRACEFUL_STOP).await {
+                    let _ = live.child.start_kill();
+                    forced_kill = true;
+                }
+            } else {
+                // No session to cancel: stop the idle child directly.
+                let _ = live.child.start_kill();
+                forced_kill = true;
+            }
+        }
+        if forced_kill {
+            let _ = wait_for_child_exit(&mut live.child, AGENT_FORCED_STOP).await;
+        }
+    }
+    // Every path after a complete baseline closes its turn record, including
+    // errors, cancellation, timeouts and workspace revocation. The record is
+    // sent before returning so the desktop wrapper's `Finished` always
+    // follows it.
+    if let Some(id) = turn_id.take() {
+        let outcome = turn_outcome(&result, cancel.is_cancelled());
+        let finished = gate
+            .workspace()
+            .file_history()
+            .finish_turn(&gate.project, &id, outcome)
+            .await;
+        client.gate.set_turn_id(None);
+        match finished {
+            Ok(record) => {
+                let _ = tx.send(Event::TurnChanges(record)).await;
+            }
+            Err(_) => {
+                let _ = tx
+                    .send(Event::Notice(
+                        NoticeSeverity::Warning,
+                        "File history for this turn is incomplete. Changes could not be recorded; check the workspace before relying on file history."
+                            .into(),
+                    ))
+                    .await;
+            }
+        }
     }
     if matches!(result, Ok("Ready"))
         && !cancel.is_cancelled()
@@ -424,11 +559,62 @@ async fn run(
         *current = Some(live);
     } else {
         let closed = live.close().await;
-        if result.is_ok() {
+        if close_overrides_result(&result, forced_kill) {
             closed?
         }
     }
     result
+}
+
+/// Whether a turn result requires stopping the agent child before the end
+/// boundary scan. Only a normal stop leaves the agent alive for reuse.
+fn abnormal_stop_required(result: &Result<&'static str>, cancelled: bool) -> bool {
+    cancelled || !matches!(*result, Ok("Ready" | "Declined" | "Turn limit reached"))
+}
+
+/// A close failure only overrides the turn result when the child was not
+/// intentionally force-killed while stopping an abnormal turn.
+fn close_overrides_result(result: &Result<&'static str>, forced_kill: bool) -> bool {
+    result.is_ok() && !forced_kill
+}
+
+/// Poll `try_wait` until the child exits or `limit` elapses. Returns whether
+/// the child was observed to exit.
+async fn wait_for_child_exit(child: &mut Child, limit: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => {}
+            Err(_) => return false,
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+/// File history outcome of one hosted prompt turn. A normal stop is a
+/// completed turn, an agent or user cancellation is cancelled, and every
+/// other failure (timeout, revoked workspace, transport error) is failed.
+fn turn_outcome(result: &Result<&'static str>, cancelled: bool) -> TurnOutcome {
+    if cancelled {
+        return TurnOutcome::Cancelled;
+    }
+    match *result {
+        Ok("Ready" | "Declined" | "Turn limit reached") => TurnOutcome::Completed,
+        Ok("Cancelled") => TurnOutcome::Cancelled,
+        _ => TurnOutcome::Failed,
+    }
+}
+
+fn next_turn_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    format!("turn-{nanos:x}-{:x}", rand::random::<u64>())
 }
 
 async fn watch_idle(
@@ -457,5 +643,92 @@ async fn watch_idle(
             }
             return;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_outcome_maps_results_and_cancellation() {
+        let completed: [Result<&'static str>; 3] =
+            [Ok("Ready"), Ok("Declined"), Ok("Turn limit reached")];
+        for done in completed {
+            assert_eq!(turn_outcome(&done, false), TurnOutcome::Completed);
+        }
+        assert_eq!(
+            turn_outcome(&Ok("Cancelled"), false),
+            TurnOutcome::Cancelled
+        );
+        assert_eq!(turn_outcome(&Ok("Ready"), true), TurnOutcome::Cancelled);
+        assert_eq!(turn_outcome(&Ok("Cancelled"), true), TurnOutcome::Cancelled);
+        assert_eq!(
+            turn_outcome(&Err("Turn timed out"), false),
+            TurnOutcome::Failed
+        );
+        assert_eq!(
+            turn_outcome(&Err("Workspace changed. Start a new turn."), false),
+            TurnOutcome::Failed
+        );
+        assert_eq!(
+            turn_outcome(&Err("TARS disconnected."), true),
+            TurnOutcome::Cancelled
+        );
+        assert_eq!(turn_outcome(&Ok("unexpected"), false), TurnOutcome::Failed);
+    }
+
+    #[test]
+    fn turn_ids_are_unique_and_prefixed() {
+        let first = next_turn_id();
+        let second = next_turn_id();
+        assert!(first.starts_with("turn-"));
+        assert!(first.len() <= 64);
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn abnormal_stop_is_required_for_errors_and_cancellation() {
+        assert!(!abnormal_stop_required(&Ok("Ready"), false));
+        assert!(!abnormal_stop_required(&Ok("Declined"), false));
+        assert!(!abnormal_stop_required(&Ok("Turn limit reached"), false));
+        assert!(abnormal_stop_required(&Ok("Ready"), true));
+        assert!(abnormal_stop_required(&Ok("Cancelled"), false));
+        assert!(abnormal_stop_required(&Ok("Cancelled"), true));
+        assert!(abnormal_stop_required(&Err("Turn timed out"), false));
+        assert!(abnormal_stop_required(
+            &Err("Workspace changed. Start a new turn."),
+            false
+        ));
+        assert!(abnormal_stop_required(&Err("TARS disconnected."), false));
+        assert!(abnormal_stop_required(&Ok("unexpected"), false));
+    }
+
+    #[test]
+    fn close_failure_only_overrides_non_forced_ok_results() {
+        assert!(close_overrides_result(&Ok("Cancelled"), false));
+        assert!(!close_overrides_result(&Ok("Cancelled"), true));
+        assert!(!close_overrides_result(&Ok("Ready"), true));
+        assert!(!close_overrides_result(&Err("Turn timed out"), false));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn child_exit_polling_observes_exit_and_reaps_a_killed_child() {
+        let mut quick = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("exit 0")
+            .spawn()
+            .unwrap();
+        assert!(wait_for_child_exit(&mut quick, Duration::from_secs(5)).await);
+
+        let mut slow = tokio::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg("sleep 30")
+            .spawn()
+            .unwrap();
+        assert!(!wait_for_child_exit(&mut slow, Duration::from_millis(50)).await);
+        let _ = slow.start_kill();
+        assert!(wait_for_child_exit(&mut slow, Duration::from_secs(5)).await);
     }
 }
