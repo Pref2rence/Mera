@@ -282,3 +282,113 @@ async fn desktop_host_subscribe_events_and_active_project_shared_across_clones()
 
     host.shutdown().await;
 }
+
+#[tokio::test]
+async fn project_asset_import_preflight_blocks_until_confirmed_and_records_storage() {
+    use crate::dto::StoragePreflightReason;
+
+    const ELEVEN_MIB: usize = 11 * 1024 * 1024;
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let workspace_root = temp.path().join("data");
+    let app_data_root = temp.path().join("app-data");
+    let mods_root = app_data_root.join("mods");
+    let host = DesktopHost::bootstrap_with_disk_space(
+        &app_data_root,
+        &workspace_root,
+        &mods_root,
+        500 * 1024 * 1024,
+        1024 * 1024 * 1024,
+    )
+    .await
+    .expect("bootstrap desktop host");
+
+    // Tighten the budget below the current accounted usage.
+    let initial = host.storage_status().await.expect("initial status");
+    assert!(initial.total_bytes > 0);
+    let limit = (initial.total_bytes / 2).max(1);
+    host.storage_set_budget(Some(limit))
+        .await
+        .expect("set budget");
+    let before = host.storage_status().await.expect("status before import");
+    assert!(before.over_budget);
+
+    let source = temp.path().join("import-source.bin");
+    fs::write(&source, vec![0x2Au8; ELEVEN_MIB]).expect("write source");
+
+    // Over budget: blocks until explicitly confirmed.
+    let outcome = host
+        .import_project_assets_preflighted("default", vec![source.clone()], false)
+        .await
+        .expect("preflighted import");
+    let ProjectAssetImportOutcome::NeedsConfirm(result) = outcome else {
+        panic!("over-budget import must require confirmation, got {outcome:?}");
+    };
+    assert!(result.requires_confirm);
+    assert_eq!(result.reason, Some(StoragePreflightReason::OverBudget));
+    assert_eq!(result.estimated_bytes, ELEVEN_MIB as u64);
+
+    // Cancel wrote nothing: no asset record and no accounting change.
+    let listed = host
+        .op_invoke("default", "asset.list".to_owned(), serde_json::json!({}))
+        .await
+        .expect("asset.list");
+    assert!(
+        listed
+            .output
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(|assets| assets.is_empty()),
+        "cancel must not import any asset"
+    );
+    let after_block = host.storage_status().await.expect("status after block");
+    assert_eq!(after_block.total_bytes, before.total_bytes);
+
+    // Confirmed import writes and records project storage.
+    let confirmed = host
+        .import_project_assets_preflighted("default", vec![source], true)
+        .await
+        .expect("confirmed import");
+    let ProjectAssetImportOutcome::Imported(ids) = confirmed else {
+        panic!("confirmed import must complete, got {confirmed:?}");
+    };
+    assert_eq!(ids.len(), 1);
+    let listed = host
+        .op_invoke("default", "asset.list".to_owned(), serde_json::json!({}))
+        .await
+        .expect("asset.list after import");
+    assert_eq!(
+        listed
+            .output
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .map(Vec::len),
+        Some(1)
+    );
+    let after_confirm = host.storage_status().await.expect("status after confirm");
+    assert!(
+        after_confirm.categories.projects_total_bytes
+            >= before.categories.projects_total_bytes + ELEVEN_MIB as u64,
+        "confirmed import must record project storage: {} -> {}",
+        before.categories.projects_total_bytes,
+        after_confirm.categories.projects_total_bytes
+    );
+    assert_eq!(
+        after_confirm.categories.library_bytes, before.categories.library_bytes,
+        "project import must not charge the library category"
+    );
+
+    // Policy preserved: a sub-threshold import still runs without a prompt.
+    let small = temp.path().join("small.txt");
+    fs::write(&small, b"hello").expect("write small source");
+    let gated = host
+        .import_project_assets_preflighted("default", vec![small], false)
+        .await
+        .expect("small import");
+    assert!(
+        matches!(gated, ProjectAssetImportOutcome::Imported(_)),
+        "sub-threshold import must not prompt, got {gated:?}"
+    );
+
+    host.shutdown().await;
+}

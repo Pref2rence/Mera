@@ -208,7 +208,10 @@ pub(crate) fn stream_hash_and_size_sync(path: &Path) -> AppHostResult<(String, u
     Ok((format!("{:x}", hasher.finalize()), size))
 }
 
-fn terminate_partial_line_sync(file: &mut std::fs::File, path: &Path) -> AppHostResult<()> {
+pub(crate) fn terminate_partial_line_sync(
+    file: &mut std::fs::File,
+    path: &Path,
+) -> AppHostResult<()> {
     let len = file
         .metadata()
         .map_err(|err| AppHostError::Io {
@@ -365,11 +368,13 @@ pub(crate) fn read_scan_state_sync(history_dir: &Path) -> ScanStateDoc {
         return ScanStateDoc {
             schema_version: 1,
             entries: Default::default(),
+            dirs: Default::default(),
         };
     };
     serde_json::from_str::<ScanStateDoc>(&raw).unwrap_or(ScanStateDoc {
         schema_version: 1,
         entries: Default::default(),
+        dirs: Default::default(),
     })
 }
 

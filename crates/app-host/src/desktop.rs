@@ -33,10 +33,11 @@ use crate::dto::{
 };
 use crate::mod_manager::{InstalledModRecord, ModDownloadStatus, default_uv_archive_url};
 use crate::{
-    AppHost, AppHostError, DiskSpaceProvider, FileHistoryScanStatus, FileSnapshotRecord,
-    Fs2DiskSpaceProvider, InstallModRequest, InvokeRequest, InvokeResult, ModInstallSource,
-    ModStorePaths, OperationInfo, RestoreOutcome, ScanOptions, SnapshotSource, WorkerStoragePaths,
-    WorkspaceHost, WorkspaceHostBuilder, WorkspaceScope,
+    AppHost, AppHostError, DiskSpaceProvider, FileHistoryFileSummary, FileHistoryScanStatus,
+    FileSnapshotRecord, Fs2DiskSpaceProvider, InstallModRequest, InvokeRequest, InvokeResult,
+    ModInstallSource, ModStorePaths, OperationInfo, RestoreOutcome, ScanOptions, SnapshotSource,
+    SnapshotView, TurnRollbackOutcome, TurnRollbackPreview, WorkerStoragePaths, WorkspaceHost,
+    WorkspaceHostBuilder, WorkspaceScope, WorkspaceTurnRecord,
 };
 
 pub const WORKSPACE_SCOPE: &str = "mera-tauri-host";
@@ -61,6 +62,15 @@ pub struct DesktopRoots {
     pub data_dir: PathBuf,
     pub mods_dir: PathBuf,
     pub warnings: Vec<String>,
+}
+
+/// Outcome of a storage-preflighted project asset import.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProjectAssetImportOutcome {
+    /// Storage preflight requires explicit user confirmation; nothing was written.
+    NeedsConfirm(StoragePreflightResultDto),
+    /// The import completed and returned the imported asset ids.
+    Imported(Vec<String>),
 }
 
 /// Resolve the text-mod binary: `MERA_TEXT_MOD` when it names a file,
@@ -640,6 +650,54 @@ impl DesktopHost {
             .await
     }
 
+    /// Import external files into `project_id`'s asset store after evaluating storage preflight.
+    ///
+    /// Project asset imports are user-initiated media file copies, so they are evaluated
+    /// with the same [`StorageWriteKind::Library`] policy as global library file imports
+    /// (including the 10 MiB confirmation threshold). When the preflight requires
+    /// confirmation and `confirmed` is `false`, returns [`ProjectAssetImportOutcome::NeedsConfirm`]
+    /// before any file is staged: `asset.import` is never invoked, so nothing is written.
+    /// A confirmed (or non-confirming) call runs the unchanged `asset.import` path.
+    pub async fn import_project_assets_preflighted(
+        &self,
+        project_id: &str,
+        paths: Vec<PathBuf>,
+        confirmed: bool,
+    ) -> Result<ProjectAssetImportOutcome, AppHostError> {
+        let project = self.require_project(project_id).await?;
+        if paths.is_empty() {
+            return Ok(ProjectAssetImportOutcome::Imported(Vec::new()));
+        }
+        if !confirmed {
+            let preflight = self
+                .storage_preflight_write(StorageWriteKind::Library, 0, paths.clone())
+                .await?;
+            if preflight.requires_confirm {
+                return Ok(ProjectAssetImportOutcome::NeedsConfirm(preflight));
+            }
+        }
+        let path_strings: Vec<String> = paths
+            .into_iter()
+            .map(|p| p.to_string_lossy().into_owned())
+            .collect();
+        let result = self
+            .op_invoke(
+                project.as_str(),
+                "asset.import".to_owned(),
+                serde_json::json!({ "paths": path_strings }),
+            )
+            .await?;
+        let ids = result
+            .output
+            .get("assets")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str().map(ToOwned::to_owned))
+            .collect();
+        Ok(ProjectAssetImportOutcome::Imported(ids))
+    }
+
     // ─── File history & workspace folder facade ─────────────────────
 
     pub async fn file_history_scan_project(
@@ -776,6 +834,95 @@ impl DesktopHost {
         workspace
             .file_history()
             .set_ignore_rules(&project_id, rules)
+            .await
+    }
+
+    pub async fn file_history_list_turns(
+        &self,
+        project_id: &str,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkspaceTurnRecord>, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .list_turns(&project_id, limit)
+            .await
+    }
+
+    pub async fn file_history_get_turn(
+        &self,
+        project_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<WorkspaceTurnRecord>, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .get_turn(&project_id, turn_id)
+            .await
+    }
+
+    pub async fn file_history_prepare_turn_rollback(
+        &self,
+        project_id: &str,
+        turn_id: &str,
+    ) -> Result<TurnRollbackPreview, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .prepare_turn_rollback(&project_id, turn_id)
+            .await
+    }
+
+    pub async fn file_history_apply_turn_rollback(
+        &self,
+        project_id: &str,
+        turn_id: &str,
+        plan_id: &str,
+        confirm_conflicts: bool,
+    ) -> Result<TurnRollbackOutcome, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .apply_turn_rollback(
+                &project_id,
+                turn_id,
+                plan_id,
+                confirm_conflicts,
+                Some(CommandActor::new(CommandActorKind::Human)),
+            )
+            .await
+    }
+
+    pub async fn file_history_list_files(
+        &self,
+        project_id: &str,
+        folder_id: Option<&str>,
+    ) -> Result<Vec<FileHistoryFileSummary>, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let folder_id = folder_id.map(parse_folder_id).transpose()?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .list_files(&project_id, folder_id.as_ref())
+            .await
+    }
+
+    pub async fn file_history_snapshot_view(
+        &self,
+        project_id: &str,
+        snapshot_id: &str,
+        max_text_bytes: usize,
+    ) -> Result<SnapshotView, AppHostError> {
+        let project_id = self.require_project(project_id).await?;
+        let snapshot_id = parse_snapshot_id(snapshot_id)?;
+        let workspace = self.workspace_arc();
+        workspace
+            .file_history()
+            .snapshot_view(&project_id, &snapshot_id, max_text_bytes)
             .await
     }
 

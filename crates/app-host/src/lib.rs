@@ -74,9 +74,13 @@ pub use dynamic_workflow_service::{
 pub use error::{AppHostError, AppHostResult};
 pub use error_code::AppHostErrorCode;
 pub use file_history::{
-    DEFAULT_MAX_FILE_BYTES, FileEntryKind, FileHistoryCleanOutcome, FileHistoryRecoveryHook,
+    AcpWriteOutcome, DEFAULT_MAX_FILE_BYTES, DIFF_MAX_LINES, DiffLineKind, FileEntryKind,
+    FileHistoryCleanOutcome, FileHistoryFileSummary, FileHistoryRecoveryHook,
     FileHistoryScanStatus, FileHistoryService, FileSnapshotRecord, RestoreOutcome, ScanOptions,
-    ScanPhase, ScanSummary, SnapshotSource, SystemTrashMover, TrashMover,
+    ScanPhase, ScanSummary, SnapshotSource, SnapshotView, SystemTrashMover, TextDiffLine,
+    TrashMover, TurnChangeKind, TurnConflict, TurnDirRef, TurnEntryState, TurnFileChange,
+    TurnFolderRef, TurnOutcome, TurnRollbackAction, TurnRollbackChange, TurnRollbackOutcome,
+    TurnRollbackPath, TurnRollbackPreview, TurnScanState, WorkspaceTurnRecord, diff_lines,
 };
 pub use library_ops::{
     LibraryAddOp, LibraryCollectOp, LibraryListOp, LibraryPlaceOp, LibraryPurgeOp, LibraryRedoOp,

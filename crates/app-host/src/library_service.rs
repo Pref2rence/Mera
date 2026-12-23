@@ -26,6 +26,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use crate::asset_store::AssetStore;
 use crate::document_store::{read_document, write_document};
+use crate::dto::{StoragePreflightResultDto, StorageWriteKind};
 use crate::error::AppHostResult;
 use crate::step_log::StepLog;
 use crate::storage_budget::{StorageBudgetService, StorageCategory};
@@ -74,6 +75,15 @@ pub struct CollectItem {
 pub struct AddResult {
     pub items: Vec<AddedItem>,
     pub version: u64,
+}
+
+/// Outcome of a storage-preflighted [`LibraryService::add_preflighted`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum LibraryAddOutcome {
+    /// Storage preflight requires explicit user confirmation; nothing was written.
+    NeedsConfirm(StoragePreflightResultDto),
+    /// The add completed normally.
+    Added(AddResult),
 }
 
 /// Result of purging removed entries and unreferenced assets.
@@ -218,6 +228,53 @@ impl LibraryService {
         let mut guard = self.session.lock().await;
         let session = self.ensure_session_loaded(&mut guard).await?;
         Ok(session.document().clone())
+    }
+
+    /// Evaluate storage preflight for adding `paths` to the global library.
+    ///
+    /// Returns `Ok(None)` when no storage budget service is attached (standalone
+    /// library services, e.g. unit tests without a workspace host).
+    pub async fn preflight_add(
+        &self,
+        paths: &[PathBuf],
+    ) -> Result<Option<StoragePreflightResultDto>, Diagnostic> {
+        let Some(budget) = self.storage_budget_service() else {
+            return Ok(None);
+        };
+        budget
+            .preflight_write_with_paths(StorageWriteKind::Library, 0, paths)
+            .await
+            .map(Some)
+            .map_err(|e| library_internal_error("PREFLIGHT_FAILED", e.to_string()))
+    }
+
+    fn storage_budget_service(&self) -> Option<Arc<StorageBudgetService>> {
+        self.storage_budget
+            .read()
+            .expect("library storage_budget slot poisoned")
+            .clone()
+    }
+
+    /// Add files to the global library after evaluating storage preflight.
+    ///
+    /// When the preflight requires confirmation and `confirmed` is `false`, returns
+    /// [`LibraryAddOutcome::NeedsConfirm`] without writing anything: no asset copy,
+    /// no step record, and no index change. A confirmed call, or one whose preflight
+    /// does not require confirmation, runs the unchanged [`LibraryService::add`]
+    /// path (validation, dedup, provenance, and storage accounting included).
+    pub async fn add_preflighted(
+        &self,
+        paths: Vec<PathBuf>,
+        context: &OperationContext,
+        confirmed: bool,
+    ) -> Result<LibraryAddOutcome, Diagnostic> {
+        if !confirmed
+            && let Some(preflight) = self.preflight_add(&paths).await?
+            && preflight.requires_confirm
+        {
+            return Ok(LibraryAddOutcome::NeedsConfirm(preflight));
+        }
+        self.add(paths, context).await.map(LibraryAddOutcome::Added)
     }
 
     /// Add files at `paths` into the global library.

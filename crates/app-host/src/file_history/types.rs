@@ -1,5 +1,5 @@
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use mera_core::command::CommandActor;
 use mera_core::diagnostic::{
@@ -8,6 +8,7 @@ use mera_core::diagnostic::{
 };
 use mera_core::event::Timestamp;
 use mera_core::model::{DiagnosticId, FileSnapshotId, ProjectId, WorkspaceFolderId};
+use mera_core::project::WorkspaceFolder;
 use mera_core::task::CancelToken;
 use serde::{Deserialize, Serialize};
 
@@ -180,6 +181,13 @@ pub struct FileHistoryCleanOutcome {
 /// Abstraction for moving overwritten or deleted files to the OS trash.
 pub trait TrashMover: Send + Sync + std::fmt::Debug {
     fn move_to_trash(&self, path: &Path) -> Result<(), String>;
+
+    /// Preflight hook called before a batch rollback mutates anything: return
+    /// `Err` when `path` could not be moved to trash. The default accepts
+    /// because most trash backends can only fail when the move is attempted.
+    fn check_move_to_trash(&self, _path: &Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Default [`TrashMover`] backed by the system trash (`trash::delete`).
@@ -230,6 +238,80 @@ impl CachedFileState {
 pub(crate) struct ScanStateDoc {
     pub schema_version: u32,
     pub entries: BTreeMap<String, BTreeMap<String, CachedFileState>>,
+    /// Per-folder set of visited relative directory paths (non-empty, `/` separated).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub dirs: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// Verify a workspace folder's recorded root path before using it as a scan,
+/// restore, rollback, ACP write or view boundary.
+///
+/// The recorded path must be absolute, exist as a real directory, and already be
+/// its own canonical path. A root replaced by a symlink to another directory is
+/// rejected (`FOLDER_ROOT_REPLACED`) instead of silently resolving elsewhere;
+/// a missing or non-directory root is `FOLDER_ROOT_MISSING`.
+pub(crate) fn verified_workspace_folder_root(folder: &WorkspaceFolder) -> AppHostResult<PathBuf> {
+    let recorded = Path::new(folder.path());
+    if !recorded.is_absolute() {
+        return Err(file_history_caller_error(
+            "FOLDER_ROOT_NOT_ABSOLUTE",
+            format!(
+                "workspace folder root `{}` is not an absolute path",
+                recorded.display()
+            ),
+        ));
+    }
+    let meta = match std::fs::symlink_metadata(recorded) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(file_history_caller_error(
+                "FOLDER_ROOT_MISSING",
+                format!(
+                    "workspace folder root `{}` does not exist",
+                    recorded.display()
+                ),
+            ));
+        }
+        Err(err) => {
+            return Err(AppHostError::Io {
+                path: recorded.to_path_buf(),
+                message: err.to_string(),
+            });
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(file_history_caller_error(
+            "FOLDER_ROOT_REPLACED",
+            format!(
+                "workspace folder root `{}` is a symbolic link; the recorded root path was replaced",
+                recorded.display()
+            ),
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(file_history_caller_error(
+            "FOLDER_ROOT_MISSING",
+            format!(
+                "workspace folder root `{}` is not a directory",
+                recorded.display()
+            ),
+        ));
+    }
+    let canonical = std::fs::canonicalize(recorded).map_err(|err| AppHostError::Io {
+        path: recorded.to_path_buf(),
+        message: err.to_string(),
+    })?;
+    if canonical != recorded {
+        return Err(file_history_caller_error(
+            "FOLDER_ROOT_REPLACED",
+            format!(
+                "workspace folder root `{}` no longer matches its recorded path (resolves to `{}`)",
+                recorded.display(),
+                canonical.display()
+            ),
+        ));
+    }
+    Ok(canonical)
 }
 
 pub(crate) fn file_history_caller_error(code: &str, message: impl Into<String>) -> AppHostError {

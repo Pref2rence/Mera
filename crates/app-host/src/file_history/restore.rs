@@ -6,7 +6,7 @@ use mera_core::event::Timestamp;
 use mera_core::model::FileSnapshotId;
 use mera_core::project::WorkspaceFolder;
 
-use super::scanner::{new_snapshot_id, verify_no_escaping_intermediate_symlinks};
+use super::scanner::{ensure_parent_dirs_sync, new_snapshot_id, verify_mutation_path_sync};
 use super::store::{
     append_index_lines_sync, blob_path, make_writable_perms, read_index_records_sync,
     read_scan_state_sync, remove_file_sync, store_blob_sync, write_scan_state_sync,
@@ -14,7 +14,7 @@ use super::store::{
 use super::types::{
     CachedFileState, FileEntryKind, FileSnapshotRecord, IndexLine, RestoreOutcome, SnapshotSource,
     TrashMover, file_history_caller_error, file_history_internal_error, metadata_mtime,
-    normalize_rel_path,
+    normalize_rel_path, verified_workspace_folder_root,
 };
 use crate::{AppHostError, AppHostResult};
 
@@ -61,21 +61,9 @@ pub(crate) fn restore_snapshot_sync(
         })?;
 
     let rel_path = normalize_rel_path(&record.rel_path)?;
-    let folder_root = Path::new(folder.path());
-    if !folder_root.is_dir() {
-        return Err(file_history_caller_error(
-            "FOLDER_MISSING",
-            format!(
-                "workspace folder root `{}` does not exist or is not a directory",
-                folder_root.display()
-            ),
-        ));
-    }
-    let canonical_root = std::fs::canonicalize(folder_root).map_err(|err| AppHostError::Io {
-        path: folder_root.to_path_buf(),
-        message: err.to_string(),
-    })?;
-    verify_no_escaping_intermediate_symlinks(folder_root, &canonical_root, &rel_path)?;
+    let folder_root = verified_workspace_folder_root(folder)?;
+    let canonical_root = folder_root.clone();
+    verify_mutation_path_sync(&folder_root, &canonical_root, &rel_path)?;
 
     // Verify source content exists BEFORE mutating any workspace file.
     let source_blob_path = match record.kind {
@@ -119,6 +107,7 @@ pub(crate) fn restore_snapshot_sync(
         &target_path,
         max_file_bytes,
         actor,
+        None,
     )?;
     let pre_restore_id = pre_restore_record.id.clone();
 
@@ -130,13 +119,7 @@ pub(crate) fn restore_snapshot_sync(
     match record.kind {
         FileEntryKind::File => {
             let blob = source_blob_path.as_deref().expect("verified blob path");
-            let parent = target_path.parent().ok_or_else(|| {
-                file_history_internal_error("INVALID_TARGET", "target path has no parent")
-            })?;
-            std::fs::create_dir_all(parent).map_err(|err| AppHostError::Io {
-                path: parent.to_path_buf(),
-                message: err.to_string(),
-            })?;
+            ensure_parent_dirs_sync(&folder_root, &canonical_root, &rel_path)?;
 
             // If target currently exists as a directory, refuse to overwrite.
             if let Ok(meta) = std::fs::symlink_metadata(&target_path)
@@ -209,13 +192,7 @@ pub(crate) fn restore_snapshot_sync(
                 .symlink_target
                 .as_deref()
                 .expect("verified symlink target");
-            let parent = target_path.parent().ok_or_else(|| {
-                file_history_internal_error("INVALID_TARGET", "target path has no parent")
-            })?;
-            std::fs::create_dir_all(parent).map_err(|err| AppHostError::Io {
-                path: parent.to_path_buf(),
-                message: err.to_string(),
-            })?;
+            ensure_parent_dirs_sync(&folder_root, &canonical_root, &rel_path)?;
 
             match std::fs::symlink_metadata(&target_path) {
                 Ok(meta) => {
@@ -295,13 +272,14 @@ pub(crate) fn restore_snapshot_sync(
     ))
 }
 
-fn capture_pre_restore_record(
+pub(crate) fn capture_pre_restore_record(
     history_dir: &Path,
     folder: &WorkspaceFolder,
     rel_path: &str,
     target_path: &Path,
     max_file_bytes: u64,
     actor: Option<CommandActor>,
+    note: Option<String>,
 ) -> AppHostResult<(FileSnapshotRecord, u64)> {
     static PRE_RESTORE_NONCE: AtomicU64 = AtomicU64::new(1);
     let nonce = PRE_RESTORE_NONCE.fetch_add(1, Ordering::Relaxed);
@@ -325,7 +303,7 @@ fn capture_pre_restore_record(
                 oversized: false,
                 symlink_target: None,
                 pinned: false,
-                note: None,
+                note: note.clone(),
             },
             0,
         )),
@@ -359,7 +337,7 @@ fn capture_pre_restore_record(
                     oversized: false,
                     symlink_target: Some(link_target),
                     pinned: false,
-                    note: None,
+                    note: note.clone(),
                 },
                 0,
             ))
@@ -385,7 +363,7 @@ fn capture_pre_restore_record(
                         oversized: true,
                         symlink_target: None,
                         pinned: false,
-                        note: None,
+                        note: note.clone(),
                     },
                     0,
                 ))
@@ -408,7 +386,7 @@ fn capture_pre_restore_record(
                         oversized: false,
                         symlink_target: None,
                         pinned: false,
-                        note: None,
+                        note,
                     },
                     added_bytes,
                 ))
@@ -424,7 +402,7 @@ fn capture_pre_restore_record(
     }
 }
 
-fn atomic_restore_blob_to_workspace(blob: &Path, target: &Path) -> AppHostResult<()> {
+pub(crate) fn atomic_restore_blob_to_workspace(blob: &Path, target: &Path) -> AppHostResult<()> {
     let parent = target.parent().ok_or_else(|| {
         file_history_internal_error("INVALID_TARGET", "target path has no parent")
     })?;
@@ -464,7 +442,7 @@ fn atomic_restore_blob_to_workspace(blob: &Path, target: &Path) -> AppHostResult
 }
 
 #[cfg(unix)]
-fn create_symlink_sync(link_target: &str, link_path: &Path) -> AppHostResult<()> {
+pub(crate) fn create_symlink_sync(link_target: &str, link_path: &Path) -> AppHostResult<()> {
     std::os::unix::fs::symlink(link_target, link_path).map_err(|err| AppHostError::Io {
         path: link_path.to_path_buf(),
         message: format!("failed to create symlink: {err}"),
@@ -472,7 +450,7 @@ fn create_symlink_sync(link_target: &str, link_path: &Path) -> AppHostResult<()>
 }
 
 #[cfg(not(unix))]
-fn create_symlink_sync(link_target: &str, link_path: &Path) -> AppHostResult<()> {
+pub(crate) fn create_symlink_sync(link_target: &str, link_path: &Path) -> AppHostResult<()> {
     std::os::windows::fs::symlink_file(link_target, link_path).map_err(|err| AppHostError::Io {
         path: link_path.to_path_buf(),
         message: format!("failed to create symlink: {err}"),

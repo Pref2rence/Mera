@@ -1733,3 +1733,125 @@ async fn test_library_purge_keeps_content_shared_with_an_active_entry() {
     assert!(!doc.entries().contains_key(&AssetId::new(&removed_id)));
     assert!(doc.entries().contains_key(&AssetId::new(&active_id)));
 }
+
+#[derive(Debug)]
+struct FixedDiskSpace {
+    available_bytes: u64,
+    total_bytes: u64,
+}
+
+impl mera_app_host::DiskSpaceProvider for FixedDiskSpace {
+    fn disk_space(
+        &self,
+        _path: &Path,
+    ) -> mera_app_host::AppHostResult<mera_app_host::DiskSpaceInfo> {
+        Ok(mera_app_host::DiskSpaceInfo {
+            available_bytes: self.available_bytes,
+            total_bytes: self.total_bytes,
+        })
+    }
+}
+
+#[tokio::test]
+async fn library_add_preflight_blocks_over_budget_until_confirmed_and_records_storage() {
+    use mera_app_host::dto::StoragePreflightReason;
+    use mera_app_host::library_service::LibraryAddOutcome;
+
+    const ELEVEN_MIB: usize = 11 * 1024 * 1024;
+
+    let base = temp_dir("lib-preflight");
+    let src_dir = temp_dir("lib-preflight-src");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let host = WorkspaceHostBuilder::new(WorkspaceScope::new("test-lib-preflight"), &base)
+        .disk_space_provider(std::sync::Arc::new(FixedDiskSpace {
+            available_bytes: 500 * 1024 * 1024,
+            total_bytes: 1024 * 1024 * 1024,
+        }))
+        .build()
+        .await
+        .expect("build host");
+
+    let budget = host.storage_budget();
+    let initial = budget.status().await.expect("initial status");
+    assert!(initial.total_bytes > 0);
+    budget
+        .set_budget(Some((initial.total_bytes / 2).max(1)))
+        .await
+        .expect("set budget");
+    let before = budget.status().await.expect("status before add");
+    assert!(before.over_budget);
+
+    let source = src_dir.join("library-upload.bin");
+    fs::write(&source, vec![0x3Cu8; ELEVEN_MIB]).expect("write source");
+
+    let library = host.library_service();
+    let context = test_context("preflight-human");
+    let filter = LibraryListFilter::default();
+
+    // Over budget + over the 10 MiB threshold: blocks until confirmed.
+    let outcome = library
+        .add_preflighted(vec![source.clone()], &context, false)
+        .await
+        .expect("preflighted add");
+    let LibraryAddOutcome::NeedsConfirm(result) = outcome else {
+        panic!("over-budget add must require confirmation, got {outcome:?}");
+    };
+    assert!(result.requires_confirm);
+    assert_eq!(result.reason, Some(StoragePreflightReason::OverBudget));
+    assert_eq!(result.estimated_bytes, ELEVEN_MIB as u64);
+
+    // Cancel wrote nothing: no library entry, no asset copy, no accounting change.
+    assert!(
+        library.list(&filter).await.expect("list").is_empty(),
+        "cancel must not add any library entry"
+    );
+    assert_eq!(
+        count_files_in_dir(&host.config().paths().library_dir().join("assets")),
+        0,
+        "cancel must not copy any content file"
+    );
+    let after_block = budget.status().await.expect("status after block");
+    assert_eq!(after_block.total_bytes, before.total_bytes);
+    assert_eq!(
+        after_block.categories.library_bytes,
+        before.categories.library_bytes
+    );
+
+    // Confirmed add runs the unchanged path and records library storage.
+    let added = library
+        .add_preflighted(vec![source], &context, true)
+        .await
+        .expect("confirmed add");
+    let LibraryAddOutcome::Added(result) = added else {
+        panic!("confirmed add must complete, got {added:?}");
+    };
+    assert_eq!(result.items.len(), 1);
+    assert!(!result.items[0].deduplicated);
+    assert_eq!(library.list(&filter).await.expect("list").len(), 1);
+    let after_confirm = budget.status().await.expect("status after confirm");
+    assert!(
+        after_confirm.categories.library_bytes
+            >= before.categories.library_bytes + ELEVEN_MIB as u64,
+        "confirmed add must record library storage: {} -> {}",
+        before.categories.library_bytes,
+        after_confirm.categories.library_bytes
+    );
+    assert_eq!(
+        after_confirm.categories.projects_total_bytes, before.categories.projects_total_bytes,
+        "library add must not charge the projects category"
+    );
+
+    // Policy preserved: a sub-threshold add still runs without a prompt.
+    let small = src_dir.join("small.txt");
+    fs::write(&small, b"small library file").expect("write small source");
+    let gated = library
+        .add_preflighted(vec![small], &context, false)
+        .await
+        .expect("small add");
+    assert!(
+        matches!(gated, LibraryAddOutcome::Added(_)),
+        "sub-threshold add must not prompt, got {gated:?}"
+    );
+    assert_eq!(library.list(&filter).await.expect("list").len(), 2);
+}
