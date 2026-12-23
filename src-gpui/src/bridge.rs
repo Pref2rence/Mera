@@ -5,12 +5,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mera_agent_adapter::acp::{Access, Action as AgentAction, CancellationToken, Settings, Turn};
 use mera_agent_adapter::{AgentAdapterState, start_dev_from_env};
+use mera_app_host::desktop::ProjectAssetImportOutcome;
 use mera_app_host::dto::{
     ModEntryDto, ModInstallPreviewDto, ModListResponseDto, ModRuntimeEnvironmentDto,
     ModSourcesListDto, ProjectDto, ProjectMetadataInputDto, ScriptApprovalsSnapshotDto,
-    StorageCleanResultDto, StoragePreflightResultDto, StorageStatusDto, StorageWriteKind,
-    ThirdPartySourceDto,
+    StorageCleanResultDto, StoragePreflightReason, StoragePreflightResultDto, StorageStatusDto,
+    StorageWriteKind, ThirdPartySourceDto,
 };
+use mera_app_host::file_history::{
+    FileHistoryFileSummary, FileHistoryScanStatus, FileSnapshotRecord, RestoreOutcome,
+    SnapshotView, TurnRollbackOutcome, TurnRollbackPreview, WorkspaceTurnRecord,
+};
+use mera_app_host::library_service::LibraryAddOutcome;
 use mera_app_host::{
     AddResult, AppHostError, AssetStore, CollectionSummary, DesktopHost, InvokeResult, LibraryItem,
     LibraryListFilter, OperationInfo, default_data_path, default_desktop_app_data_dir,
@@ -27,7 +33,8 @@ use mera_core::diagnostic::{
 };
 use mera_core::event::{EventReceiver, Timestamp};
 use mera_core::model::{
-    ArtifactId, AssetId, BoardItemId, CollectionId, DiagnosticId, ProjectId, SlotId,
+    ArtifactId, AssetId, BoardItemId, CollectionId, DiagnosticId, FileSnapshotId, ProjectId,
+    SlotId, WorkspaceFolderId,
 };
 use mera_core::project::{ProjectMetadata, WorkspaceFolder};
 use tokio::io::AsyncReadExt as _;
@@ -35,6 +42,8 @@ use tokio::runtime::Runtime;
 
 const DEFAULT_PROJECT_ID: &str = "default";
 const SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+/// Default text budget for a snapshot preview, matching the history viewer's cap.
+const DEFAULT_SNAPSHOT_VIEW_TEXT_BYTES: usize = 512 * 1024;
 
 /// Owns the in-process Tokio runtime, [`DesktopHost`], and optional MCP adapter driven by the GPUI shell.
 pub struct HostBridge {
@@ -388,6 +397,11 @@ impl HostBridge {
             .collect())
     }
 
+    /// Import external files into the project without storage preflight.
+    ///
+    /// GPUI imports go through [`HostBridge::import_project_assets_preflighted`];
+    /// this raw form remains for tests and non-GPUI callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn import_project_assets(
         &self,
         project_id: &ProjectId,
@@ -415,6 +429,31 @@ impl HostBridge {
             .filter_map(|v| v.as_str().map(ToOwned::to_owned))
             .collect();
         Ok(ids)
+    }
+
+    /// Import project assets after evaluating storage preflight.
+    ///
+    /// With `confirmed == false`, an over-budget preflight returns
+    /// [`PreflightGate::NeedsConfirm`] and nothing is written. `confirmed == true`
+    /// runs the unchanged `asset.import` path (validation, dedup, and storage
+    /// recording included).
+    pub fn import_project_assets_preflighted(
+        &self,
+        project_id: &ProjectId,
+        paths: Vec<PathBuf>,
+        confirmed: bool,
+    ) -> Result<PreflightGate<Vec<String>>, AppHostError> {
+        let outcome = self
+            .runtime
+            .block_on(self.host.import_project_assets_preflighted(
+                project_id.as_str(),
+                paths,
+                confirmed,
+            ))?;
+        Ok(match outcome {
+            ProjectAssetImportOutcome::NeedsConfirm(result) => PreflightGate::NeedsConfirm(result),
+            ProjectAssetImportOutcome::Imported(ids) => PreflightGate::Completed(ids),
+        })
     }
 
     pub fn place_asset_on_board(
@@ -478,6 +517,11 @@ impl HostBridge {
             .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))
     }
 
+    /// Add files to the global library without storage preflight.
+    ///
+    /// GPUI adds go through [`HostBridge::add_library_files_preflighted`];
+    /// this raw form remains for tests and non-GPUI callers.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn add_library_files(&self, paths: Vec<PathBuf>) -> Result<AddResult, AppHostError> {
         if paths.is_empty() {
             return Ok(AddResult {
@@ -493,6 +537,38 @@ impl HostBridge {
                     .add(paths, &Self::human_context()),
             )
             .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))
+    }
+
+    /// Add files to the global library after evaluating storage preflight.
+    ///
+    /// With `confirmed == false`, an over-budget preflight returns
+    /// [`PreflightGate::NeedsConfirm`] and nothing is written. `confirmed == true`
+    /// runs the unchanged library add path (validation, dedup, provenance, and
+    /// storage recording included).
+    pub fn add_library_files_preflighted(
+        &self,
+        paths: Vec<PathBuf>,
+        confirmed: bool,
+    ) -> Result<PreflightGate<AddResult>, AppHostError> {
+        if paths.is_empty() {
+            return Ok(PreflightGate::Completed(AddResult {
+                items: Vec::new(),
+                version: 0,
+            }));
+        }
+        let workspace = self.host.workspace_arc();
+        let outcome = self
+            .runtime
+            .block_on(workspace.library_service().add_preflighted(
+                paths,
+                &Self::human_context(),
+                confirmed,
+            ))
+            .map_err(|diag| AppHostError::Diagnostic(Box::new(diag)))?;
+        Ok(match outcome {
+            LibraryAddOutcome::NeedsConfirm(result) => PreflightGate::NeedsConfirm(result),
+            LibraryAddOutcome::Added(res) => PreflightGate::Completed(res),
+        })
     }
 
     pub fn place_library_items_on_board(
@@ -695,6 +771,175 @@ impl HostBridge {
         self.runtime.block_on(
             self.host
                 .storage_preflight_write(kind, estimated_bytes, paths),
+        )
+    }
+
+    // ─── File history & turn rollback facade ───────────────────────
+
+    /// Workspace folders currently authorized for `project_id`, in project order.
+    pub fn project_folders(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<WorkspaceFolder>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.project_service().folders(project_id))
+    }
+
+    /// Recorded turn summaries for `project_id`, newest first.
+    pub fn file_history_list_turns(
+        &self,
+        project_id: &ProjectId,
+        limit: Option<usize>,
+    ) -> Result<Vec<WorkspaceTurnRecord>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.file_history().list_turns(project_id, limit))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn file_history_get_turn(
+        &self,
+        project_id: &ProjectId,
+        turn_id: &str,
+    ) -> Result<Option<WorkspaceTurnRecord>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.file_history().get_turn(project_id, turn_id))
+    }
+
+    /// Build a rollback preview for one recorded turn; nothing is mutated.
+    pub fn file_history_prepare_turn_rollback(
+        &self,
+        project_id: &ProjectId,
+        turn_id: &str,
+    ) -> Result<TurnRollbackPreview, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime.block_on(
+            workspace
+                .file_history()
+                .prepare_turn_rollback(project_id, turn_id),
+        )
+    }
+
+    /// Apply a previously prepared rollback plan. Refuses when the active
+    /// project moved on, so a stale panel can never mutate another project.
+    pub fn file_history_apply_turn_rollback(
+        &self,
+        project_id: &ProjectId,
+        turn_id: &str,
+        plan_id: &str,
+        confirm_conflicts: bool,
+    ) -> Result<TurnRollbackOutcome, AppHostError> {
+        if self.active_project_id() != *project_id {
+            return Err(bridge_error(
+                "PROJECT_CHANGED",
+                "Project changed. Reopen file history.",
+            ));
+        }
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.file_history().apply_turn_rollback(
+                project_id,
+                turn_id,
+                plan_id,
+                confirm_conflicts,
+                Some(CommandActor::new(CommandActorKind::Human)),
+            ))
+    }
+
+    /// Distinct workspace files with recorded history for `project_id`.
+    pub fn file_history_list_files(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<Vec<FileHistoryFileSummary>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime
+            .block_on(workspace.file_history().list_files(project_id, None))
+    }
+
+    /// Snapshot records for one file, newest first.
+    pub fn file_history_list_versions(
+        &self,
+        project_id: &ProjectId,
+        folder_id: Option<&WorkspaceFolderId>,
+        rel_path: Option<&str>,
+    ) -> Result<Vec<FileSnapshotRecord>, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime.block_on(
+            workspace
+                .file_history()
+                .list_history(project_id, folder_id, rel_path),
+        )
+    }
+
+    /// Preview one stored version against the current file on disk.
+    pub fn file_history_snapshot_view(
+        &self,
+        project_id: &ProjectId,
+        snapshot_id: &FileSnapshotId,
+        max_text_bytes: Option<usize>,
+    ) -> Result<SnapshotView, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        let max_text_bytes = max_text_bytes.unwrap_or(DEFAULT_SNAPSHOT_VIEW_TEXT_BYTES);
+        self.runtime
+            .block_on(workspace.file_history().snapshot_view(
+                project_id,
+                snapshot_id,
+                max_text_bytes,
+            ))
+    }
+
+    /// Restore one stored version into its workspace folder. Refuses when the
+    /// active project moved on, so a stale panel can never mutate another project.
+    pub fn file_history_restore_snapshot(
+        &self,
+        project_id: &ProjectId,
+        snapshot_id: &FileSnapshotId,
+    ) -> Result<RestoreOutcome, AppHostError> {
+        if self.active_project_id() != *project_id {
+            return Err(bridge_error(
+                "PROJECT_CHANGED",
+                "Project changed. Reopen file history.",
+            ));
+        }
+        let workspace = self.host.workspace_arc();
+        self.runtime.block_on(workspace.file_history().restore_file(
+            project_id,
+            snapshot_id,
+            Some(CommandActor::new(CommandActorKind::Human)),
+        ))
+    }
+
+    /// Pin or unpin one stored version so history cleanup keeps it.
+    pub fn file_history_set_pinned(
+        &self,
+        project_id: &ProjectId,
+        snapshot_id: &FileSnapshotId,
+        pinned: bool,
+    ) -> Result<FileSnapshotRecord, AppHostError> {
+        let workspace = self.host.workspace_arc();
+        self.runtime.block_on(
+            workspace
+                .file_history()
+                .set_pinned(project_id, snapshot_id, pinned),
+        )
+    }
+
+    /// Run a synchronous manual scan of the active workspace folders.
+    pub fn file_history_scan_now(
+        &self,
+        project_id: &ProjectId,
+    ) -> Result<FileHistoryScanStatus, AppHostError> {
+        if self.active_project_id() != *project_id {
+            return Err(bridge_error(
+                "PROJECT_CHANGED",
+                "Project changed. Reopen file history.",
+            ));
+        }
+        self.runtime.block_on(
+            self.host
+                .file_history_scan_project(project_id.as_str(), Some(false)),
         )
     }
 
@@ -1288,6 +1533,118 @@ pub fn slugify_project_id(name: &str, existing: &[ProjectDto]) -> String {
         suffix += 1;
     }
     candidate
+}
+
+/// Result of a storage-preflighted write.
+///
+/// Either the preflight requires an explicit user confirmation (nothing has been
+/// written yet) or the write completed and carries its original payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PreflightGate<T> {
+    /// Confirmation required; nothing was written.
+    NeedsConfirm(StoragePreflightResultDto),
+    /// Write completed with its unchanged result payload.
+    Completed(T),
+}
+
+/// A storage-budget warning raised by preflight, awaiting an explicit user choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StorageConfirmRequest {
+    /// Source paths the user asked to import; replayed verbatim on Continue.
+    pub paths: Vec<PathBuf>,
+    /// Preflight result explaining why confirmation is required.
+    pub result: StoragePreflightResultDto,
+}
+
+impl StorageConfirmRequest {
+    pub fn new(paths: Vec<PathBuf>, result: StoragePreflightResultDto) -> Self {
+        Self { paths, result }
+    }
+
+    /// Explicit warning text: why confirmation is needed, how much is written,
+    /// and the projected total against the configured limit.
+    pub fn warning(&self) -> String {
+        let r = &self.result;
+        let headline = match r.reason {
+            Some(StoragePreflightReason::OverBudget) => {
+                "Storage is already over the configured budget."
+            }
+            Some(StoragePreflightReason::WouldExceedBudget) => {
+                "This import would exceed the configured storage budget."
+            }
+            Some(StoragePreflightReason::BelowDiskFloor) => {
+                "Free disk space is already below the 10% safety floor."
+            }
+            None => "Storage preflight requires your confirmation.",
+        };
+        let projected = match r.limit_bytes {
+            Some(limit) => format!(
+                "Projected total {} of {} limit.",
+                crate::panels::format_bytes(r.projected_total_bytes),
+                crate::panels::format_bytes(limit),
+            ),
+            None => format!(
+                "Projected total {}.",
+                crate::panels::format_bytes(r.projected_total_bytes),
+            ),
+        };
+        format!(
+            "{headline} Importing {} file(s) adds {} \u{b7} {projected} \u{2014} Continue to write, or Cancel to write nothing.",
+            self.paths.len(),
+            crate::panels::format_bytes(r.estimated_bytes),
+        )
+    }
+}
+
+/// Pure state machine for the storage-confirm prompt shown before a gated import.
+///
+/// Mirrors the agent panel's approval slot: every offered prompt gets a fresh
+/// generation id, so a callback from a superseded prompt (duplicate click, newer
+/// import, project switch) is ignored instead of writing with a stale decision.
+#[derive(Debug, Default)]
+pub struct StorageConfirmSlot {
+    pending: Option<(u64, StorageConfirmRequest)>,
+    next_id: u64,
+}
+
+impl StorageConfirmSlot {
+    /// Offer a confirmation prompt, replacing any pending one; returns its generation id.
+    pub fn offer(&mut self, request: StorageConfirmRequest) -> u64 {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        self.pending = Some((id, request));
+        id
+    }
+
+    /// The pending prompt and its generation id, if any.
+    pub fn pending(&self) -> Option<(u64, &StorageConfirmRequest)> {
+        self.pending.as_ref().map(|(id, req)| (*id, req))
+    }
+
+    /// Resolve the pending prompt `id`: `Some(true)` for Continue, `Some(false)`
+    /// for Cancel, and `None` when `id` is stale or already resolved. The prompt
+    /// is cleared either way, so a duplicate callback can never write twice.
+    pub fn decide(&mut self, id: u64, confirm: bool) -> Option<bool> {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|(pending_id, _)| *pending_id == id)
+        {
+            self.pending = None;
+            return Some(confirm);
+        }
+        None
+    }
+
+    /// Drop any pending prompt (e.g. project switch); returns whether one was pending.
+    pub fn cancel(&mut self) -> bool {
+        self.pending.take().is_some()
+    }
+
+    /// Whether a prompt is awaiting a decision.
+    pub fn is_pending(&self) -> bool {
+        self.pending.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2154,6 +2511,620 @@ mod tests {
                 .len(),
             3,
             "the text operation leaves the board untouched"
+        );
+
+        bridge.shutdown();
+    }
+
+    fn write_sized_file(path: &std::path::Path, bytes: usize) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("create fixture dir");
+        }
+        std::fs::write(path, vec![0x5Au8; bytes]).expect("write fixture");
+    }
+
+    /// Bootstrap a bridge whose storage budget is already exceeded, so any
+    /// large-enough import requires confirmation.
+    fn over_budget_bridge(temp: &tempfile::TempDir) -> Arc<HostBridge> {
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+        let before = bridge.storage_status().expect("storage status");
+        assert!(
+            before.total_bytes > 0,
+            "fresh workspace must account at least its project files"
+        );
+        let limit = (before.total_bytes / 2).max(1);
+        let after = bridge
+            .storage_set_budget(Some(limit))
+            .expect("set tight budget");
+        assert_eq!(after.limit_bytes, Some(limit));
+        assert!(after.over_budget, "half the accounted usage is over budget");
+        bridge
+    }
+
+    #[test]
+    fn storage_confirm_slot_ignores_stale_and_duplicate_decisions() {
+        let preflight = StoragePreflightResultDto {
+            requires_confirm: true,
+            reason: Some(StoragePreflightReason::OverBudget),
+            projected_total_bytes: 30 * 1024 * 1024,
+            limit_bytes: Some(10 * 1024 * 1024),
+            available_bytes: Some(1024),
+            estimated_bytes: 20 * 1024 * 1024,
+            current_total_bytes: 10 * 1024 * 1024,
+            disk_floor_bytes: Some(0),
+            over_budget: true,
+            would_exceed_budget: true,
+            below_disk_floor: false,
+            would_drop_below_disk_floor: false,
+        };
+        let request =
+            |name: &str| StorageConfirmRequest::new(vec![PathBuf::from(name)], preflight.clone());
+
+        let mut slot = StorageConfirmSlot::default();
+        assert!(!slot.is_pending());
+        let first = slot.offer(request("first.bin"));
+        assert!(slot.is_pending());
+
+        // A newer prompt supersedes the first; the stale generation is ignored.
+        let second = slot.offer(request("second.bin"));
+        assert_ne!(first, second);
+        assert_eq!(
+            slot.pending().map(|(id, r)| (id, r.paths.clone())),
+            Some((second, vec![PathBuf::from("second.bin")]))
+        );
+        assert_eq!(
+            slot.decide(first, true),
+            None,
+            "stale confirm must not write"
+        );
+        assert_eq!(slot.pending().map(|(id, _)| id), Some(second));
+
+        // Cancel resolves once and clears the prompt; a duplicate click is ignored.
+        assert_eq!(slot.decide(second, false), Some(false));
+        assert_eq!(slot.decide(second, true), None);
+        assert!(!slot.is_pending());
+
+        // Offer -> continue resolves once; duplicates cannot write twice.
+        let third = slot.offer(request("third.bin"));
+        assert_eq!(slot.decide(third, true), Some(true));
+        assert_eq!(slot.decide(third, true), None);
+        assert!(!slot.is_pending());
+
+        // Project switches drop a pending prompt entirely.
+        slot.offer(request("fourth.bin"));
+        assert!(slot.cancel());
+        assert!(!slot.cancel());
+        assert!(!slot.is_pending());
+    }
+
+    #[test]
+    fn storage_confirm_warning_names_reason_and_projected_total() {
+        let mut preflight = StoragePreflightResultDto {
+            requires_confirm: true,
+            reason: Some(StoragePreflightReason::WouldExceedBudget),
+            projected_total_bytes: 60 * 1024 * 1024,
+            limit_bytes: Some(50 * 1024 * 1024),
+            available_bytes: Some(1024),
+            estimated_bytes: 11 * 1024 * 1024,
+            current_total_bytes: 49 * 1024 * 1024,
+            disk_floor_bytes: Some(0),
+            over_budget: false,
+            would_exceed_budget: true,
+            below_disk_floor: false,
+            would_drop_below_disk_floor: false,
+        };
+        let request = StorageConfirmRequest::new(
+            vec![PathBuf::from("a.bin"), PathBuf::from("b.bin")],
+            preflight.clone(),
+        );
+        let warning = request.warning();
+        assert!(
+            warning.contains("exceed the configured storage budget"),
+            "{warning}"
+        );
+        assert!(warning.contains("2 file(s)"), "{warning}");
+        assert!(warning.contains("11.0 MiB"), "{warning}");
+        assert!(warning.contains("50.0 MiB"), "{warning}");
+        assert!(warning.contains("Cancel"), "{warning}");
+
+        preflight.reason = Some(StoragePreflightReason::BelowDiskFloor);
+        let floor_warning =
+            StorageConfirmRequest::new(vec![PathBuf::from("c.bin")], preflight).warning();
+        assert!(
+            floor_warning.contains("10% safety floor"),
+            "{floor_warning}"
+        );
+    }
+
+    #[test]
+    fn preflighted_project_asset_import_blocks_until_confirmed_and_records_storage() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = over_budget_bridge(&temp);
+        let project = bridge.active_project_id();
+        let eleven_mib = 11 * 1024 * 1024;
+        let source = temp.path().join("big-import.bin");
+        write_sized_file(&source, eleven_mib);
+
+        let before = bridge.storage_status().expect("status before import");
+
+        // Over budget and over the 10 MiB library threshold: blocks until confirmed.
+        let blocked = bridge
+            .import_project_assets_preflighted(&project, vec![source.clone()], false)
+            .expect("preflighted import");
+        let PreflightGate::NeedsConfirm(result) = blocked else {
+            panic!("over-budget import must require confirmation, got {blocked:?}");
+        };
+        assert!(result.requires_confirm);
+        assert_eq!(result.reason, Some(StoragePreflightReason::OverBudget));
+        assert_eq!(result.estimated_bytes, eleven_mib as u64);
+        assert!(result.projected_total_bytes > result.current_total_bytes);
+
+        // Cancel writes nothing: no asset record, no content file, no accounting change.
+        assert!(
+            bridge
+                .list_project_assets(&project)
+                .expect("list assets")
+                .is_empty(),
+            "cancel must not import any asset"
+        );
+        let after_block = bridge.storage_status().expect("status after block");
+        assert_eq!(after_block.total_bytes, before.total_bytes);
+        assert_eq!(
+            after_block.categories.projects_total_bytes,
+            before.categories.projects_total_bytes
+        );
+
+        // Confirmed import runs the unchanged path and records project storage.
+        let imported = bridge
+            .import_project_assets_preflighted(&project, vec![source], true)
+            .expect("confirmed import");
+        let PreflightGate::Completed(ids) = imported else {
+            panic!("confirmed import must complete, got {imported:?}");
+        };
+        assert_eq!(ids.len(), 1);
+        assert_eq!(
+            bridge.list_project_assets(&project).expect("assets").len(),
+            1
+        );
+        let after_confirm = bridge.storage_status().expect("status after confirm");
+        assert!(
+            after_confirm.categories.projects_total_bytes
+                >= before.categories.projects_total_bytes + eleven_mib as u64,
+            "confirmed import must record project storage: {} -> {}",
+            before.categories.projects_total_bytes,
+            after_confirm.categories.projects_total_bytes
+        );
+        assert_eq!(
+            after_confirm.categories.library_bytes, before.categories.library_bytes,
+            "project import must not charge the library category"
+        );
+
+        // Policy preserved: a small import stays below the 10 MiB library threshold
+        // and completes without confirmation even while over budget.
+        let small = temp.path().join("small-import.txt");
+        write_sized_file(&small, 512);
+        let gated = bridge
+            .import_project_assets_preflighted(&project, vec![small], false)
+            .expect("small import");
+        assert!(
+            matches!(gated, PreflightGate::Completed(_)),
+            "small import below the threshold must not prompt, got {gated:?}"
+        );
+        assert_eq!(
+            bridge.list_project_assets(&project).expect("assets").len(),
+            2
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn preflighted_library_add_blocks_until_confirmed_and_records_storage() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = over_budget_bridge(&temp);
+        let eleven_mib = 11 * 1024 * 1024;
+        let source = temp.path().join("library-big.bin");
+        write_sized_file(&source, eleven_mib);
+
+        let before = bridge.storage_status().expect("status before add");
+
+        let blocked = bridge
+            .add_library_files_preflighted(vec![source.clone()], false)
+            .expect("preflighted library add");
+        let PreflightGate::NeedsConfirm(result) = blocked else {
+            panic!("over-budget library add must require confirmation, got {blocked:?}");
+        };
+        assert!(result.requires_confirm);
+        assert_eq!(result.reason, Some(StoragePreflightReason::OverBudget));
+        assert_eq!(result.estimated_bytes, eleven_mib as u64);
+
+        // Cancel writes nothing: library stays empty and accounting is untouched.
+        assert!(
+            bridge
+                .list_library_items(None, None)
+                .expect("list library")
+                .is_empty(),
+            "cancel must not add any library item"
+        );
+        let after_block = bridge.storage_status().expect("status after block");
+        assert_eq!(after_block.total_bytes, before.total_bytes);
+        assert_eq!(
+            after_block.categories.library_bytes,
+            before.categories.library_bytes
+        );
+
+        // Confirmed add runs the unchanged path and records library storage.
+        let added = bridge
+            .add_library_files_preflighted(vec![source], true)
+            .expect("confirmed library add");
+        let PreflightGate::Completed(result) = added else {
+            panic!("confirmed add must complete, got {added:?}");
+        };
+        assert_eq!(result.items.len(), 1);
+        assert!(!result.items[0].deduplicated);
+        assert_eq!(
+            bridge.list_library_items(None, None).expect("list").len(),
+            1
+        );
+        let after_confirm = bridge.storage_status().expect("status after confirm");
+        assert!(
+            after_confirm.categories.library_bytes
+                >= before.categories.library_bytes + eleven_mib as u64,
+            "confirmed add must record library storage: {} -> {}",
+            before.categories.library_bytes,
+            after_confirm.categories.library_bytes
+        );
+        assert_eq!(
+            after_confirm.categories.projects_total_bytes, before.categories.projects_total_bytes,
+            "library add must not charge the projects category"
+        );
+
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn storage_budget_editing_updates_status_and_preserves_category_breakdown() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+
+        let initial = bridge.storage_status().expect("initial status");
+        assert!(initial.limit_bytes.is_none());
+        assert_eq!(initial.total_bytes, initial.categories.total_bytes());
+        assert!(initial.projects.iter().any(|p| p.project_id == "default"));
+        let projects_before: Vec<(String, u64)> = initial
+            .projects
+            .iter()
+            .map(|p| (p.project_id.clone(), p.total_bytes))
+            .collect();
+
+        // Editing the budget updates the limit and over-budget flag...
+        let roomy_limit = (initial.total_bytes * 2).max(1024);
+        let roomy = bridge
+            .storage_set_budget(Some(roomy_limit))
+            .expect("set roomy budget");
+        assert_eq!(roomy.limit_bytes, Some(roomy_limit));
+        assert!(!roomy.over_budget);
+        // ...while the category usage display data stays intact.
+        assert_eq!(roomy.categories, initial.categories);
+        assert_eq!(roomy.total_bytes, initial.total_bytes);
+        assert_eq!(
+            roomy
+                .projects
+                .iter()
+                .map(|p| (p.project_id.clone(), p.total_bytes))
+                .collect::<Vec<_>>(),
+            projects_before
+        );
+
+        let tight = bridge
+            .storage_set_budget(Some(1))
+            .expect("set tight budget");
+        assert_eq!(tight.limit_bytes, Some(1));
+        assert!(tight.over_budget);
+        assert_eq!(tight.total_bytes, tight.categories.total_bytes());
+        assert!(tight.total_bytes > 0, "category usage is still reported");
+
+        let cleared = bridge.storage_set_budget(None).expect("clear budget");
+        assert!(cleared.limit_bytes.is_none());
+        assert!(!cleared.over_budget);
+        assert_eq!(cleared.total_bytes, cleared.categories.total_bytes());
+        assert!(cleared.categories.projects_total_bytes > 0);
+
+        bridge.shutdown();
+    }
+
+    /// Trash mover that records what rollback would have trashed instead of
+    /// touching the real OS trash, so bridge tests stay hermetic.
+    #[derive(Debug, Default)]
+    struct RecordingTrash {
+        trashed: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl RecordingTrash {
+        fn trashed_paths(&self) -> Vec<PathBuf> {
+            self.trashed.lock().expect("trash lock").clone()
+        }
+    }
+
+    impl mera_app_host::file_history::TrashMover for RecordingTrash {
+        fn move_to_trash(&self, path: &std::path::Path) -> Result<(), String> {
+            self.trashed
+                .lock()
+                .map_err(|_| "trash lock poisoned".to_owned())?
+                .push(path.to_path_buf());
+            if path.is_dir() {
+                std::fs::remove_dir_all(path).map_err(|err| err.to_string())
+            } else {
+                std::fs::remove_file(path).map_err(|err| err.to_string())
+            }
+        }
+    }
+
+    #[test]
+    fn file_history_turns_rollback_and_snapshot_views_roundtrip() {
+        use mera_app_host::file_history::{
+            DiffLineKind, FileEntryKind, SnapshotSource, TurnOutcome,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let bridge = HostBridge::bootstrap(temp.path().to_path_buf()).expect("bootstrap");
+        let workspace = bridge.desktop_host().workspace_arc();
+        let project = bridge.active_project_id();
+
+        let folder_root = temp.path().join("workspace-docs");
+        std::fs::create_dir_all(&folder_root).expect("create workspace folder");
+        let folder_root =
+            std::fs::canonicalize(&folder_root).expect("canonicalize workspace folder");
+        let notes = folder_root.join("notes.md");
+        let added = folder_root.join("draft.txt");
+        std::fs::write(&notes, "line one\nline two\n").expect("seed notes");
+
+        let folder = bridge
+            .runtime()
+            .block_on(
+                workspace
+                    .project_service()
+                    .add_folder(&project, &folder_root),
+            )
+            .expect("add workspace folder");
+        let folder_id = folder.id().clone();
+        assert_eq!(bridge.project_folders(&project).expect("folders").len(), 1);
+
+        let trash = Arc::new(RecordingTrash::default());
+        workspace.file_history().set_trash_mover(trash.clone());
+
+        let turn_id = "turn-bridge-test-1";
+        let started = bridge
+            .runtime()
+            .block_on(workspace.file_history().begin_turn(
+                &project,
+                Some("topic-bridge".to_owned()),
+                Some(turn_id.to_owned()),
+                Some(CommandActor::new(CommandActorKind::Human)),
+            ))
+            .expect("begin turn");
+        assert_eq!(started.id, turn_id);
+        assert!(
+            started.baseline_complete,
+            "baseline scan must complete before the turn: {}",
+            started.incomplete_reason().unwrap_or_default()
+        );
+
+        // A Bash-like turn: edit a markdown file and create a new file.
+        std::fs::write(&notes, "line one\nchanged line\n").expect("edit notes");
+        std::fs::write(&added, "new file\n").expect("create draft");
+        let finished = bridge
+            .runtime()
+            .block_on(workspace.file_history().finish_turn(
+                &project,
+                turn_id,
+                TurnOutcome::Completed,
+            ))
+            .expect("finish turn");
+        assert!(
+            finished.restorable_now(),
+            "finished turn must be restorable"
+        );
+        assert_eq!(finished.changes.len(), 2, "one modified + one added file");
+        assert!(finished.rolled_back_at.is_none());
+
+        let turns = bridge
+            .file_history_list_turns(&project, Some(10))
+            .expect("list turns");
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].id, turn_id);
+        let fetched = bridge
+            .file_history_get_turn(&project, turn_id)
+            .expect("get turn")
+            .expect("turn exists");
+        assert_eq!(fetched.id, turn_id);
+        assert!(
+            bridge
+                .file_history_get_turn(&project, "turn-missing")
+                .expect("missing turn")
+                .is_none()
+        );
+
+        let files = bridge
+            .file_history_list_files(&project)
+            .expect("list files");
+        let notes_row = files
+            .iter()
+            .find(|file| file.rel_path == "notes.md")
+            .expect("notes.md history");
+        assert_eq!(notes_row.folder_id, folder_id);
+        assert_eq!(notes_row.latest_kind, FileEntryKind::File);
+        assert_eq!(notes_row.latest_source, SnapshotSource::TurnEnd);
+        assert!(!notes_row.latest_oversized);
+        assert!(files.iter().any(|file| file.rel_path == "draft.txt"));
+
+        let versions = bridge
+            .file_history_list_versions(&project, Some(&folder_id), Some("notes.md"))
+            .expect("versions");
+        assert!(versions.len() >= 2, "turn start and turn end records exist");
+        let newest = versions.first().expect("newest version").clone();
+        let oldest = versions.last().expect("oldest version").clone();
+        assert!(
+            newest.recorded_at.as_str() >= oldest.recorded_at.as_str(),
+            "versions are newest first"
+        );
+
+        let newest_view = bridge
+            .file_history_snapshot_view(&project, &newest.id, None)
+            .expect("newest view");
+        assert!(newest_view.unavailable_reason.is_none());
+        assert_eq!(
+            newest_view.text.as_deref(),
+            Some("line one\nchanged line\n")
+        );
+        assert!(!newest_view.current_missing);
+        assert_eq!(
+            newest_view.current_text.as_deref(),
+            Some("line one\nchanged line\n")
+        );
+
+        let oldest_view = bridge
+            .file_history_snapshot_view(&project, &oldest.id, None)
+            .expect("oldest view");
+        assert_eq!(oldest_view.text.as_deref(), Some("line one\nline two\n"));
+        assert!(
+            oldest_view
+                .diff
+                .iter()
+                .any(|line| line.kind == DiffLineKind::Added && line.text == "changed line"),
+            "diff reports the edited line as added"
+        );
+        assert!(
+            oldest_view
+                .diff
+                .iter()
+                .any(|line| line.kind == DiffLineKind::Removed && line.text == "line two"),
+            "diff reports the replaced line as removed"
+        );
+
+        // Pinning keeps the version flagged in later listings.
+        let pinned = bridge
+            .file_history_set_pinned(&project, &oldest.id, true)
+            .expect("pin version");
+        assert!(pinned.pinned);
+
+        // Missing ids fail loudly instead of returning empty previews.
+        let missing_snapshot = FileSnapshotId::new("missing-snapshot");
+        assert!(
+            bridge
+                .file_history_snapshot_view(&project, &missing_snapshot, None)
+                .is_err()
+        );
+        assert!(
+            bridge
+                .file_history_prepare_turn_rollback(&project, "turn-missing")
+                .is_err()
+        );
+
+        // Manual scan is available for the active project.
+        let scan = bridge.file_history_scan_now(&project).expect("manual scan");
+        assert_eq!(scan.project_id, project);
+
+        // A stale panel cannot mutate a project that is no longer active.
+        bridge
+            .create_project(
+                "other-project".to_owned(),
+                ProjectMetadataInputDto {
+                    name: "Other Project".to_owned(),
+                    description: String::new(),
+                    created_at: None,
+                    updated_at: None,
+                },
+            )
+            .expect("create other project");
+        bridge
+            .set_active_project("other-project")
+            .expect("switch project");
+        let mismatch = bridge
+            .file_history_apply_turn_rollback(&project, turn_id, "plan-missing", false)
+            .expect_err("stale apply must fail");
+        assert!(
+            mismatch.to_string().contains("Project changed"),
+            "{mismatch}"
+        );
+        let restore_mismatch = bridge
+            .file_history_restore_snapshot(&project, &oldest.id)
+            .expect_err("stale restore must fail");
+        assert!(
+            restore_mismatch.to_string().contains("Project changed"),
+            "{restore_mismatch}"
+        );
+        let scan_mismatch = bridge
+            .file_history_scan_now(&project)
+            .expect_err("stale scan must fail");
+        assert!(
+            scan_mismatch.to_string().contains("Project changed"),
+            "{scan_mismatch}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("notes on disk"),
+            "line one\nchanged line\n",
+            "stale requests must not mutate the workspace"
+        );
+        assert!(added.exists(), "stale requests must not remove added files");
+        bridge
+            .set_active_project(DEFAULT_PROJECT_ID)
+            .expect("switch back");
+
+        // Preview + apply restores the baseline and moves the added file aside.
+        let preview = bridge
+            .file_history_prepare_turn_rollback(&project, turn_id)
+            .expect("preview");
+        assert_eq!(preview.turn_id, turn_id);
+        assert_eq!(preview.project_id, project);
+        assert!(preview.restorable, "blockers: {:?}", preview.blockers);
+        assert!(
+            preview.blockers.is_empty(),
+            "blockers: {:?}",
+            preview.blockers
+        );
+        assert!(
+            preview.conflicts.is_empty(),
+            "conflicts: {:?}",
+            preview.conflicts
+        );
+        assert_eq!(preview.changes.len(), 2);
+        assert!(!preview.plan_id.is_empty());
+        let outcome = bridge
+            .file_history_apply_turn_rollback(&project, turn_id, &preview.plan_id, false)
+            .expect("apply rollback");
+        assert_eq!(outcome.turn_id, turn_id);
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("restored notes"),
+            "line one\nline two\n"
+        );
+        assert!(
+            !added.exists(),
+            "the added file leaves the workspace through the trash mover"
+        );
+        assert_eq!(
+            trash.trashed_paths(),
+            vec![added.clone()],
+            "rollback routes added files through the trash mover"
+        );
+        let rolled = bridge
+            .file_history_get_turn(&project, turn_id)
+            .expect("turn after rollback")
+            .expect("turn exists");
+        assert!(
+            rolled.rolled_back_at.is_some(),
+            "rollback is recorded on the turn"
+        );
+
+        // Single-file restore of the modified version still round-trips.
+        let restored = bridge
+            .file_history_restore_snapshot(&project, &newest.id)
+            .expect("restore snapshot");
+        assert_eq!(restored.rel_path, "notes.md");
+        assert_eq!(restored.restored_snapshot_id, newest.id);
+        assert_eq!(
+            std::fs::read_to_string(&notes).expect("restored notes"),
+            "line one\nchanged line\n"
         );
 
         bridge.shutdown();

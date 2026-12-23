@@ -41,12 +41,42 @@ impl ProjectTimeline {
     }
     // Terminal states are immutable. The receipt and the rendered item share
     // one atomic timeline snapshot. No destructive dequeue is necessary.
+    //
+    // Receipt invariant: a receipt survives a poll while its row is in the
+    // polled list or while its TaskCompletion card is still rendered in the
+    // active timeline or in an archived topic. Both sets are bounded (the task
+    // list has its own retention window, archived topics are capped and the
+    // snapshot is size-capped), so receipts cannot accumulate. Pruning on "row
+    // absent from this poll" alone was wrong: a finished row missing from one
+    // list read lost its receipt while its card stayed rendered, so a later
+    // read reporting the row again emitted a second card.
     pub fn receive(&mut self, rows: &[mera_app_host::tasks::TaskRecord]) -> bool {
         let mut changed = false;
-        self.receipts.retain(|id| rows.iter().any(|r| &r.id == id));
+        let listed: std::collections::BTreeSet<&str> =
+            rows.iter().map(|row| row.id.as_str()).collect();
+        let rendered: std::collections::BTreeSet<String> = self
+            .active_items
+            .iter()
+            .chain(self.archived.iter().flat_map(|topic| topic.items.iter()))
+            .filter_map(|item| match item {
+                TimelineItem::TaskCompletion { id, .. } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        self.receipts
+            .retain(|id| listed.contains(id.as_str()) || rendered.contains(id));
         for row in rows {
             let Some(origin) = &row.origin else { continue };
             if !row.state.is_terminal() || self.receipts.contains(&row.id) {
+                continue;
+            }
+            if rendered.contains(&row.id) {
+                // The card is already part of the timeline although its receipt
+                // is gone (a snapshot written before this invariant, or a topic
+                // dropped since). Re-arm the receipt instead of rendering a
+                // duplicate; nothing visible changed, so the caller is not
+                // asked to persist a snapshot.
+                self.receipts.insert(row.id.clone());
                 continue;
             }
             let items = if !self.topic.is_empty() && self.topic == origin.topic {
@@ -189,9 +219,27 @@ mod tests {
     use super::*;
     use mera_agent_adapter::acp::NoticeSeverity;
 
+    fn task_row(id: &str, topic: &str, state: &str) -> mera_app_host::tasks::TaskRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": id,"project":"test","actor":mera_core::command::CommandActor::new(mera_core::command::CommandActorKind::Agent).with_id("tars"),
+            "origin":{"topic":topic,"session":"old"},"kind":"OfflineShell","state":state,
+            "created_ms":10,"updated_ms":20,"result":"OfflineShell","failure":null
+        }))
+        .expect("task record")
+    }
+
+    fn completion_ids(items: &[TimelineItem]) -> Vec<&str> {
+        items
+            .iter()
+            .filter_map(|item| match item {
+                TimelineItem::TaskCompletion { id, .. } => Some(id.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn completion_survives_retry_reset_and_restore() {
-        use mera_app_host::tasks::TaskRecord;
         let temp = tempfile::tempdir().unwrap();
         let project = ProjectId::new("test");
         let mut state = ProjectTimeline::default();
@@ -200,12 +248,7 @@ mod tests {
             text: "First".into(),
         });
         assert!(save_timeline(temp.path(), &project, &state));
-        let row:TaskRecord=serde_json::from_value(serde_json::json!({
-            "id":"job-1","project":"test","actor":mera_core::command::CommandActor::new(mera_core::command::CommandActorKind::Agent).with_id("tars"),
-            "origin":{"topic":topic,"session":"old"},"kind":"OfflineShell","state":"Completed",
-            "created_ms":10,"updated_ms":20,"result":"OfflineShell","failure":null
-        })).unwrap();
-        let rows = [row];
+        let rows = [task_row("job-1", &topic, "Completed")];
         let mut unsaved = state.clone();
         assert!(unsaved.receive(&rows));
         assert!(!save_timeline(
@@ -232,6 +275,97 @@ mod tests {
         assert!(!saved.receive(&rows));
         let mut unrelated = ProjectTimeline::default();
         assert!(!unrelated.receive(&rows));
+    }
+
+    // A poll that reports a newly finished row while omitting an earlier
+    // finished row must not release the omitted row's receipt: its card is still
+    // rendered, so it must not render a second time once the row is listed again,
+    // including across a reload of the persisted snapshot.
+    #[test]
+    fn missing_row_reappearance_does_not_duplicate_completion() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = ProjectId::new("test");
+        let mut state = ProjectTimeline::default();
+        let topic = state.topic_id();
+        let rows = [
+            task_row("job-a", &topic, "Completed"),
+            task_row("job-b", &topic, "Completed"),
+        ];
+        assert!(state.receive(&rows[..1]), "job-a finishes first");
+        assert_eq!(completion_ids(&state.active_items), ["job-a"]);
+        let mut unsaved = state.clone();
+        assert!(
+            unsaved.receive(&rows[1..]),
+            "a newly completed row must still be recorded"
+        );
+        assert_eq!(completion_ids(&unsaved.active_items), ["job-a", "job-b"]);
+        assert!(save_timeline(temp.path(), &project, &unsaved));
+        let mut reloaded = load_timeline(temp.path(), &project);
+        assert!(
+            !reloaded.receive(&rows),
+            "the reappearing row must not emit a second card"
+        );
+        assert_eq!(completion_ids(&reloaded.active_items), ["job-a", "job-b"]);
+    }
+
+    #[test]
+    fn archived_topic_completion_is_not_duplicated_after_reload() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let project = ProjectId::new("test");
+        let mut state = ProjectTimeline::default();
+        let archived_topic = state.topic_id();
+        state.active_items.push(TimelineItem::User {
+            text: "First".into(),
+        });
+        let a = task_row("job-a", &archived_topic, "Completed");
+        assert!(state.receive(std::slice::from_ref(&a)));
+        assert!(
+            state
+                .archive_current(Some("sid".into()), "then".into())
+                .is_some()
+        );
+        assert_eq!(completion_ids(&state.archived[0].items), ["job-a"]);
+        let live_topic = state.topic.clone();
+        state.active_items.push(TimelineItem::User {
+            text: "Second".into(),
+        });
+        let b = task_row("job-b", &live_topic, "Completed");
+        assert!(
+            state.receive(std::slice::from_ref(&b)),
+            "job-b completes this poll"
+        );
+        assert!(save_timeline(temp.path(), &project, &state));
+        let mut reloaded = load_timeline(temp.path(), &project);
+        assert!(!reloaded.receive(&[a, b]));
+        assert_eq!(completion_ids(&reloaded.archived[0].items), ["job-a"]);
+        assert_eq!(completion_ids(&reloaded.active_items), ["job-b"]);
+    }
+
+    #[test]
+    fn receipts_are_pruned_once_their_completion_leaves_the_timeline() {
+        let mut state = ProjectTimeline::default();
+        let topic = state.topic_id();
+        state.active_items.push(TimelineItem::User {
+            text: "First".into(),
+        });
+        let a = task_row("job-a", &topic, "Completed");
+        assert!(state.receive(&[a]));
+        state.archive_current(Some("sid".into()), "then".into());
+        let dropped = state.archived[0].id.clone();
+        state.remove_archived(&dropped);
+        let live = state.topic.clone();
+        let b = task_row("job-b", &live, "Completed");
+        assert!(state.receive(&[b]));
+        assert_eq!(
+            state
+                .receipts
+                .iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["job-b"],
+            "receipts follow rendered completions and visible rows only"
+        );
+        assert_eq!(completion_ids(&state.active_items), ["job-b"]);
     }
 
     #[test]

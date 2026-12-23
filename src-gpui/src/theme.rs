@@ -25,6 +25,7 @@ pub enum ShellRoute {
     Mods,
     Scripts,
     Projects,
+    History,
 }
 
 impl ShellRoute {
@@ -37,6 +38,7 @@ impl ShellRoute {
             Self::Mods => "Mods",
             Self::Scripts => "Scripts",
             Self::Projects => "Workspaces",
+            Self::History => "File History",
         }
     }
 

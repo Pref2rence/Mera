@@ -1,9 +1,12 @@
+mod folders;
 mod form;
+mod rollback;
 mod store;
 mod tasks;
 mod timeline;
 
 use self::form::PendingElicitation;
+use self::rollback::RollbackFlow;
 use self::store::ProjectTimeline;
 use self::timeline::TimelineState;
 use crate::prefs::PersistedAgentSurface;
@@ -20,10 +23,10 @@ use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    App, AppContext as _, Context, Entity, Focusable as _, ImageCacheError, ImageSource,
-    InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    AnyElement, App, AppContext as _, Context, Entity, Focusable as _, ImageCacheError,
+    ImageSource, InteractiveElement as _, IntoElement, ParentElement as _, PathPromptOptions,
+    Render, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+    Window, div, px,
 };
 use mera_agent_adapter::acp::{
     Access, Action, Activity, Conversation, ElicitationResponse, Event, MAX_ATTACHMENTS_PER_PROMPT,
@@ -38,6 +41,9 @@ use tokio::sync::oneshot;
 
 pub struct OpenAgentSettings;
 impl gpui_kit::EventEmitter<OpenAgentSettings> for AgentPanel {}
+
+pub struct OpenProjectFolderSettings(pub std::path::PathBuf);
+impl gpui_kit::EventEmitter<OpenProjectFolderSettings> for AgentPanel {}
 
 pub struct AgentSurfaceRequest(pub PersistedAgentSurface);
 impl gpui_kit::EventEmitter<AgentSurfaceRequest> for AgentPanel {}
@@ -140,6 +146,8 @@ pub struct AgentPanel {
     menu_open: bool,
     picker: bool,
     folder_open: bool,
+    folder_busy: bool,
+    folder_seq: u64,
     prompts: Option<Vec<(String, String)>>,
     mcp: bool,
     snapshot: Option<String>,
@@ -151,6 +159,8 @@ pub struct AgentPanel {
     elicitation: Option<PendingElicitation>,
     cancel_agent: Option<tokio::sync::mpsc::Sender<String>>,
     pending_new_session: bool,
+    rollback: RollbackFlow,
+    turn_reconcile_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -218,6 +228,8 @@ impl AgentPanel {
                     .revoke_command_scope();
                 this.jobs = Default::default();
                 this.load_project_timeline(cx);
+                this.rollback.set_epoch(epoch);
+                this.reconcile_turn_changes(cx);
                 this.refresh_jobs(cx);
                 this.input
                     .update(cx, |input, cx| input.set_value("", window, cx));
@@ -235,13 +247,15 @@ impl AgentPanel {
                 this.running = false;
                 this.selected = None;
                 this.folders.clear();
+                this.folder_busy = false;
+                this.folder_seq = this.folder_seq.wrapping_add(1);
                 this.current = None;
                 this.session = None;
                 this.sessions.clear();
                 this.snapshot = None;
                 this.picker = false;
                 this.folder_open = false;
-                this.next_folder(false, cx);
+                this.sync_folders(false, cx);
                 cx.notify();
             }
         });
@@ -290,6 +304,8 @@ impl AgentPanel {
             menu_open: false,
             picker: false,
             folder_open: false,
+            folder_busy: false,
+            folder_seq: 0,
             prompts: None,
             mcp: true,
             snapshot: None,
@@ -301,11 +317,14 @@ impl AgentPanel {
             elicitation: None,
             cancel_agent: None,
             pending_new_session: false,
+            rollback: RollbackFlow::new(epoch),
+            turn_reconcile_seq: 0,
             _subs: vec![enter, projects],
         };
         panel.watch_jobs(cx);
         panel.library_changed(cx);
-        panel.next_folder(false, cx);
+        panel.sync_folders(false, cx);
+        panel.reconcile_turn_changes(cx);
         panel
     }
 
@@ -365,11 +384,50 @@ impl AgentPanel {
     }
 
     fn model_status(store: &Entity<BoardStore>, cx: &Context<Self>) -> (String, bool) {
-        model_display(
-            mera_agent_adapter::acp::Settings::desktop(
-                store.read(cx).bridge().app_data_dir().to_owned(),
-            )
-            .and_then(|s| s.current()),
+        let Ok(settings) = mera_agent_adapter::acp::Settings::desktop(
+            store.read(cx).bridge().app_data_dir().to_owned(),
+        ) else {
+            return ("TARS unavailable".into(), false);
+        };
+        let default_name = settings.global_default_profile();
+        let Ok(profiles) = settings.list_model_profiles() else {
+            return (
+                "Open Settings → Agent Model to configure TARS".into(),
+                false,
+            );
+        };
+        let picked = default_name
+            .as_deref()
+            .and_then(|name| profiles.iter().find(|p| p.name == name))
+            .or_else(|| profiles.first());
+        match picked {
+            Some(profile) => (profile.model.clone(), true),
+            None => (
+                "Open Settings → Agent Model to configure TARS".into(),
+                false,
+            ),
+        }
+    }
+
+    pub fn selected_folder_path(&self) -> Option<std::path::PathBuf> {
+        self.selected
+            .as_ref()
+            .map(|f| std::path::PathBuf::from(f.path()))
+    }
+
+    pub fn trust_workspace_artifact(
+        &self,
+        artifact: String,
+        sha256: String,
+        cx: &gpui_kit::App,
+    ) -> Result<mera_agent_adapter::acp::Turn, &'static str> {
+        let store = self.store.read(cx);
+        store.bridge().start_agent(
+            store.active_project_id().clone(),
+            Action::TrustWorkspaceArtifact { artifact, sha256 },
+            None,
+            self.selected.clone(),
+            Access::Read,
         )
     }
 
@@ -479,9 +537,10 @@ impl AgentPanel {
     }
 
     fn new_topic(&mut self, cx: &mut Context<Self>) {
-        if self.running || self.loading {
+        if self.running || self.loading || self.folder_busy {
             return;
         }
+        self.rollback.clear();
         let previous_session = self.current.take();
         let now: String = jiff::Timestamp::now()
             .to_string()
@@ -519,102 +578,6 @@ impl AgentPanel {
             self.status = "Started new topic".into();
             cx.notify();
         }
-    }
-
-    fn next_folder(&mut self, announce: bool, cx: &mut Context<Self>) {
-        let epoch = self.epoch;
-        let store = self.store.read(cx);
-        let bridge = store.bridge().clone();
-        let project = store.active_project_id().clone();
-        self.loading = true;
-        let workspace = bridge.desktop_host().workspace_arc();
-        let task = bridge
-            .runtime()
-            .spawn(async move { workspace.project_service().folders(&project).await });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            _ = this.update(cx, |panel, cx| {
-                if panel.epoch != epoch {
-                    return;
-                }
-                panel.loading = false;
-                let previous = panel.selected.take();
-                panel.folders = Vec::new();
-                panel.status = match result {
-                    Ok(Ok(folders)) if !folders.is_empty() => {
-                        panel.folders = folders.clone();
-                        let next = folders
-                            .iter()
-                            .position(|f| Some(f) == previous.as_ref())
-                            .map_or(0, |i| (i + 1) % folders.len());
-                        panel.selected = Some(folders[next].clone());
-                        panel.access = Access::Read;
-                        "Ready".into()
-                    }
-                    Ok(Ok(_)) => {
-                        panel.access = Access::Read;
-                        "Ready".into()
-                    }
-                    _ => "Could not load folders".into(),
-                };
-                let notice = (announce && panel.selected != previous)
-                    .then(|| format!("Switched to {}", panel.scope_label()));
-                panel.changed_scope(notice, cx);
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn folder(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Authorize project workspace folder".into()),
-        });
-        let epoch = self.epoch;
-        let store = self.store.read(cx);
-        let bridge = store.bridge().clone();
-        let project = store.active_project_id().clone();
-        cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            let Some(path) = paths.into_iter().next() else {
-                return;
-            };
-            if bridge.active_project_id() != project {
-                return;
-            }
-            let result = bridge
-                .runtime()
-                .spawn({
-                    let workspace = bridge.desktop_host().workspace_arc();
-                    async move { workspace.project_service().add_folder(&project, path).await }
-                })
-                .await;
-            _ = this.update(cx, |panel, cx| {
-                if panel.epoch != epoch || panel.running || panel.loading {
-                    return;
-                }
-                panel.status = match result {
-                    Ok(Ok(folder)) => {
-                        if !panel.folders.contains(&folder) {
-                            panel.folders.push(folder.clone());
-                        }
-                        panel.selected = Some(folder);
-                        panel.access = Access::Read;
-                        let notice = format!("Switched to {}", panel.scope_label());
-                        panel.changed_scope(Some(notice), cx);
-                        return;
-                    }
-                    _ => "Folder unavailable or already authorized".into(),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
     }
 
     fn build_selection_target(&self, cx: &Context<Self>) -> Option<SelectionTarget> {
@@ -715,7 +678,11 @@ impl AgentPanel {
         if let Some(selection) = selection_attachment {
             attachments.push(selection);
         }
-        if self.running || self.loading || (prompt.trim().is_empty() && attachments.is_empty()) {
+        if self.running
+            || self.loading
+            || self.folder_busy
+            || (prompt.trim().is_empty() && attachments.is_empty())
+        {
             return;
         }
         let action = if attachments.is_empty() {
@@ -747,11 +714,12 @@ impl AgentPanel {
         selection_target: Option<SelectionTarget>,
         cx: &mut Context<Self>,
     ) {
-        if self.running || self.loading {
+        if self.running || self.loading || self.folder_busy {
             return;
         }
         self.selection_target = None;
         self.turn_cancelled = false;
+        self.rollback.clear();
         let configuring = matches!(action, Action::Configure { .. });
         let background_rename = matches!(action, Action::Rename { .. });
         let deleting = matches!(action, Action::Delete { .. });
@@ -819,7 +787,7 @@ impl AgentPanel {
                             return false;
                         }
                         match event {
-                            Event::Capabilities(_) => {}
+                            Event::Capabilities(_) | Event::WorkspaceTrustConfirmed { .. } => {}
                             Event::Runtime(state) => {
                                 if panel.current.as_ref() == Some(&state.session_id) {
                                     panel.snapshot = Some(runtime_summary(state));
@@ -871,6 +839,12 @@ impl AgentPanel {
                             Event::Thought(text) => panel.timeline.push_thought(text),
                             Event::ToolUpdate(ev) => panel.timeline.push_tool(ev),
                             Event::Delegation(ev) => panel.timeline.push_delegation(ev),
+                            Event::TurnChanges(record) => {
+                                if let Some(item) = timeline::turn_timeline_item(&record) {
+                                    panel.timeline.push_turn_changes(item);
+                                    panel.persist_timeline(cx);
+                                }
+                            }
                             Event::Approval { preview, decision } => {
                                 if panel.turn_cancelled || !panel.running {
                                     let _ = decision.send(false);
@@ -977,6 +951,152 @@ impl AgentPanel {
             self.status = "Working…".into();
             cx.notify();
         }
+    }
+
+    /// Reconcile persisted turn-change cards with the backend's recorded turns
+    /// so a restart reflects rollbacks and now-incomplete records.
+    fn reconcile_turn_changes(&mut self, cx: &mut Context<Self>) {
+        let (bridge, project) = {
+            let store = self.store.read(cx);
+            (store.bridge().clone(), store.active_project_id().clone())
+        };
+        let epoch = self.epoch;
+        self.turn_reconcile_seq = self.turn_reconcile_seq.wrapping_add(1);
+        let seq = self.turn_reconcile_seq;
+        cx.spawn(async move |this, cx| {
+            let bridge_bg = bridge.clone();
+            let project_bg = project.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { bridge_bg.file_history_list_turns(&project_bg, Some(30)) })
+                .await;
+            let still_active = bridge.active_project_id() == project;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch || panel.turn_reconcile_seq != seq || !still_active {
+                    return;
+                }
+                let Ok(turns) = result else {
+                    return;
+                };
+                let topic = panel.project_timeline.topic_id();
+                if panel.timeline.sync_turn_changes(&turns, Some(&topic)) {
+                    panel.persist_timeline(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Ask the host for a rollback preview of one recorded turn.
+    fn request_turn_rollback(&mut self, turn_id: &str, cx: &mut Context<Self>) {
+        let Some(seq) = self.rollback.begin_preview(turn_id) else {
+            return;
+        };
+        let (bridge, project) = {
+            let store = self.store.read(cx);
+            (store.bridge().clone(), store.active_project_id().clone())
+        };
+        let epoch = self.epoch;
+        let turn = turn_id.to_owned();
+        cx.spawn(async move |this, cx| {
+            let bridge_bg = bridge.clone();
+            let project_bg = project.clone();
+            let turn_bg = turn.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge_bg.file_history_prepare_turn_rollback(&project_bg, &turn_bg)
+                })
+                .await;
+            let still_active = bridge.active_project_id() == project;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch {
+                    return;
+                }
+                if !still_active {
+                    panel.rollback.clear();
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(preview) => {
+                        panel.rollback.offer_preview(seq, preview);
+                    }
+                    Err(err) => {
+                        panel.rollback.preview_failed(seq, err.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn acknowledge_rollback(&mut self, plan_id: String, cx: &mut Context<Self>) {
+        if self.rollback.acknowledge_conflicts(&plan_id) {
+            cx.notify();
+        }
+    }
+
+    fn cancel_rollback(&mut self, cx: &mut Context<Self>) {
+        if self.rollback.applying() {
+            return;
+        }
+        self.rollback.clear();
+        cx.notify();
+    }
+
+    /// Apply the previewed rollback plan through the bridge.
+    fn apply_turn_rollback(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.rollback.begin_apply() else {
+            return;
+        };
+        let (bridge, project) = {
+            let store = self.store.read(cx);
+            (store.bridge().clone(), store.active_project_id().clone())
+        };
+        let epoch = self.epoch;
+        cx.spawn(async move |this, cx| {
+            let bridge_bg = bridge.clone();
+            let project_bg = project.clone();
+            let token_bg = token.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge_bg.file_history_apply_turn_rollback(
+                        &project_bg,
+                        &token_bg.turn_id,
+                        &token_bg.plan_id,
+                        token_bg.confirm_conflicts,
+                    )
+                })
+                .await;
+            let still_active = bridge.active_project_id() == project;
+            _ = this.update(cx, |panel, cx| {
+                if panel.epoch != epoch {
+                    return;
+                }
+                if !still_active {
+                    panel.rollback.clear();
+                    cx.notify();
+                    return;
+                }
+                let classified = result
+                    .map_err(|err| (rollback::classify_rollback_failure(&err), err.to_string()));
+                if let Some(message) = panel.rollback.finish_apply(&token, classified) {
+                    panel.status = message;
+                    if panel.timeline.set_turn_rolled_back(&token.turn_id, true) {
+                        panel.persist_timeline(cx);
+                    }
+                    panel.reconcile_turn_changes(cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn render_brand_mark(p: &MeraPalette) -> impl IntoElement {
@@ -1209,7 +1329,7 @@ impl AgentPanel {
 
         div()
             .id("tars-menu-drawer")
-            .max_h(px(280.))
+            .max_h(px(420.))
             .overflow_y_scrollbar()
             .p_2()
             .rounded(px(RADIUS_SM))
@@ -1367,11 +1487,7 @@ impl AgentPanel {
             .when_some(self.session.as_ref().filter(|_| idle), |col, state| {
                 col.children(state.options.iter().map(|option| {
                     let key = option.key;
-                    let title = if key == "mode" {
-                        "Permissions (within sandbox)"
-                    } else {
-                        "Reasoning effort"
-                    };
+                    let title = session_option_title(key);
                     div().flex().flex_col().gap_1().child(title).child(
                         div().flex().flex_wrap().gap_1().children(
                             option.choices.iter().enumerate().map(|(ix, value)| {
@@ -1380,7 +1496,7 @@ impl AgentPanel {
                                 Button::new((key, ix))
                                     .small()
                                     .when(value == option.current, |b| b.primary())
-                                    .label(value.clone())
+                                    .label(option.display(&value))
                                     .on_click(cx.listener(move |panel, _, _, cx| {
                                         panel.request(
                                             Action::Configure {
@@ -1864,6 +1980,236 @@ impl AgentPanel {
                     })
                     .into_any_element()
             }
+            TimelineItem::TurnChanges {
+                turn_id,
+                outcome,
+                restorable,
+                reason,
+                rolled_back,
+                files,
+                total_files,
+            } => {
+                let outcome_label = rollback::turn_outcome_label(outcome);
+                let outcome_color = match outcome.as_str() {
+                    "completed" => p.ok,
+                    "failed" | "interrupted" => p.err,
+                    "cancelled" => p.fg3,
+                    _ => p.agent,
+                };
+                let has_file_rows = !files.is_empty();
+                let file_rows: Vec<AnyElement> = files
+                    .iter()
+                    .map(|file| {
+                        let change_color = match file.change.as_str() {
+                            "added" => p.ok,
+                            "deleted" => p.err,
+                            "type_changed" => p.warn,
+                            _ => p.agent,
+                        };
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.fg)
+                                    .child(file.rel_path.clone()),
+                            )
+                            .when(file.unavailable, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(p.warn)
+                                        .child("Too large — cannot restore"),
+                                )
+                            })
+                            .when(!file.unavailable, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(change_color)
+                                        .child(rollback::turn_change_label(&file.change)),
+                                )
+                            })
+                            .into_any_element()
+                    })
+                    .collect();
+                let turn_key = turn_id.clone();
+                let footer: AnyElement = if *rolled_back {
+                    div()
+                        .text_xs()
+                        .text_color(p.ok)
+                        .child("Rolled back")
+                        .into_any_element()
+                } else if !*restorable {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div().text_xs().text_color(p.fg2).child(
+                                reason
+                                    .clone()
+                                    .map(|value| rollback::blocker_label(&value))
+                                    .unwrap_or_else(|| {
+                                        "Turn record is incomplete — rollback is unavailable."
+                                            .to_owned()
+                                    }),
+                            ),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "turn-rollback-disabled-{index}"
+                            )))
+                            .small()
+                            .disabled(true)
+                            .label("Rollback unavailable"),
+                        )
+                        .into_any_element()
+                } else {
+                    Button::new(SharedString::from(format!(
+                        "turn-rollback-{index}-{turn_id}"
+                    )))
+                    .small()
+                    .label("Review rollback")
+                    .tooltip("Preview which files this turn changed and roll them back")
+                    .on_click(cx.listener(move |panel, _, _, cx| {
+                        panel.request_turn_rollback(&turn_key, cx);
+                    }))
+                    .into_any_element()
+                };
+
+                div()
+                    .rounded(px(RADIUS_SM))
+                    .bg(p.surface)
+                    .border_1()
+                    .border_color(if *rolled_back { p.hair } else { p.agent_line })
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_medium()
+                                            .text_color(p.fg)
+                                            .child("Turn changes"),
+                                    )
+                                    .when(!*rolled_back, |row| {
+                                        row.child(
+                                            div()
+                                                .text_xs()
+                                                .text_color(outcome_color)
+                                                .child(outcome_label),
+                                        )
+                                    }),
+                            )
+                            .when(*rolled_back, |row| {
+                                row.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px_2()
+                                        .py(px(2.))
+                                        .rounded(px(RADIUS_FULL))
+                                        .bg(p.tile)
+                                        .text_xs()
+                                        .font_medium()
+                                        .text_color(p.fg2)
+                                        .child("Rolled back"),
+                                )
+                            }),
+                    )
+                    .when(!file_rows.is_empty(), |card| {
+                        card.child(
+                            div()
+                                .id(("turn-change-files", index))
+                                .max_h(px(160.))
+                                .overflow_y_scrollbar()
+                                .px_2p5()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(p.hair)
+                                .bg(p.ground)
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .children(file_rows)
+                                .when(*total_files > files.len(), |col| {
+                                    let more = *total_files - files.len();
+                                    col.child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.fg3)
+                                            .child(format!(
+                                                "… {more} {}",
+                                                if more == 1 { "file" } else { "files" }
+                                            )),
+                                    )
+                                }),
+                        )
+                    })
+                    .when(!has_file_rows, |card| {
+                        card.child(
+                            div()
+                                .px_2p5()
+                                .py_1p5()
+                                .border_t_1()
+                                .border_color(p.hair)
+                                .bg(p.ground)
+                                .text_xs()
+                                .text_color(p.fg3)
+                                .child(if *restorable {
+                                    "Directory changes only — review the rollback for planned folder changes."
+                                } else {
+                                    "No workspace files were recorded for this turn."
+                                }),
+                        )
+                    })
+                    .child(
+                        div()
+                            .px_2p5()
+                            .py_1p5()
+                            .border_t_1()
+                            .border_color(p.hair)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .text_color(p.fg3)
+                                    .child(format!(
+                                        "Turn {}",
+                                        crate::panels::history::short_turn_id(turn_id)
+                                    )),
+                            )
+                            .child(div().flex_shrink_0().child(footer)),
+                    )
+                    .into_any_element()
+            }
             TimelineItem::Notice { severity, text } => {
                 let color = match severity {
                     NoticeSeverity::Info => p.fg3,
@@ -2036,125 +2382,331 @@ impl AgentPanel {
             .into_any_element()
     }
 
+    /// Rollback preview card: blockers, conflicts with explicit acknowledgement,
+    /// the planned per-file actions, and the final apply button.
+    fn render_rollback_flow(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.rollback.has_preview()
+            && !self.rollback.busy()
+            && !self.rollback.applying()
+            && self.rollback.error().is_none()
+        {
+            return div().into_any_element();
+        }
+        let applying = self.rollback.applying();
+        let mut card = div()
+            .id("tars-rollback-card")
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_2p5()
+            .w_full()
+            .min_w_0()
+            .max_h(px(360.))
+            .overflow_y_scrollbar()
+            .rounded(px(RADIUS_SM))
+            .bg(p.agent_soft)
+            .border_1()
+            .border_color(p.agent_line)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_medium()
+                            .text_color(p.fg)
+                            .child("Roll back turn"),
+                    )
+                    .when(!applying, |row| {
+                        row.child(
+                            Button::new("tars-rollback-cancel")
+                                .xsmall()
+                                .ghost()
+                                .label("Cancel")
+                                .on_click(cx.listener(|panel, _, _, cx| panel.cancel_rollback(cx))),
+                        )
+                    }),
+            );
+        if let Some(error) = self.rollback.error() {
+            card = card.child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .text_xs()
+                    .text_color(p.err)
+                    .child(error.to_owned()),
+            );
+        }
+        if self.rollback.busy() {
+            card = card.child(
+                div()
+                    .text_xs()
+                    .text_color(p.fg2)
+                    .child("Preparing rollback…"),
+            );
+        }
+        if applying {
+            card = card.child(div().text_xs().text_color(p.fg2).child("Rolling back…"));
+        }
+        if let Some(preview) = self.rollback.preview() {
+            let file_count = preview.changes.len();
+            let dir_count = preview.removed_dirs.len() + preview.created_dirs.len();
+            card = card.child(div().text_xs().text_color(p.fg2).child(format!(
+                "{file_count} workspace {} and {dir_count} {} changed by this turn",
+                if file_count == 1 { "file" } else { "files" },
+                if dir_count == 1 {
+                    "directory"
+                } else {
+                    "directories"
+                }
+            )));
+            if dir_count > 0 {
+                let mut dir_rows: Vec<AnyElement> = Vec::new();
+                for dir in preview.removed_dirs.iter().take(12) {
+                    dir_rows.push(
+                        div()
+                            .text_xs()
+                            .text_color(p.fg2)
+                            .child(format!("{}/ — recreate directory", dir.rel_path))
+                            .into_any_element(),
+                    );
+                }
+                for dir in preview.created_dirs.iter().take(12) {
+                    dir_rows.push(
+                        div()
+                            .text_xs()
+                            .text_color(p.fg2)
+                            .child(format!("{}/ — remove if empty", dir.rel_path))
+                            .into_any_element(),
+                    );
+                }
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(80.))
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(dir_rows)
+                        .when(dir_count > 24, |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.fg3)
+                                    .child(format!("… {} more directories", dir_count - 24)),
+                            )
+                        }),
+                );
+            }
+            if !preview.blockers.is_empty() {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .p_2()
+                        .rounded(px(RADIUS_XS))
+                        .border_1()
+                        .border_color(p.err.opacity(0.4))
+                        .bg(p.err.opacity(0.08))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_medium()
+                                .text_color(p.err)
+                                .child("Rollback unavailable"),
+                        )
+                        .children(preview.blockers.iter().take(8).map(|blocker| {
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_xs()
+                                .text_color(p.fg2)
+                                .child(rollback::blocker_label(blocker))
+                        }))
+                        .when(preview.blockers.len() > 8, |col| {
+                            col.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.fg3)
+                                    .child(format!("… {} more", preview.blockers.len() - 8)),
+                            )
+                        }),
+                );
+            }
+            if !preview.conflicts.is_empty() {
+                card =
+                    card.child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .p_2()
+                            .rounded(px(RADIUS_XS))
+                            .border_1()
+                            .border_color(p.warn.opacity(0.5))
+                            .bg(p.warn.opacity(0.08))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_medium()
+                                    .text_color(p.warn)
+                                    .child("Files changed after this turn"),
+                            )
+                            .children(preview.conflicts.iter().take(12).map(|conflict| {
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_xs()
+                                            .text_color(p.fg)
+                                            .child(conflict.rel_path.clone()),
+                                    )
+                                    .child(
+                                        div().flex_shrink_0().text_xs().text_color(p.warn).child(
+                                            rollback::conflict_reason_label(&conflict.reason),
+                                        ),
+                                    )
+                            }))
+                            .when(preview.conflicts.len() > 12, |col| {
+                                col.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.fg3)
+                                        .child(format!("… {} more", preview.conflicts.len() - 12)),
+                                )
+                            }),
+                    );
+                if self.rollback.acknowledged() {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(p.ok)
+                            .child("Conflicts acknowledged"),
+                    );
+                }
+                if self.rollback.needs_confirmation() {
+                    let plan_id = preview.plan_id.clone();
+                    let count = preview.conflicts.len();
+                    card = card.child(
+                        div().flex().justify_end().child(
+                            Button::new("tars-rollback-ack")
+                                .small()
+                                .label(rollback::conflict_ack_button_label(count))
+                                .disabled(applying)
+                                .on_click(cx.listener(move |panel, _, _, cx| {
+                                    panel.acknowledge_rollback(plan_id.clone(), cx);
+                                })),
+                        ),
+                    );
+                }
+            }
+            if !preview.changes.is_empty() {
+                card = card.child(
+                    div()
+                        .id("tars-rollback-changes")
+                        .w_full()
+                        .min_w_0()
+                        .max_h(px(140.))
+                        .overflow_y_scrollbar()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .children(preview.changes.iter().take(24).map(|change| {
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_2()
+                                .min_w_0()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_xs()
+                                        .text_color(p.fg)
+                                        .child(change.rel_path.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_xs()
+                                        .text_color(p.fg3)
+                                        .child(rollback::rollback_action_label(&change.action)),
+                                )
+                        }))
+                        .when(preview.changes.len() > 24, |col| {
+                            col.child(div().text_xs().text_color(p.fg3).child(format!(
+                                "… {} more changes not shown",
+                                preview.changes.len() - 24
+                            )))
+                        }),
+                );
+            }
+            if !preview.restorable && preview.blockers.is_empty() {
+                card = card.child(
+                    div()
+                        .text_xs()
+                        .text_color(p.fg2)
+                        .child("Rollback is unavailable for this turn."),
+                );
+            }
+            let expiry = rollback::plan_expiry_label(&preview.expires_at);
+            let can_apply = self.rollback.can_apply();
+            card = card.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .child(div().min_w_0().text_xs().text_color(p.fg3).child(expiry))
+                    .child(
+                        Button::new("tars-rollback-apply")
+                            .small()
+                            .primary()
+                            .label(if applying {
+                                "Rolling back…"
+                            } else {
+                                "Roll back turn"
+                            })
+                            .tooltip(
+                                "Restore the baseline files and move files added during this turn to the trash",
+                            )
+                            .disabled(!can_apply)
+                            .on_click(cx.listener(|panel, _, _, cx| panel.apply_turn_rollback(cx))),
+                    ),
+            );
+        }
+        card.into_any_element()
+    }
+
     fn render_composer(&self, p: &MeraPalette, cx: &mut Context<Self>) -> impl IntoElement {
         let scope_label = self.scope_label();
-        let idle = !self.running && !self.loading;
+        let idle = !self.running && !self.loading && !self.folder_busy;
 
         div()
             .flex()
             .flex_col()
             .gap_1p5()
             .when(self.folder_open && idle, |col| {
-                col.child(
-                    div()
-                        .p_2()
-                        .rounded(px(RADIUS_SM))
-                        .bg(p.ground)
-                        .border_1()
-                        .border_color(p.hair)
-                        .flex()
-                        .flex_col()
-                        .gap_1p5()
-                        .text_xs()
-                        .text_color(p.fg2)
-                        .child(div().truncate().child(match self.selected.as_ref() {
-                            Some(folder) => folder.path().to_owned(),
-                            None => "Canvas only · Workspace file tools disabled".into(),
-                        }))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .gap_1()
-                                .child(
-                                    Button::new("tars-scope-canvas")
-                                        .small()
-                                        .when(self.selected.is_none(), |b| b.primary())
-                                        .label("Canvas only")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if this.selected.is_some() {
-                                                this.selected = None;
-                                                this.access = Access::Read;
-                                                this.changed_scope(
-                                                    Some("Switched to Canvas only".into()),
-                                                    cx,
-                                                );
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new("tars-folder-add")
-                                        .small()
-                                        .label("Add folder")
-                                        .on_click(cx.listener(|this, _, _, cx| this.folder(cx))),
-                                )
-                                .when(!self.folders.is_empty(), |row| {
-                                    row.child(
-                                        Button::new("tars-next")
-                                            .small()
-                                            .label(if self.selected.is_none() {
-                                                "Use folder"
-                                            } else {
-                                                "Next folder"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.next_folder(true, cx)
-                                            })),
-                                    )
-                                })
-                                .when(self.selected.is_some(), |row| {
-                                    row.child(
-                                        Button::new("tars-access-read")
-                                            .small()
-                                            .when(self.access == Access::Read, |b| b.primary())
-                                            .label("Read")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.access != Access::Read {
-                                                    this.access = Access::Read;
-                                                    let notice = format!(
-                                                        "Switched to {}",
-                                                        this.scope_label()
-                                                    );
-                                                    this.changed_scope(Some(notice), cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("tars-access-edit")
-                                            .small()
-                                            .when(self.access == Access::Edit, |b| b.primary())
-                                            .label("Edit")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.access != Access::Edit {
-                                                    this.access = Access::Edit;
-                                                    let notice = format!(
-                                                        "Switched to {}",
-                                                        this.scope_label()
-                                                    );
-                                                    this.changed_scope(Some(notice), cx);
-                                                }
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("tars-access-shell")
-                                            .small()
-                                            .disabled(!self.mcp)
-                                            .when(self.access == Access::Commands, |b| b.primary())
-                                            .label("Shell")
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if this.access != Access::Commands {
-                                                    this.access = Access::Commands;
-                                                    let notice = format!(
-                                                        "Switched to {}",
-                                                        this.scope_label()
-                                                    );
-                                                    this.changed_scope(Some(notice), cx);
-                                                }
-                                            })),
-                                    )
-                                }),
-                        ),
-                )
+                col.child(self.render_folder_scope(p, cx))
             })
             .when_some(self.prompts.as_ref(), |col, items| {
                 col.child(
@@ -2202,7 +2754,9 @@ impl AgentPanel {
                 let has_content = !self.input.read(cx).value().trim().is_empty()
                     || !self.attachments.is_empty()
                     || (self.attach_selection && selection_count > 0);
-                let model_unconfigured = !self.model_ready;
+                let live_model = session_model_label(self.session.as_ref());
+                let model_unconfigured = !self.model_ready && live_model.is_none();
+                let model_label = composer_model_label(&self.model, self.session.as_ref());
 
                 let att_chips: Vec<_> = self
                     .attachments
@@ -2415,7 +2969,7 @@ impl AgentPanel {
                                                 .text_size(px(FONT_SIZE_CAPTION))
                                                 .text_color(p.warn)
                                                 .hover(|s| s.text_color(p.fg))
-                                                .child(self.model.clone())
+                                                .child(model_label.clone())
                                                 .on_click(cx.listener(|_, _, _, cx| {
                                                     cx.emit(OpenAgentSettings);
                                                 })),
@@ -2432,13 +2986,13 @@ impl AgentPanel {
                                         row.child(
                                             div()
                                                 .id("tars-model-link")
-                                                .max_w(px(120.))
+                                                .max_w(px(220.))
                                                 .truncate()
                                                 .cursor_pointer()
                                                 .text_size(px(FONT_SIZE_CAPTION))
                                                 .text_color(p.fg4)
                                                 .hover(|s| s.text_color(p.fg2))
-                                                .child(self.model.clone())
+                                                .child(model_label.clone())
                                                 .on_click(cx.listener(|_, _, _, cx| {
                                                     cx.emit(OpenAgentSettings);
                                                 })),
@@ -2646,7 +3200,12 @@ impl Render for AgentPanel {
             return self.render_minibar(&p, cx).into_any_element();
         }
         let empty = self.timeline.items.is_empty();
-        let hero_empty = empty && !self.approval.is_pending() && self.elicitation.is_none();
+        let rollback_visible = self.rollback.has_preview()
+            || self.rollback.busy()
+            || self.rollback.applying()
+            || self.rollback.error().is_some();
+        let hero_empty =
+            empty && !self.approval.is_pending() && self.elicitation.is_none() && !rollback_visible;
         let show_status = !matches!(self.status.as_str(), "Ready" | "Working…");
         let mut timeline_elements = Vec::with_capacity(self.timeline.items.len());
         for (ix, item) in self.timeline.items.iter().enumerate() {
@@ -2725,7 +3284,7 @@ impl Render for AgentPanel {
                                 window.focus(&focus, cx);
                                 cx.notify();
                             } else {
-                                this.folder(cx);
+                                this.add_folder(cx);
                             }
                         }))
                 })
@@ -2870,8 +3429,16 @@ impl Render for AgentPanel {
                 )
             })
             .child(self.render_elicitation(&p, cx))
+            .child(self.render_rollback_flow(&p, cx))
             .when(show_status, |el| {
-                el.child(div().text_xs().text_color(p.fg2).child(self.status.clone()))
+                el.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(p.fg2)
+                        .child(self.status.clone()),
+                )
             })
             .child(self.render_composer(&p, cx))
             .into_any_element()
@@ -2936,6 +3503,33 @@ fn freeze_selection_attachment(
     Ok((Some(target), Some(attachment)))
 }
 
+/// Section title for an ACP session option key. Each key is an orthogonal
+/// control, so an unknown key falls back to a neutral label instead of
+/// borrowing another option's name.
+fn session_option_title(key: &str) -> &'static str {
+    match key {
+        "mode" => "Permissions (within sandbox)",
+        "model" => "Model",
+        "thought_level" => "Reasoning effort",
+        _ => "Session option",
+    }
+}
+
+/// Display text for the live ACP session's `model` option, when there is one.
+fn session_model_label(session: Option<&SessionControls>) -> Option<String> {
+    session
+        .and_then(|state| state.options.iter().find(|o| o.key == "model"))
+        .map(|option| option.current_display())
+        .filter(|label| !label.is_empty())
+}
+
+/// Model text shown in the composer: the live session model wins over the
+/// configured default, so a successful session switch shows up immediately.
+fn composer_model_label(configured: &str, session: Option<&SessionControls>) -> String {
+    session_model_label(session).unwrap_or_else(|| configured.to_owned())
+}
+
+#[cfg(test)]
 fn model_display(
     result: Result<(std::path::PathBuf, mera_agent_adapter::acp::ModelFields), &'static str>,
 ) -> (String, bool) {
@@ -2972,6 +3566,13 @@ fn runtime_summary(state: RuntimeSnapshot) -> String {
         ),
         format!("Background tasks · {}", state.background_tasks),
     ];
+    if let Some(ws) = &state.workspace {
+        let profile = ws.default_profile.as_deref().unwrap_or("default");
+        lines.push(format!(
+            "Agent Profile · {profile} ({})",
+            ws.system_prompt_mode
+        ));
+    }
     if state.mcp.is_empty() {
         lines.push("MCP · No servers".into());
     }
@@ -3034,6 +3635,7 @@ fn is_safe_external_url(url: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use mera_agent_adapter::acp::SessionOption;
 
     #[test]
     fn stale_approval_button_cannot_approve_a_replacement_approval() {
@@ -3116,6 +3718,72 @@ mod tests {
             assert_eq!(label, reason);
             assert!(!ready);
         }
+    }
+
+    #[test]
+    fn session_option_titles_distinguish_permissions_model_and_reasoning() {
+        assert_eq!(session_option_title("mode"), "Permissions (within sandbox)");
+        assert_eq!(session_option_title("model"), "Model");
+        assert_eq!(session_option_title("thought_level"), "Reasoning effort");
+        assert_eq!(session_option_title("unknown_key"), "Session option");
+        assert_ne!(
+            session_option_title("model"),
+            session_option_title("thought_level"),
+            "the model group must not be a second Reasoning effort"
+        );
+    }
+
+    #[test]
+    fn composer_shows_the_live_session_model_or_the_configured_default() {
+        let mode = SessionOption {
+            key: "mode",
+            current: "ask".into(),
+            choices: vec!["ask".into()],
+            labels: vec![String::new()],
+        };
+        let model = SessionOption {
+            key: "model",
+            current: "3:alt:fixture-alt".into(),
+            choices: vec!["3:alt:fixture-alt".into(), "7:primary:claude".into()],
+            labels: vec![String::new(), "Claude Sonnet".into()],
+        };
+        // No live session: the configured default is shown unchanged.
+        assert_eq!(composer_model_label("fixture-test", None), "fixture-test");
+        assert_eq!(session_model_label(None), None);
+        // A live session hides the default and never leaks the ACP value prefix.
+        let live = SessionControls {
+            id: "session-1".into(),
+            options: vec![mode.clone(), model.clone()],
+            usage: None,
+        };
+        assert_eq!(
+            composer_model_label("fixture-test", Some(&live)),
+            "fixture-alt"
+        );
+        assert_eq!(
+            session_model_label(Some(&live)).as_deref(),
+            Some("fixture-alt")
+        );
+        // A session without a model option keeps the configured default.
+        let mode_only = SessionControls {
+            id: "session-1".into(),
+            options: vec![mode],
+            usage: None,
+        };
+        assert_eq!(
+            composer_model_label("fixture-test", Some(&mode_only)),
+            "fixture-test"
+        );
+        assert_eq!(session_model_label(Some(&mode_only)), None);
+        // After a successful switch the composer follows the new current value.
+        let mut switched = live;
+        switched.options[1].current = "7:primary:claude".into();
+        assert_eq!(
+            composer_model_label("fixture-test", Some(&switched)),
+            "Claude Sonnet"
+        );
+        // Clearing the session (history/new/project switch) reverts to the default.
+        assert_eq!(composer_model_label("fixture-test", None), "fixture-test");
     }
 
     #[test]
@@ -3225,5 +3893,72 @@ mod tests {
         assert!(attachment.is_some());
         assert!(target.label().contains("board-project-a"));
         assert!(target.label().contains("asset art/img-1"));
+    }
+
+    fn flow_preview(turn_id: &str) -> mera_app_host::file_history::TurnRollbackPreview {
+        mera_app_host::file_history::TurnRollbackPreview {
+            turn_id: turn_id.to_owned(),
+            project_id: mera_core::model::ProjectId::new("project-a"),
+            plan_id: format!("plan-{turn_id}"),
+            expires_at: "2026-12-21T03:00:00Z".to_owned(),
+            restorable: true,
+            blockers: Vec::new(),
+            conflicts: Vec::new(),
+            changes: Vec::new(),
+            created_dirs: Vec::new(),
+            removed_dirs: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn rollback_flow_resets_on_project_epoch_and_topic_changes() {
+        let mut flow = RollbackFlow::new(4);
+        let seq = flow.begin_preview("turn-1").expect("preview token");
+        assert!(flow.offer_preview(seq, flow_preview("turn-1")));
+        assert!(flow.can_apply());
+
+        // Switching projects drops the preview and every callback still in flight.
+        flow.set_epoch(5);
+        assert!(!flow.has_preview());
+        assert!(!flow.can_apply());
+        assert!(
+            !flow.offer_preview(seq, flow_preview("turn-1")),
+            "a preview from the previous project is ignored"
+        );
+
+        // Starting a new topic clears the pending preview as well.
+        let seq = flow.begin_preview("turn-2").expect("preview token");
+        assert!(flow.offer_preview(seq, flow_preview("turn-2")));
+        flow.clear();
+        assert!(!flow.has_preview());
+        assert!(!flow.can_apply());
+        assert!(flow.begin_preview("turn-3").is_some());
+    }
+
+    #[test]
+    fn rollback_apply_flags_confirmation_only_when_conflicts_exist() {
+        let mut flow = RollbackFlow::new(1);
+        let seq = flow.begin_preview("turn-1").expect("preview token");
+        let mut preview = flow_preview("turn-1");
+        preview
+            .conflicts
+            .push(mera_app_host::file_history::TurnConflict {
+                folder_id: mera_core::model::WorkspaceFolderId::new("folder-1"),
+                rel_path: "notes.md".to_owned(),
+                reason: "changed_after_turn".to_owned(),
+                expected_after: None,
+                current: None,
+            });
+        assert!(flow.offer_preview(seq, preview));
+        assert!(!flow.can_apply());
+        assert!(flow.acknowledge_conflicts("plan-turn-1"));
+        let token = flow.begin_apply().expect("apply token");
+        assert!(token.confirm_conflicts);
+
+        let mut clean = RollbackFlow::new(1);
+        let seq = clean.begin_preview("turn-2").expect("preview token");
+        assert!(clean.offer_preview(seq, flow_preview("turn-2")));
+        let token = clean.begin_apply().expect("apply token");
+        assert!(!token.confirm_conflicts);
     }
 }

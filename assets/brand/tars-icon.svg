@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
+  <style>
+    .dome { fill: #1C1C1A; }
+    @media (prefers-color-scheme: dark) {
+      .dome { fill: #EFEAE0; }
+    }
+  </style>
+  <path class="dome" d="M 3 16 A 10.5 10.5 0 0 1 24 16 Z" />
+  <path fill="#F06428" d="M 12 18 H 29 A 8.5 8.5 0 0 1 12 18 Z" />
+</svg>

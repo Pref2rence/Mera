@@ -18,11 +18,11 @@ use gpui_kit::{
 };
 use mera_core::model::AssetId;
 
-use crate::bridge::ProjectAssetItem;
+use crate::bridge::{PreflightGate, ProjectAssetItem, StorageConfirmRequest, StorageConfirmSlot};
 use crate::canvas::BoardCanvasPanel;
 use crate::panels::{
     MediaFilter, canvas_place_coords, format_bytes, friendly_media_label, media_icon_for_type,
-    render_filter_pill, render_pill, render_status_banner,
+    render_filter_pill, render_pill, render_status_banner, render_storage_confirm_banner,
 };
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{MeraPalette, RADIUS_LG, RADIUS_SM, RADIUS_XS};
@@ -53,6 +53,8 @@ pub struct AssetsPanel {
     loading: bool,
     busy: bool,
     request: u64,
+    /// Pending storage-budget confirmation for an import over budget.
+    confirm: StorageConfirmSlot,
     image_cache: Entity<BoundedImageCache>,
     status_msg: Option<String>,
     _subs: Vec<Subscription>,
@@ -101,6 +103,7 @@ impl AssetsPanel {
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     this.status_msg = None;
                     this.busy = false;
+                    this.confirm.cancel();
                 }
                 this.last_asset_epoch = asset_epoch;
                 this.last_project_epoch = project_epoch;
@@ -124,6 +127,7 @@ impl AssetsPanel {
             loading: false,
             busy: false,
             request: 0,
+            confirm: StorageConfirmSlot::default(),
             image_cache: BoundedImageCache::new(
                 DEFAULT_IMAGE_CACHE_MAX_ENTRIES,
                 DEFAULT_IMAGE_CACHE_MAX_BYTES,
@@ -208,15 +212,82 @@ impl AssetsPanel {
     }
 
     fn import(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if paths.is_empty() {
+            return;
+        }
+        // Preflight runs before any write: an over-budget import must be
+        // confirmed explicitly, and cancelling writes nothing.
+        self.start_import(paths, false, cx);
+    }
+
+    /// Cancel an import awaiting explicit storage-budget confirmation.
+    fn cancel_pending_import(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.confirm.decide(id, false).is_some() {
+            self.status_msg = Some("Import cancelled · nothing was written".to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Continue an import the user explicitly confirmed in the storage warning.
+    fn continue_pending_import(&mut self, id: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.confirm.decide(id, true) == Some(true) {
+            self.start_import(paths, true, cx);
+        }
+    }
+
+    fn start_import(&mut self, paths: Vec<PathBuf>, confirmed: bool, cx: &mut Context<Self>) {
+        if self.busy || paths.is_empty() {
+            return;
+        }
         let count = paths.len();
-        self.run_action(
-            format!("Importing {count} file(s)…"),
-            move |bridge, project| {
-                let ids = bridge.import_project_assets(project, paths)?;
-                Ok(format!("Import complete · {} asset(s)", ids.len()))
-            },
-            cx,
-        );
+        let store = self.store.read(cx);
+        let bridge = Arc::clone(store.bridge());
+        let project = store.active_project_id().clone();
+        let epoch = store.project_epoch();
+        self.busy = true;
+        self.status_msg = Some(if confirmed {
+            format!("Importing {count} file(s)…")
+        } else {
+            format!("Checking storage budget for {count} file(s)…")
+        });
+        cx.notify();
+        let retry_paths = paths.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    bridge.import_project_assets_preflighted(&project, paths, confirmed)
+                })
+                .await;
+            _ = this.update(cx, |panel, cx| {
+                if panel.store.read(cx).project_epoch() != epoch {
+                    return;
+                }
+                panel.busy = false;
+                match result {
+                    Ok(PreflightGate::NeedsConfirm(result)) => {
+                        panel
+                            .confirm
+                            .offer(StorageConfirmRequest::new(retry_paths, result));
+                        panel.status_msg = None;
+                    }
+                    Ok(PreflightGate::Completed(ids)) => {
+                        panel.confirm.cancel();
+                        panel.status_msg =
+                            Some(format!("Import complete · {} asset(s)", ids.len()));
+                        panel
+                            .store
+                            .update(cx, |store, cx| store.notify_assets_changed(cx));
+                    }
+                    Err(err) => {
+                        panel.confirm.cancel();
+                        panel.status_msg = Some(format!("Operation failed · {err}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn collect(&mut self, id: String, name: String, cx: &mut Context<Self>) {
@@ -468,7 +539,7 @@ impl Render for AssetsPanel {
                                     .rounded(px(9999.))
                                     .icon(Icon::new(IconName::Upload))
                                     .label("Import Files")
-                                    .disabled(self.busy)
+                                    .disabled(self.busy || self.confirm.is_pending())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.import_via_picker(cx);
                                     })),
@@ -516,13 +587,34 @@ impl Render for AssetsPanel {
                                 .small()
                                 .secondary()
                                 .label("Import Path")
-                                .disabled(self.busy)
+                                .disabled(self.busy || self.confirm.is_pending())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.import_from_path_input(window, cx);
                                 })),
                         ),
                 )
             })
+            // Explicit storage-budget warning: Cancel writes nothing, Continue imports.
+            .when_some(
+                self.confirm
+                    .pending()
+                    .map(|(id, request)| (id, request.warning(), request.paths.clone())),
+                |el, (id, warning, paths)| {
+                    el.child(render_storage_confirm_banner(
+                        "assets-confirm-cancel",
+                        "assets-confirm-continue",
+                        "Continue Import",
+                        warning,
+                        &palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cancel_pending_import(id, cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            this.continue_pending_import(id, paths.clone(), cx);
+                        }),
+                    ))
+                },
+            )
             // Status banner
             .when_some(self.status_msg.clone(), |el, msg| {
                 el.child(render_status_banner(

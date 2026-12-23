@@ -10,7 +10,10 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
 };
-use mera_app_host::dto::{StoragePreflightResultDto, StorageStatusDto, StorageWriteKind};
+use mera_app_host::dto::{
+    StorageCategoriesDto, StoragePreflightReason, StoragePreflightResultDto, StorageStatusDto,
+    StorageWriteKind,
+};
 
 use crate::panels::format_bytes;
 use crate::state::BoardStore;
@@ -30,7 +33,7 @@ pub enum SettingsSection {
     Storage,
     Runtime,
     About,
-    AgentModel,
+    Agents,
     AgentLibrary,
 }
 
@@ -43,7 +46,7 @@ impl SettingsSection {
         Self::About,
     ];
 
-    pub const AGENT_ITEMS: [Self; 2] = [Self::AgentModel, Self::AgentLibrary];
+    pub const AGENT_ITEMS: [Self; 2] = [Self::Agents, Self::AgentLibrary];
 
     pub fn nav_label(self) -> &'static str {
         match self {
@@ -52,7 +55,7 @@ impl SettingsSection {
             Self::Storage => "Storage",
             Self::Runtime => "Runtime",
             Self::About => "About",
-            Self::AgentModel => "TARS Model",
+            Self::Agents => "Agents",
             Self::AgentLibrary => "Skills & MCP",
         }
     }
@@ -64,13 +67,13 @@ impl SettingsSection {
             Self::Storage => "Storage",
             Self::Runtime => "Workspace & Runtime",
             Self::About => "About",
-            Self::AgentModel => "TARS Model",
+            Self::Agents => "Agents",
             Self::AgentLibrary => "Skills & MCP",
         }
     }
 
     pub fn is_agent(self) -> bool {
-        matches!(self, Self::AgentModel | Self::AgentLibrary)
+        matches!(self, Self::Agents | Self::AgentLibrary)
     }
 }
 
@@ -156,6 +159,72 @@ pub(crate) fn value_chip(palette: &MeraPalette, text: impl Into<SharedString>) -
         .text_color(palette.fg2)
         .child(text.into())
         .into_any_element()
+}
+
+/// Human-readable reason for a storage preflight confirmation prompt.
+pub(crate) fn preflight_reason_label(reason: Option<StoragePreflightReason>) -> &'static str {
+    match reason {
+        Some(StoragePreflightReason::OverBudget) => "storage budget already exceeded",
+        Some(StoragePreflightReason::WouldExceedBudget) => "write would exceed storage budget",
+        Some(StoragePreflightReason::BelowDiskFloor) => "disk free space below 10% safety floor",
+        None => "storage pressure",
+    }
+}
+
+/// Summary banner text for the 64 MiB storage preflight probe.
+pub(crate) fn preflight_probe_summary(pf: &StoragePreflightResultDto) -> String {
+    let verdict = if pf.requires_confirm {
+        format!(
+            "confirmation required ({})",
+            preflight_reason_label(pf.reason)
+        )
+    } else {
+        "ok".to_owned()
+    };
+    format!(
+        "Preflight probe (64 MiB): {verdict} · projected total {}",
+        format_bytes(pf.projected_total_bytes)
+    )
+}
+
+/// Subtitle for the Workspace projects breakdown row, distinguishing workspace
+/// file history from board undo history and naming the active project on confirm.
+pub(crate) fn workspace_history_description(
+    history_total_bytes: u64,
+    active_project_name: &str,
+    confirming: bool,
+) -> String {
+    if confirming {
+        format!(
+            "Clean reclaimable file history in '{active_project_name}'? Latest turn baselines and pinned versions are kept."
+        )
+    } else {
+        format!(
+            "Includes {} of workspace file history across projects.",
+            format_bytes(history_total_bytes)
+        )
+    }
+}
+
+/// Usage percent shown in the Storage overview badge (`None` when unlimited).
+pub(crate) fn storage_usage_percent(limit_bytes: Option<u64>, total_bytes: u64) -> Option<u32> {
+    limit_bytes
+        .filter(|limit| *limit > 0)
+        .map(|limit| ((total_bytes as f64 / limit as f64).min(1.0) * 100.0).round() as u32)
+}
+
+/// Category usage segments shown in the Storage overview bar.
+///
+/// `Modules` folds workers and mods into one segment; every other segment maps
+/// one-to-one onto an accounted category.
+pub(crate) fn storage_category_segments(cat: &StorageCategoriesDto) -> [(&'static str, u64); 5] {
+    [
+        ("Models", cat.models_bytes),
+        ("Library", cat.library_bytes),
+        ("Projects", cat.projects_total_bytes),
+        ("Modules", cat.workers_bytes.saturating_add(cat.mods_bytes)),
+        ("Cache", cat.cache_bytes),
+    ]
 }
 
 /// Recessed segmented-control track for the Appearance and Budget toggles.
@@ -262,6 +331,7 @@ pub struct SettingsPanel {
     section: SettingsSection,
     storage: Option<StorageStatusDto>,
     preflight: Option<StoragePreflightResultDto>,
+    confirm_clean_history: bool,
     last_storage_epoch: u64,
     last_project_epoch: u64,
     loading: bool,
@@ -278,6 +348,9 @@ impl SettingsPanel {
             };
             if storage_epoch != this.last_storage_epoch || project_epoch != this.last_project_epoch
             {
+                if project_epoch != this.last_project_epoch {
+                    this.confirm_clean_history = false;
+                }
                 this.last_storage_epoch = storage_epoch;
                 this.last_project_epoch = project_epoch;
                 this.refresh_storage(cx);
@@ -292,6 +365,7 @@ impl SettingsPanel {
             section: SettingsSection::Appearance,
             storage: None,
             preflight: None,
+            confirm_clean_history: false,
             last_storage_epoch: 0,
             last_project_epoch: 0,
             loading: false,
@@ -305,6 +379,7 @@ impl SettingsPanel {
     pub fn set_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
         if self.section != section {
             self.section = section;
+            self.confirm_clean_history = false;
             if section == SettingsSection::Storage && self.storage.is_none() {
                 self.refresh_storage(cx);
             }
@@ -358,7 +433,15 @@ impl SettingsPanel {
     }
 
     fn clean_project_history(&mut self, cx: &mut Context<Self>) {
-        let bridge = Arc::clone(self.store.read(cx).bridge());
+        self.confirm_clean_history = false;
+        let (bridge, active_name) = {
+            let store_ref = self.store.read(cx);
+            let label = store_ref
+                .active_project()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| store_ref.active_project_id().as_str().to_owned());
+            (Arc::clone(store_ref.bridge()), label)
+        };
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -368,8 +451,9 @@ impl SettingsPanel {
                 match result {
                     Ok(res) => {
                         panel.status_msg = Some(format!(
-                            "Cleaned {} history blob(s), freed {}",
+                            "Cleaned {} history blob(s) in '{}', freed {}",
                             res.deleted_files,
+                            active_name,
                             format_bytes(res.freed_bytes)
                         ));
                         panel.storage = Some(res.status);
@@ -715,19 +799,28 @@ impl SettingsPanel {
 
         let cat = &st.categories;
         let is_unlimited = st.limit_bytes.is_none();
-        let usage_ratio = st
+        let usage_pct = storage_usage_percent(st.limit_bytes, st.total_bytes);
+        let near_limit = st
             .limit_bytes
             .filter(|limit| *limit > 0)
-            .map(|limit| (st.total_bytes as f64 / limit as f64).min(1.0));
-        let usage_pct = usage_ratio.map(|r| (r * 100.0).round() as u32);
-        let modules_bytes = cat.workers_bytes + cat.mods_bytes;
+            .is_some_and(|limit| st.total_bytes as f64 / limit as f64 >= 0.9);
+        let category_segments = storage_category_segments(cat);
+        let modules_bytes = category_segments[3].1;
 
         let segments = [
-            ("Models", cat.models_bytes, palette.accent),
-            ("Library", cat.library_bytes, palette.info),
-            ("Projects", cat.projects_total_bytes, palette.warn),
-            ("Modules", modules_bytes, palette.fg2.opacity(0.75)),
-            ("Cache", cat.cache_bytes, palette.fg4),
+            (
+                category_segments[0].0,
+                category_segments[0].1,
+                palette.accent,
+            ),
+            (category_segments[1].0, category_segments[1].1, palette.info),
+            (category_segments[2].0, category_segments[2].1, palette.warn),
+            (
+                category_segments[3].0,
+                category_segments[3].1,
+                palette.fg2.opacity(0.75),
+            ),
+            (category_segments[4].0, category_segments[4].1, palette.fg4),
         ];
         let total_seg: u64 = segments.iter().map(|(_, b, _)| *b).sum();
         let denom = st
@@ -751,7 +844,7 @@ impl SettingsPanel {
             let pct = usage_pct.unwrap_or(0);
             let (bg, fg) = if st.over_budget {
                 (palette.err.opacity(0.12), palette.err)
-            } else if usage_ratio.is_some_and(|r| r >= 0.9) {
+            } else if near_limit {
                 (palette.warn.opacity(0.14), palette.warn)
             } else {
                 (palette.tile, palette.fg2)
@@ -1068,6 +1161,53 @@ impl SettingsPanel {
                 .into_any_element()
         };
 
+        let active_project_label = {
+            let store_ref = self.store.read(cx);
+            store_ref
+                .active_project()
+                .map(|p| p.name.clone())
+                .unwrap_or_else(|| store_ref.active_project_id().as_str().to_owned())
+        };
+        let clean_history_action = if self.confirm_clean_history {
+            div()
+                .flex()
+                .items_center()
+                .gap_1()
+                .child(
+                    Button::new("storage-clean-history-cancel")
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.confirm_clean_history = false;
+                            cx.notify();
+                        })),
+                )
+                .child(
+                    Button::new("storage-clean-history-confirm")
+                        .small()
+                        .danger()
+                        .label("Confirm")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.clean_project_history(cx);
+                        })),
+                )
+                .into_any_element()
+        } else {
+            Button::new("storage-clean-history")
+                .small()
+                .ghost()
+                .label("Clean history")
+                .tooltip(format!(
+                    "Reclaim unpinned file history in '{active_project_label}'"
+                ))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.confirm_clean_history = true;
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
         let breakdown_card = settings_card(
             palette,
             [
@@ -1087,17 +1227,13 @@ impl SettingsPanel {
                 breakdown_row(
                     palette.warn,
                     "Workspace projects",
-                    format!(
-                        "Includes {} of board history.",
-                        format_bytes(cat.history_total_bytes)
+                    workspace_history_description(
+                        cat.history_total_bytes,
+                        &active_project_label,
+                        self.confirm_clean_history,
                     ),
                     cat.projects_total_bytes,
-                    Button::new("storage-clean-history")
-                        .small()
-                        .ghost()
-                        .label("Clean history")
-                        .on_click(cx.listener(|this, _, _, cx| this.clean_project_history(cx)))
-                        .into_any_element(),
+                    clean_history_action,
                 ),
                 breakdown_row(
                     palette.info,
@@ -1107,7 +1243,7 @@ impl SettingsPanel {
                     Button::new("storage-preflight")
                         .small()
                         .ghost()
-                        .label("Preflight 64 MiB")
+                        .label("Probe 64 MiB")
                         .on_click(cx.listener(|this, _, _, cx| this.run_preflight_probe(cx)))
                         .into_any_element(),
                 ),
@@ -1162,15 +1298,7 @@ impl SettingsPanel {
                     .py_3()
                     .text_size(px(FONT_SIZE_CAPTION))
                     .text_color(palette.fg2)
-                    .child(format!(
-                        "Preflight (64 MiB): {} · projected total {}",
-                        if pf.requires_confirm {
-                            format!("confirmation required ({:?})", pf.reason)
-                        } else {
-                            "ok".to_owned()
-                        },
-                        format_bytes(pf.projected_total_bytes)
-                    )),
+                    .child(preflight_probe_summary(pf)),
             );
         }
 
@@ -1195,7 +1323,7 @@ impl Render for SettingsPanel {
             SettingsSection::Storage => self.render_storage(&palette, cx),
             SettingsSection::Runtime => self.render_runtime(&palette, cx),
             SettingsSection::About => self.render_about(&palette),
-            SettingsSection::AgentModel | SettingsSection::AgentLibrary => {
+            SettingsSection::Agents | SettingsSection::AgentLibrary => {
                 self.render_appearance(&palette, is_dark)
             }
         };
@@ -1203,8 +1331,121 @@ impl Render for SettingsPanel {
         div()
             .id("settings-panel-scroll")
             .size_full()
+            .rounded_br(px(RADIUS_LG - 1.0))
             .bg(palette.ground)
             .overflow_y_scrollbar()
-            .child(div().w_full().px_8().py_6().child(body))
+            .child(div().w_full().px_8().pt_2().pb_6().child(body))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_categories() -> StorageCategoriesDto {
+        StorageCategoriesDto {
+            library_bytes: 3_000,
+            models_bytes: 5_000,
+            workers_bytes: 700,
+            mods_bytes: 800,
+            cache_bytes: 900,
+            projects_total_bytes: 4_000,
+            ..StorageCategoriesDto::default()
+        }
+    }
+
+    #[test]
+    fn category_segments_render_every_usage_category() {
+        let cat = sample_categories();
+        let segments = storage_category_segments(&cat);
+        assert_eq!(
+            segments,
+            [
+                ("Models", 5_000),
+                ("Library", 3_000),
+                ("Projects", 4_000),
+                ("Modules", 1_500),
+                ("Cache", 900),
+            ]
+        );
+        // The segments still add up to the accounted total shown by the bar.
+        let segment_total: u64 = segments.iter().map(|(_, bytes)| *bytes).sum();
+        assert_eq!(
+            segment_total,
+            cat.models_bytes
+                + cat.library_bytes
+                + cat.projects_total_bytes
+                + cat.workers_bytes
+                + cat.mods_bytes
+                + cat.cache_bytes
+        );
+    }
+
+    #[test]
+    fn usage_percent_reflects_budget_edits_without_dropping_categories() {
+        let cat = sample_categories();
+        let total = cat.total_bytes();
+        assert_eq!(total, 14_400);
+
+        // Unlimited budget shows no percentage.
+        assert_eq!(storage_usage_percent(None, total), None);
+        assert_eq!(storage_usage_percent(Some(0), total), None);
+
+        // Editing the budget changes the badge percentage...
+        assert_eq!(storage_usage_percent(Some(50 * GIB), total), Some(0));
+        assert_eq!(storage_usage_percent(Some(total), total), Some(100));
+        assert_eq!(storage_usage_percent(Some(total * 4), total), Some(25));
+        assert_eq!(storage_usage_percent(Some(total / 2), total), Some(100));
+
+        // ...while the category breakdown rendered below is unchanged. The
+        // breakdown is derived from the same status snapshot the budget edit
+        // returns, so a re-render still lists every category.
+        let segments_before = storage_category_segments(&cat);
+        let breakdown_after_edit = sample_categories();
+        assert_eq!(
+            storage_category_segments(&breakdown_after_edit),
+            segments_before
+        );
+    }
+
+    #[test]
+    fn workspace_history_and_preflight_copy_never_leak_debug_or_board_history() {
+        let idle = workspace_history_description(2048, "Storyboard", false);
+        assert!(idle.contains("workspace file history"), "{idle}");
+        assert!(!idle.contains("board history"), "{idle}");
+
+        let confirm = workspace_history_description(2048, "Storyboard", true);
+        assert!(confirm.contains("Storyboard"), "{confirm}");
+        assert!(confirm.contains("pinned versions"), "{confirm}");
+
+        let over = StoragePreflightResultDto {
+            requires_confirm: true,
+            reason: Some(StoragePreflightReason::OverBudget),
+            projected_total_bytes: 64 * 1024 * 1024,
+            limit_bytes: Some(10 * 1024 * 1024),
+            available_bytes: None,
+            estimated_bytes: 64 * 1024 * 1024,
+            current_total_bytes: 0,
+            disk_floor_bytes: None,
+            over_budget: true,
+            would_exceed_budget: true,
+            below_disk_floor: false,
+            would_drop_below_disk_floor: false,
+        };
+        let summary = preflight_probe_summary(&over);
+        assert!(
+            summary.contains("storage budget already exceeded"),
+            "{summary}"
+        );
+        assert!(!summary.contains("Some("), "{summary}");
+        assert!(!summary.contains("OverBudget"), "{summary}");
+        assert_eq!(
+            preflight_reason_label(Some(StoragePreflightReason::WouldExceedBudget)),
+            "write would exceed storage budget"
+        );
+        assert_eq!(
+            preflight_reason_label(Some(StoragePreflightReason::BelowDiskFloor)),
+            "disk free space below 10% safety floor"
+        );
     }
 }

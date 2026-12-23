@@ -245,6 +245,12 @@ pub fn build_palette_entries(
             None,
         ),
         (
+            ShellRoute::History,
+            "Go to File History",
+            "Recorded workspace file versions, diff previews, and safe restore",
+            None,
+        ),
+        (
             ShellRoute::Projects,
             "Manage Workspaces",
             "Create, rename, and delete projects",

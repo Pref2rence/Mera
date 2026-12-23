@@ -20,10 +20,11 @@ use gpui_kit::{
 use mera_app_host::LibraryItem;
 use mera_core::model::AssetId;
 
+use crate::bridge::{PreflightGate, StorageConfirmRequest, StorageConfirmSlot};
 use crate::canvas::BoardCanvasPanel;
 use crate::panels::{
     MediaFilter, WhenBg as _, canvas_place_coords, format_bytes, friendly_media_label,
-    media_icon_for_type, render_filter_pill, render_status_banner,
+    media_icon_for_type, render_filter_pill, render_status_banner, render_storage_confirm_banner,
 };
 use crate::state::{BoardStore, DragItemPreview, DraggedItemKind, DraggedWorkbenchItem};
 use crate::theme::{MeraPalette, RADIUS_SM};
@@ -42,6 +43,11 @@ pub struct LibraryPanel {
     selected_ids: BTreeSet<String>,
     last_library_epoch: u64,
     loading: bool,
+    busy: bool,
+    /// Monotonic guard so a superseded add/picker result cannot write or report.
+    request: u64,
+    /// Pending storage-budget confirmation for an add that is over budget.
+    confirm: StorageConfirmSlot,
     status_msg: Option<String>,
     _subs: Vec<Subscription>,
 }
@@ -78,6 +84,8 @@ impl LibraryPanel {
             let epoch = store.read(cx).library_epoch();
             if epoch != this.last_library_epoch {
                 this.last_library_epoch = epoch;
+                // A library change makes any pending storage prompt stale.
+                this.confirm.cancel();
                 this.reload_library(cx);
             }
         });
@@ -95,6 +103,9 @@ impl LibraryPanel {
             selected_ids: BTreeSet::new(),
             last_library_epoch: 0,
             loading: false,
+            busy: false,
+            request: 0,
+            confirm: StorageConfirmSlot::default(),
             status_msg: None,
             _subs: vec![search_sub, path_sub, store_sub],
         };
@@ -131,37 +142,27 @@ impl LibraryPanel {
     }
 
     fn add_via_picker(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.confirm.is_pending() {
+            return;
+        }
+        self.request = self.request.saturating_add(1);
+        let request = self.request;
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: true,
             prompt: Some("Add Files to Global Library".into()),
         });
-        let bridge = Arc::clone(self.store.read(cx).bridge());
         cx.spawn(async move |this, cx| {
-            let Ok(Ok(Some(paths))) = rx.await else {
-                return;
-            };
-            if paths.is_empty() {
-                return;
-            }
-            let result = cx
-                .background_executor()
-                .spawn(async move { bridge.add_library_files(paths) })
-                .await;
+            let outcome = rx.await;
             _ = this.update(cx, |panel, cx| {
-                match result {
-                    Ok(res) => {
-                        panel.status_msg =
-                            Some(format!("Added {} item(s) to library", res.items.len()));
-                        panel
-                            .store
-                            .update(cx, |store, cx| store.notify_library_changed(cx));
-                        panel.reload_library(cx);
-                    }
-                    Err(err) => {
-                        panel.status_msg = Some(err.to_string());
-                    }
+                if panel.request != request {
+                    return;
+                }
+                match outcome {
+                    Ok(Ok(Some(paths))) if !paths.is_empty() => panel.start_add(paths, false, cx),
+                    Ok(Err(err)) => panel.status_msg = Some(err.to_string()),
+                    _ => {}
                 }
                 cx.notify();
             });
@@ -176,24 +177,69 @@ impl LibraryPanel {
             return;
         }
         let path = PathBuf::from(trimmed);
-        let bridge = Arc::clone(self.store.read(cx).bridge());
         self.path_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.start_add(vec![path], false, cx);
+    }
+
+    /// Cancel an add awaiting explicit storage-budget confirmation.
+    fn cancel_pending_add(&mut self, id: u64, cx: &mut Context<Self>) {
+        if self.confirm.decide(id, false).is_some() {
+            self.status_msg = Some("Add cancelled · nothing was written".to_owned());
+            cx.notify();
+        }
+    }
+
+    /// Continue an add the user explicitly confirmed in the storage warning.
+    fn continue_pending_add(&mut self, id: u64, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
+        if self.confirm.decide(id, true) == Some(true) {
+            self.start_add(paths, true, cx);
+        }
+    }
+
+    fn start_add(&mut self, paths: Vec<PathBuf>, confirmed: bool, cx: &mut Context<Self>) {
+        if self.busy || paths.is_empty() {
+            return;
+        }
+        self.request = self.request.saturating_add(1);
+        let request = self.request;
+        self.busy = true;
+        let bridge = Arc::clone(self.store.read(cx).bridge());
+        let retry_paths = paths.clone();
+        self.status_msg = Some(if confirmed {
+            "Adding to global library…".to_owned()
+        } else {
+            "Checking storage budget…".to_owned()
+        });
+        cx.notify();
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
-                .spawn(async move { bridge.add_library_files(vec![path]) })
+                .spawn(async move { bridge.add_library_files_preflighted(paths, confirmed) })
                 .await;
             _ = this.update(cx, |panel, cx| {
+                if panel.request != request {
+                    return;
+                }
+                panel.busy = false;
                 match result {
-                    Ok(res) => {
-                        panel.status_msg = Some(format!("Added {} item(s)", res.items.len()));
+                    Ok(PreflightGate::NeedsConfirm(result)) => {
+                        panel
+                            .confirm
+                            .offer(StorageConfirmRequest::new(retry_paths, result));
+                        panel.status_msg = None;
+                    }
+                    Ok(PreflightGate::Completed(res)) => {
+                        panel.confirm.cancel();
+                        panel.status_msg =
+                            Some(format!("Added {} item(s) to library", res.items.len()));
                         panel
                             .store
                             .update(cx, |store, cx| store.notify_library_changed(cx));
                         panel.reload_library(cx);
                     }
                     Err(err) => {
+                        panel.confirm.cancel();
                         panel.status_msg = Some(err.to_string());
                     }
                 }
@@ -410,6 +456,7 @@ impl Render for LibraryPanel {
                                     .rounded(px(9999.))
                                     .icon(Icon::new(IconName::Plus))
                                     .label("Add Files")
+                                    .disabled(self.busy || self.confirm.is_pending())
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.add_via_picker(cx);
                                     })),
@@ -457,12 +504,34 @@ impl Render for LibraryPanel {
                                 .small()
                                 .secondary()
                                 .label("Add Path")
+                                .disabled(self.busy || self.confirm.is_pending())
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.add_from_path_input(window, cx);
                                 })),
                         ),
                 )
             })
+            // Explicit storage-budget warning: Cancel writes nothing, Continue adds.
+            .when_some(
+                self.confirm
+                    .pending()
+                    .map(|(id, request)| (id, request.warning(), request.paths.clone())),
+                |el, (id, warning, paths)| {
+                    el.child(render_storage_confirm_banner(
+                        "lib-confirm-cancel",
+                        "lib-confirm-continue",
+                        "Continue Add",
+                        warning,
+                        &palette,
+                        cx.listener(move |this, _, _, cx| {
+                            this.cancel_pending_add(id, cx);
+                        }),
+                        cx.listener(move |this, _, _, cx| {
+                            this.continue_pending_add(id, paths.clone(), cx);
+                        }),
+                    ))
+                },
+            )
             // Status banner
             .when_some(self.status_msg.clone(), |el, msg| {
                 el.child(render_status_banner(

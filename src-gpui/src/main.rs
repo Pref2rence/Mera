@@ -10,7 +10,8 @@ mod thumbnails;
 use std::path::PathBuf;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::{ActiveTheme as _, Icon, StyledExt as _};
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::{ActiveTheme as _, Icon, Sizable as _, StyledExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Bounds, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
@@ -24,9 +25,9 @@ use crate::bridge::HostBridge;
 use crate::canvas::{BoardCanvasPanel, CanvasShellEvent};
 use crate::palette::{CommandPaletteOverlay, PaletteAction, PaletteEvent};
 use crate::panels::{
-    AssetsPanel, CollectionsPanel, InspectorEvent, InspectorPanel, LibraryPanel, ModsPanel,
-    ProjectsPanel, ScriptsPanel, SettingsPanel, SettingsSection, SidebarEvent, WhenBg as _,
-    WorkbenchSidebar,
+    AssetsPanel, CollectionsPanel, HistoryPanel, InspectorEvent, InspectorPanel, LibraryPanel,
+    ModsPanel, ProjectsPanel, ScriptsPanel, SettingsPanel, SettingsSection, SidebarEvent,
+    WhenBg as _, WorkbenchSidebar,
 };
 use crate::prefs::{
     DEFAULT_AGENT_CARD_HEIGHT, DEFAULT_AGENT_CARD_WIDTH, DEFAULT_AGENT_DOCK_WIDTH,
@@ -68,6 +69,7 @@ struct MeraWorkbench {
     mods: Entity<ModsPanel>,
     scripts: Entity<ScriptsPanel>,
     settings: Entity<SettingsPanel>,
+    history_panel: Entity<HistoryPanel>,
     palette_overlay: Entity<CommandPaletteOverlay>,
     active_route: ShellRoute,
     history: Vec<ShellRoute>,
@@ -75,6 +77,7 @@ struct MeraWorkbench {
     sidebar_collapsed: bool,
     inspector_open: bool,
     agent_settings: Option<Entity<panels::AgentSettings>>,
+    workspace_dialog: Option<Entity<panels::AgentSettings>>,
     settings_open: bool,
     settings_section: SettingsSection,
     _subs: Vec<Subscription>,
@@ -102,6 +105,7 @@ impl MeraWorkbench {
         let mods = cx.new(|cx| ModsPanel::new(store.clone(), window, cx));
         let scripts = cx.new(|cx| ScriptsPanel::new(store.clone(), cx));
         let settings = cx.new(|cx| SettingsPanel::new(store.clone(), cx));
+        let history_panel = cx.new(|cx| HistoryPanel::new(store.clone(), window, cx));
         let palette_overlay = cx.new(|cx| CommandPaletteOverlay::new(store.clone(), window, cx));
 
         let store_sub = cx.observe(&store, |_, _, cx| cx.notify());
@@ -127,6 +131,7 @@ impl MeraWorkbench {
         );
         let canvas_obs = cx.observe(&canvas, |_, _, cx| cx.notify());
         let agent_obs = cx.observe(&agent, |_, _, cx| cx.notify());
+        let history_obs = cx.observe(&history_panel, |_, _, cx| cx.notify());
 
         let agent_sub = cx.subscribe_in(
             &agent,
@@ -134,6 +139,13 @@ impl MeraWorkbench {
             |this, _, _: &panels::OpenAgentSettings, window, cx| {
                 this.open_settings(window, cx);
                 this.show_agent_settings(window, cx);
+            },
+        );
+        let agent_folder_sub = cx.subscribe_in(
+            &agent,
+            window,
+            |this, _, event: &panels::OpenProjectFolderSettings, window, cx| {
+                this.open_workspace_dialog(event.0.clone(), window, cx);
             },
         );
         let agent_surface_sub = cx.subscribe(
@@ -264,6 +276,7 @@ impl MeraWorkbench {
             mods,
             scripts,
             settings,
+            history_panel,
             palette_overlay,
             active_route: ShellRoute::Canvas,
             history: vec![ShellRoute::Canvas],
@@ -271,6 +284,7 @@ impl MeraWorkbench {
             sidebar_collapsed: false,
             inspector_open: true,
             agent_settings: None,
+            workspace_dialog: None,
             settings_open: false,
             settings_section: SettingsSection::Appearance,
             _subs: vec![
@@ -278,7 +292,9 @@ impl MeraWorkbench {
                 placement,
                 canvas_obs,
                 agent_obs,
+                history_obs,
                 agent_sub,
+                agent_folder_sub,
                 agent_surface_sub,
                 agent_locate_sub,
                 agent_pin_sub,
@@ -317,6 +333,7 @@ impl MeraWorkbench {
             ShellRoute::Mods => self.mods.read(cx).focus_handle(cx),
             ShellRoute::Scripts => self.scripts.read(cx).focus_handle(cx),
             ShellRoute::Projects => self.projects.read(cx).focus_handle(cx),
+            ShellRoute::History => self.history_panel.read(cx).focus_handle(cx),
         };
         window.focus(&handle, cx);
     }
@@ -329,8 +346,17 @@ impl MeraWorkbench {
             self.active_route = route;
             self.sync_sidebar(cx);
         }
+        self.refresh_route_panel(cx);
         self.focus_active_route(window, cx);
         cx.notify();
+    }
+
+    /// Route-visible panels reload on entry so they never show stale disk state.
+    fn refresh_route_panel(&mut self, cx: &mut Context<Self>) {
+        if self.active_route == ShellRoute::History {
+            self.history_panel
+                .update(cx, |panel, cx| panel.activate(cx));
+        }
     }
 
     fn go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -338,6 +364,7 @@ impl MeraWorkbench {
             self.history_ix -= 1;
             self.active_route = self.history[self.history_ix];
             self.sync_sidebar(cx);
+            self.refresh_route_panel(cx);
             self.focus_active_route(window, cx);
             cx.notify();
         }
@@ -348,6 +375,7 @@ impl MeraWorkbench {
             self.history_ix += 1;
             self.active_route = self.history[self.history_ix];
             self.sync_sidebar(cx);
+            self.refresh_route_panel(cx);
             self.focus_active_route(window, cx);
             cx.notify();
         }
@@ -430,7 +458,12 @@ impl MeraWorkbench {
                 }
             };
             entity.update(cx, |panel, cx| {
-                panel.set_library_open(section == SettingsSection::AgentLibrary, cx);
+                let view = if section == SettingsSection::AgentLibrary {
+                    panels::AgentView::Library
+                } else {
+                    panels::AgentView::Overview
+                };
+                panel.set_view(view, cx);
             });
         } else {
             self.settings.update(cx, |panel, cx| {
@@ -444,7 +477,29 @@ impl MeraWorkbench {
     }
 
     fn show_agent_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_settings_section(SettingsSection::AgentModel, window, cx);
+        self.select_settings_section(SettingsSection::Agents, window, cx);
+    }
+
+    fn open_workspace_dialog(
+        &mut self,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let data = self.store.read(cx).bridge().app_data_dir().to_owned();
+        let dialog = cx.new(|cx| {
+            let mut panel = panels::AgentSettings::new(data, self.agent.clone(), window, cx);
+            panel.show_workspace_folder(folder, window, cx);
+            panel
+        });
+        self.workspace_dialog = Some(dialog);
+        cx.notify();
+    }
+
+    fn close_workspace_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.workspace_dialog.take().is_some() {
+            cx.notify();
+        }
     }
 
     fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -801,6 +856,7 @@ impl MeraWorkbench {
             ShellRoute::Mods => self.mods.clone().into_any_element(),
             ShellRoute::Scripts => self.scripts.clone().into_any_element(),
             ShellRoute::Projects => self.projects.clone().into_any_element(),
+            ShellRoute::History => self.history_panel.clone().into_any_element(),
         }
     }
 
@@ -852,6 +908,109 @@ impl MeraWorkbench {
             }))
     }
 
+    fn render_workspace_modal(
+        &mut self,
+        palette: &MeraPalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let Some(dialog) = self.workspace_dialog.clone() else {
+            return div().into_any_element();
+        };
+        div()
+            .id("workspace-modal-backdrop")
+            .absolute()
+            .inset_0()
+            .bg(palette.scrim)
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_6()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" {
+                    this.close_workspace_dialog(cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.close_workspace_dialog(cx)),
+            )
+            .child(
+                div()
+                    .id("workspace-modal-card")
+                    .w(px(720.))
+                    .max_w_full()
+                    .h(px(620.))
+                    .max_h_full()
+                    .rounded(px(RADIUS_LG))
+                    .border_1()
+                    .border_color(palette.hair)
+                    .bg(palette.ground)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .h(px(52.))
+                            .flex_shrink_0()
+                            .px_5()
+                            .border_b_1()
+                            .border_color(palette.hair_soft)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SIZE_UI))
+                                    .font_semibold()
+                                    .text_color(palette.fg)
+                                    .child("Project folder"),
+                            )
+                            .child(
+                                Button::new("close-workspace-modal")
+                                    .small()
+                                    .ghost()
+                                    .rounded(px(RADIUS_XS))
+                                    .icon(Icon::new(IconName::X).size(px(14.)))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_workspace_dialog(cx);
+                                    })),
+                            ),
+                    )
+                    .child(div().flex_1().min_h_0().child(dialog))
+                    .child(
+                        div()
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .px_5()
+                            .border_t_1()
+                            .border_color(palette.hair_soft)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SIZE_CAPTION))
+                                    .text_color(palette.fg3)
+                                    .child("Press Escape or Close to dismiss."),
+                            )
+                            .child(
+                                Button::new("dismiss-workspace-modal")
+                                    .small()
+                                    .ghost()
+                                    .rounded(px(RADIUS_XS))
+                                    .label("Close")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.close_workspace_dialog(cx);
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_settings_modal(
         &self,
         palette: &MeraPalette,
@@ -870,6 +1029,16 @@ impl MeraWorkbench {
             self.settings.clone().into_any_element()
         };
 
+        let nested_dialog = self
+            .settings_section
+            .is_agent()
+            .then(|| {
+                self.agent_settings.as_ref().and_then(|panel| {
+                    panels::AgentSettings::render_provider_dialog(panel, palette, cx)
+                })
+            })
+            .flatten();
+
         div()
             .id("settings-modal-backdrop")
             .absolute()
@@ -879,6 +1048,20 @@ impl MeraWorkbench {
             .items_center()
             .justify_center()
             .p_6()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    let dismissed = this
+                        .agent_settings
+                        .as_ref()
+                        .is_some_and(|panel| panel.update(cx, |p, cx| p.dismiss_dialog(cx)));
+                    if dismissed {
+                        window.focus(&this.settings_focus, cx);
+                    } else {
+                        this.close_settings(window, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
@@ -891,12 +1074,6 @@ impl MeraWorkbench {
                     .id("settings-modal-dialog")
                     .relative()
                     .track_focus(&self.settings_focus)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if event.keystroke.key == "escape" {
-                            this.close_settings(window, cx);
-                            cx.stop_propagation();
-                        }
-                    }))
                     .w(px(960.))
                     .max_w_full()
                     .h(px(680.))
@@ -930,7 +1107,7 @@ impl MeraWorkbench {
                                 cx,
                             ))
                             .child(self.render_settings_nav_group(
-                                "TARS Agent",
+                                "AI",
                                 &SettingsSection::AGENT_ITEMS,
                                 palette,
                                 cx,
@@ -943,29 +1120,49 @@ impl MeraWorkbench {
                             .h_full()
                             .rounded_r(px(RADIUS_LG - 1.0))
                             .overflow_hidden()
-                            .child(body),
-                    )
-                    .child(
-                        div()
-                            .id("settings-modal-close")
-                            .absolute()
-                            .top(px(12.))
-                            .right(px(12.))
-                            .w(px(28.))
-                            .h(px(28.))
-                            .rounded(px(RADIUS_SM))
-                            .cursor_pointer()
                             .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(palette.fg2)
-                            .hover(|s| s.bg(palette.hover).text_color(palette.fg))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.close_settings(window, cx);
-                            }))
-                            .child(Icon::new(IconName::X).size(px(15.))),
+                            .flex_col()
+                            .child(
+                                div()
+                                    .w_full()
+                                    .h(px(40.))
+                                    .flex_shrink_0()
+                                    .rounded_tr(px(RADIUS_LG - 1.0))
+                                    .bg(palette.ground)
+                                    .px_3()
+                                    .flex()
+                                    .items_center()
+                                    .justify_end()
+                                    .child(
+                                        div()
+                                            .id("settings-modal-close")
+                                            .w(px(28.))
+                                            .h(px(28.))
+                                            .rounded(px(RADIUS_SM))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(palette.fg2)
+                                            .hover(|s| s.bg(palette.hover).text_color(palette.fg))
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.close_settings(window, cx);
+                                            }))
+                                            .child(Icon::new(IconName::X).size(px(15.))),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .rounded_br(px(RADIUS_LG - 1.0))
+                                    .overflow_hidden()
+                                    .child(body),
+                            ),
                     ),
             )
+            .when_some(nested_dialog, |backdrop, overlay| backdrop.child(overlay))
             .into_any_element()
     }
 }
@@ -1095,7 +1292,7 @@ impl Render for MeraWorkbench {
             .flex()
             .when(!self.sidebar_collapsed, |el| el.child(self.sidebar.clone()))
             .child(
-                div()
+        div()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -1110,7 +1307,7 @@ impl Render for MeraWorkbench {
                         px(0.)
                     })
                     .child(
-                        div()
+        div()
                             .relative()
                             .flex_1()
                             .min_h_0()
@@ -1125,7 +1322,7 @@ impl Render for MeraWorkbench {
                             .flex_col()
                             .child(self.render_topbar(&palette, cx))
                             .child(
-                                div()
+        div()
                                     .relative()
                                     .flex_1()
                                     .min_h_0()
@@ -1136,14 +1333,14 @@ impl Render for MeraWorkbench {
                                     .rounded_b(px(RADIUS_SHELL_INNER))
                                     .when(agent_focus, |el| {
                                         el.bg(palette.surface).child(
-                                            div()
+        div()
                                                 .flex_1()
                                                 .min_h_0()
                                                 .w_full()
                                                 .flex()
                                                 .justify_center()
                                                 .child(
-                                                    div()
+        div()
                                                         .w_full()
                                                         .max_w(px(720.))
                                                         .h_full()
@@ -1156,7 +1353,7 @@ impl Render for MeraWorkbench {
                                             .when_some(card_pos, |el, (cx_pos, cy_pos)| {
                                                 let (cw, ch) = self.agent_card_size;
                                                 el.child(
-                                                    div()
+        div()
                                                         .id("agent-canvas-card")
                                                         .absolute()
                                                         .left(px(cx_pos))
@@ -1180,7 +1377,7 @@ impl Render for MeraWorkbench {
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
                                                         .child(
-                                                            div()
+        div()
                                                                 .id("agent-card-drag-handle")
                                                                 .h(px(14.))
                                                                 .w_full()
@@ -1218,7 +1415,7 @@ impl Render for MeraWorkbench {
                                                                     ),
                                                                 )
                                                                 .child(
-                                                                    div()
+        div()
                                                                         .w(px(36.))
                                                                         .h(px(3.))
                                                                         .rounded(px(2.))
@@ -1226,7 +1423,7 @@ impl Render for MeraWorkbench {
                                                                 ),
                                                         )
                                                         .child(
-                                                            div()
+        div()
                                                                 .flex_1()
                                                                 .min_h_0()
                                                                 .rounded_b(px(RADIUS_SHELL_INNER))
@@ -1234,7 +1431,7 @@ impl Render for MeraWorkbench {
                                                                 .child(self.agent.clone()),
                                                         )
                                                         .child(
-                                                            div()
+        div()
                                                                 .id("agent-card-resize-handle")
                                                                 .absolute()
                                                                 .right(px(0.))
@@ -1270,7 +1467,7 @@ impl Render for MeraWorkbench {
                                             })
                                             .when(agent_minibar, |el| {
                                                 el.child(
-                                                    div()
+        div()
                                                         .id("agent-minibar-overlay")
                                                         .absolute()
                                                         .left_0()
@@ -1282,7 +1479,7 @@ impl Render for MeraWorkbench {
                                                         .flex()
                                                         .justify_center()
                                                         .child(
-                                                            div()
+        div()
                                                                 .on_mouse_down(
                                                                     MouseButton::Left,
                                                                     |_, _, cx| cx.stop_propagation(),
@@ -1297,7 +1494,7 @@ impl Render for MeraWorkbench {
                                             })
                                             .when(show_inspector, |el| {
                                                 el.child(
-                                                    div()
+        div()
                                                         .id("floating-inspector-drawer")
                                                         .absolute()
                                                         .top(px(16.))
@@ -1319,7 +1516,7 @@ impl Render for MeraWorkbench {
                                                             |_, _, cx| cx.stop_propagation(),
                                                         )
                                                         .child(
-                                                            div()
+        div()
                                                                 .size_full()
                                                                 .rounded(px(RADIUS_SHELL_INNER))
                                                                 .overflow_hidden()
@@ -1334,7 +1531,7 @@ impl Render for MeraWorkbench {
             )
             .when(agent_dock, |el| {
                 el.child(
-                    div()
+        div()
                         .id("agent-dock-resizer")
                         .w(px(8.))
                         .h_full()
@@ -1362,7 +1559,7 @@ impl Render for MeraWorkbench {
                         ),
                 )
                 .child(
-                    div()
+        div()
                         .id("agent-dock-shell")
                         .w(px(self.agent_dock_width))
                         .h_full()
@@ -1371,7 +1568,7 @@ impl Render for MeraWorkbench {
                         .pr(px(8.))
                         .pb(px(8.))
                         .child(
-                            div()
+        div()
                                 .size_full()
                                 .rounded(px(RADIUS_SHELL))
                                 .bg(palette.surface)
@@ -1380,7 +1577,7 @@ impl Render for MeraWorkbench {
                                 .shadow_md()
                                 .overflow_hidden()
                                 .child(
-                                    div()
+        div()
                                         .size_full()
                                         .rounded(px(RADIUS_SHELL_INNER))
                                         .overflow_hidden()
@@ -1390,6 +1587,7 @@ impl Render for MeraWorkbench {
                 )
             })
             .child(self.render_settings_modal(&palette, cx))
+            .child(self.render_workspace_modal(&palette, cx))
             .child(self.palette_overlay.clone())
     }
 }

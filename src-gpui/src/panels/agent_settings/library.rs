@@ -5,9 +5,9 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use mera_agent_adapter::acp::{Instruction, Library};
 
 pub(super) struct Editor {
-    pub open: bool,
     library: Result<Library, &'static str>,
     original: Option<Instruction>,
+    form_open: bool,
     confirm_remove: bool,
     skill: bool,
     name: Entity<InputState>,
@@ -27,13 +27,13 @@ impl Editor {
                 .as_ref()
                 .map_err(|e| *e)
                 .and_then(Settings::library),
-            name: cx.new(|cx| InputState::new(window, cx).placeholder("Name, e.g. canvas-review")),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("e.g. canvas-review")),
             description: cx.new(|cx| InputState::new(window, cx).placeholder("Short description")),
             body: cx.new(|cx| TextareaState::new(window, cx).placeholder("Markdown instructions")),
             original: None,
+            form_open: false,
             confirm_remove: false,
             skill: true,
-            open: false,
             status: "",
         }
     }
@@ -45,6 +45,7 @@ impl Editor {
         cx: &mut Context<AgentSettings>,
     ) {
         self.confirm_remove = false;
+        self.form_open = item.is_some();
         self.original = item;
         let (name, description, body) = if let Some(i) = &self.original {
             self.skill = i.skill;
@@ -57,6 +58,12 @@ impl Editor {
             .update(cx, |i, cx| i.set_value(description, window, cx));
         self.body.update(cx, |i, cx| i.set_value(body, window, cx));
         self.status = "";
+        cx.notify();
+    }
+
+    fn open_new(&mut self, window: &mut Window, cx: &mut Context<AgentSettings>) {
+        self.fill(None, window, cx);
+        self.form_open = true;
         cx.notify();
     }
 }
@@ -134,8 +141,8 @@ impl AgentSettings {
             &p,
             [setting_row(
                 &p,
-                "Mera MCP",
-                Some("Expose canvas tools and offline shell with per-call approval.".into()),
+                "Mera Canvas MCP",
+                Some("Expose canvas tools to enabled agents with per-call approval.".into()),
                 Switch::new("mcp-toggle")
                     .checked(mcp)
                     .on_change(cx.listener(move |this, checked, w, cx| {
@@ -214,11 +221,34 @@ impl AgentSettings {
                                 div()
                                     .flex_1()
                                     .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1p5()
+                                    .child(
+                                        div()
+                                            .text_size(px(FONT_SIZE_UI))
+                                            .font_medium()
+                                            .text_color(p.fg)
+                                            .child("Name"),
+                                    )
                                     .child(Input::new(&e.name).disabled(editing)),
                             )
-                            .child(div().flex_1().min_w_0().child(Input::new(&e.description))),
+                            .child(labeled_input(&p, "Description", None, &e.description)),
                     )
-                    .child(Textarea::new(&e.body).h(px(110.)))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_1p5()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SIZE_UI))
+                                    .font_medium()
+                                    .text_color(p.fg)
+                                    .child("Instructions"),
+                            )
+                            .child(Textarea::new(&e.body).h(px(110.))),
+                    )
                     .child(
                         div()
                             .flex()
@@ -235,7 +265,7 @@ impl AgentSettings {
                                         p.fg2
                                     })
                                     .child(if e.status.is_empty() {
-                                        "Use trusted instructions only. Enabled content can reach the model."
+                                        "Use trusted instructions only."
                                     } else {
                                         e.status
                                     }),
@@ -265,16 +295,16 @@ impl AgentSettings {
                                             }
                                         })),
                                 )
-                                .child(
-                                    Button::new("cancel-edit")
-                                        .small()
-                                        .ghost()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, w, cx| {
-                                            this.editor.fill(None, w, cx);
-                                        })),
-                                )
                             })
+                            .child(
+                                Button::new("cancel-edit")
+                                    .small()
+                                    .ghost()
+                                    .label("Cancel")
+                                    .on_click(cx.listener(|this, _, w, cx| {
+                                        this.editor.fill(None, w, cx);
+                                    })),
+                            )
                             .child(
                                 Button::new("save-entry")
                                     .disabled(e.confirm_remove)
@@ -331,14 +361,12 @@ impl AgentSettings {
                                 })),
                         )
                         .child(
-                            Button::new(("toggle-prompt", ix))
-                                .small()
-                                .ghost()
-                                .label(if item.enabled { "Disable" } else { "Enable" })
+                            Switch::new(("toggle-prompt", ix))
+                                .checked(item.enabled)
                                 .disabled(editing)
-                                .on_click(cx.listener(move |this, _, w, cx| {
+                                .on_change(cx.listener(move |this, checked, w, cx| {
                                     let updated = Instruction {
-                                        enabled: !old.enabled,
+                                        enabled: *checked,
                                         ..old.clone()
                                     };
                                     this.modify_library(
@@ -354,19 +382,39 @@ impl AgentSettings {
             settings_card(&p, rows)
         };
 
-        page.child(mcp_card).child(editor_card).child(
-            div()
-                .flex()
-                .flex_col()
-                .gap_2p5()
-                .child(
-                    div()
-                        .text_size(px(FONT_SIZE_UI))
-                        .font_medium()
-                        .text_color(p.fg)
-                        .child(format!("Saved instructions ({})", library.items.len())),
-                )
-                .child(saved_section),
-        )
+        page.child(mcp_card)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2p5()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_size(px(FONT_SIZE_UI))
+                                    .font_medium()
+                                    .text_color(p.fg)
+                                    .child(format!("Saved instructions ({})", library.items.len())),
+                            )
+                            .when(!e.form_open, |row| {
+                                row.child(
+                                    Button::new("new-instruction")
+                                        .small()
+                                        .primary()
+                                        .label("New instruction")
+                                        .on_click(cx.listener(|this, _, w, cx| {
+                                            this.editor.open_new(w, cx);
+                                        })),
+                                )
+                            }),
+                    )
+                    .child(saved_section),
+            )
+            .when(e.form_open, |col| col.child(editor_card))
     }
 }

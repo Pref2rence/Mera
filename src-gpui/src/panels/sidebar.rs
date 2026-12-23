@@ -780,6 +780,12 @@ impl Render for WorkbenchSidebar {
                         IconName::Terminal,
                         &palette,
                         cx,
+                    ))
+                    .child(self.render_nav_row(
+                        ShellRoute::History,
+                        IconName::FileClock,
+                        &palette,
+                        cx,
                     )),
             )
             .child(

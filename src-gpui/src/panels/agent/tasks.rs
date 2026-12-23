@@ -1,6 +1,7 @@
 use super::*;
-use mera_app_host::tasks::{TaskKind, TaskRecord, TaskResult};
+use mera_app_host::tasks::{TaskFailure, TaskKind, TaskRecord, TaskResult};
 use mera_core::command::{CommandActor, CommandActorKind};
+use mera_core::task::TaskState;
 
 #[derive(Default)]
 pub(super) struct Drawer {
@@ -215,25 +216,31 @@ impl AgentPanel {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child("Project tasks")
+                    .gap_2()
+                    .child(div().font_medium().text_color(p.fg).child("Project tasks"))
                     .child(
-                        Button::new("summary")
-                            .small()
-                            .label("Summarize board")
-                            .disabled(jobs.busy || jobs.failed)
-                            .on_click(
-                                cx.listener(|panel, _, _, cx| {
-                                    panel.update_jobs(Action::Submit, cx)
-                                }),
-                            ),
-                    )
-                    .child(
-                        Button::new("refresh-jobs")
-                            .small()
-                            .label("Refresh")
-                            .disabled(jobs.busy)
-                            .on_click(
-                                cx.listener(|panel, _, _, cx| panel.update_jobs(Action::List, cx)),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .flex_shrink_0()
+                            .child(
+                                Button::new("summary")
+                                    .small()
+                                    .label("Summarize board")
+                                    .disabled(jobs.busy || jobs.failed)
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.update_jobs(Action::Submit, cx)
+                                    })),
+                            )
+                            .child(
+                                Button::new("refresh-jobs")
+                                    .small()
+                                    .label("Refresh")
+                                    .disabled(jobs.busy)
+                                    .on_click(cx.listener(|panel, _, _, cx| {
+                                        panel.update_jobs(Action::List, cx)
+                                    })),
                             ),
                     ),
             )
@@ -267,15 +274,8 @@ impl AgentPanel {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .child(format!(
-                                        "{} · {:?} · {:?}",
-                                        match row.kind {
-                                            TaskKind::BoardSummary => "Board summary",
-                                            TaskKind::OfflineShell => "Offline shell",
-                                        },
-                                        row.actor.kind(),
-                                        row.state
-                                    ))
+                                    .min_w_0()
+                                    .child(task_head_line(row))
                                     .child(div().text_color(p.fg2).child(detail(row))),
                             )
                             .when(!row.state.is_terminal(), |line| {
@@ -296,6 +296,51 @@ impl AgentPanel {
     }
 }
 
+pub(super) fn task_kind_label(kind: TaskKind) -> &'static str {
+    match kind {
+        TaskKind::BoardSummary => "Board summary",
+        TaskKind::OfflineShell => "Offline shell",
+    }
+}
+
+pub(super) fn task_actor_label(kind: CommandActorKind) -> &'static str {
+    match kind {
+        CommandActorKind::Human => "Human",
+        CommandActorKind::Agent => "Agent",
+        CommandActorKind::Importer => "Importer",
+        CommandActorKind::System => "System",
+    }
+}
+
+pub(super) fn task_state_label(state: TaskState) -> &'static str {
+    match state {
+        TaskState::Queued => "Queued",
+        TaskState::Running => "Running",
+        TaskState::Completed => "Completed",
+        TaskState::Failed => "Failed",
+        TaskState::Cancelled => "Cancelled",
+    }
+}
+
+pub(super) fn task_failure_label(failure: TaskFailure) -> &'static str {
+    match failure {
+        TaskFailure::Interrupted => "Interrupted",
+        TaskFailure::BoardUnavailable => "Board unavailable",
+        TaskFailure::ApprovalExpired => "Approval expired",
+        TaskFailure::CommandFailed => "Command failed",
+        TaskFailure::TimedOut => "Timed out",
+    }
+}
+
+pub(super) fn task_head_line(row: &TaskRecord) -> String {
+    format!(
+        "{} · {} · {}",
+        task_kind_label(row.kind),
+        task_actor_label(row.actor.kind()),
+        task_state_label(row.state)
+    )
+}
+
 pub(super) fn detail(row: &TaskRecord) -> String {
     let elapsed = row.updated_ms.saturating_sub(row.created_ms).max(0);
     match (&row.result, &row.failure) {
@@ -303,7 +348,7 @@ pub(super) fn detail(row: &TaskRecord) -> String {
             format!("{items} items · v{version} · {elapsed} ms")
         }
         (Some(TaskResult::OfflineShell), _) => format!("Exit 0 · {elapsed} ms"),
-        (_, Some(error)) => format!("{error:?} · {elapsed} ms"),
+        (_, Some(error)) => format!("{} · {elapsed} ms", task_failure_label(*error)),
         _ => format!("{elapsed} ms to last update"),
     }
 }
@@ -338,23 +383,14 @@ fn project_summary_roundtrip_without_agent() {
     let bridge = crate::bridge::HostBridge::bootstrap(temp.path().to_owned()).unwrap();
     let host = bridge.desktop_host().workspace_arc();
     let project = bridge.active_project_id();
+    let service = host.task_service();
     bridge.runtime().block_on(async {
-        let call = |action| request_jobs(host.task_service(), project.clone(), action);
+        let call = |action| request_jobs(service, project.clone(), action);
         assert!(call(Action::List).await.unwrap().is_empty());
-        let rows = call(Action::Submit).await.unwrap();
-        assert_eq!(rows[0].actor.kind(), CommandActorKind::Human);
-        let id = rows[0].id.clone();
-        let row = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let mut rows = call(Action::List).await.unwrap();
-                if rows[0].state.is_terminal() {
-                    break rows.remove(0);
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .unwrap();
+        let submitted = call(Action::Submit).await.unwrap();
+        assert_eq!(submitted[0].actor.kind(), CommandActorKind::Human);
+        let id = submitted[0].id.clone();
+        let row = wait_terminal(service, &project, 1).await.remove(0);
         assert!(detail(&row).contains("items"), "{row:?}");
         assert_eq!(call(Action::Cancel(id)).await.unwrap(), vec![row]);
         assert!(call(Action::Cancel("missing".into())).await.is_err());
@@ -393,4 +429,152 @@ fn closed_drawer_receives_persisted_completion_without_a_model_turn() {
         assert!(!reloaded.receive(&service.list(&project).await.unwrap()));
     });
     bridge.shutdown();
+}
+
+// Mirrors AgentPanel::receive_jobs: the rendered timeline is copied into
+// active_items, the polled rows are received, and only a changing snapshot is
+// persisted.
+#[cfg(test)]
+fn receive_jobs_round(
+    dir: &std::path::Path,
+    project: &mera_core::model::ProjectId,
+    timeline: &mut store::ProjectTimeline,
+    rendered: &mut Vec<TimelineItem>,
+    rows: &[TaskRecord],
+) -> bool {
+    let mut next = timeline.clone();
+    next.active_items = rendered.clone();
+    if !next.receive(rows) {
+        return false;
+    }
+    assert!(store::save_timeline(dir, project, &next));
+    if next.active_items.len() != rendered.len() {
+        *rendered = next.active_items.clone();
+    }
+    *timeline = next;
+    true
+}
+
+#[cfg(test)]
+fn card_count(items: &[TimelineItem]) -> usize {
+    items
+        .iter()
+        .filter(|item| matches!(item, TimelineItem::TaskCompletion { .. }))
+        .count()
+}
+
+/// Polls the real task service until exactly `expected` rows are all terminal.
+#[cfg(test)]
+async fn wait_terminal(
+    service: &mera_app_host::tasks::TaskService,
+    project: &mera_core::model::ProjectId,
+    expected: usize,
+) -> Vec<TaskRecord> {
+    let mut rows = Vec::new();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            rows = service.list(project).await.unwrap();
+            if rows.len() == expected && rows.iter().all(|row| row.state.is_terminal()) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    rows
+}
+
+// Production path: real TaskService rows through the receive_jobs sequence. A
+// poll that lists only the newly finished row must not re-emit the card of an
+// earlier finished row, before or after a reload of the snapshot.
+#[test]
+fn poll_that_omits_a_finished_row_does_not_duplicate_its_card() {
+    use mera_app_host::tasks::{TaskOrigin, TaskTurn};
+    let temp = tempfile::tempdir().unwrap();
+    let bridge = crate::bridge::HostBridge::bootstrap(temp.path().to_owned()).unwrap();
+    let host = bridge.desktop_host().workspace_arc();
+    let project = bridge.active_project_id();
+    let service = host.task_service();
+    let dir = bridge.app_data_dir();
+    let mut timeline = store::ProjectTimeline::default();
+    let mut rendered: Vec<TimelineItem> = Vec::new();
+    let origin = TaskOrigin {
+        topic: timeline.topic_id(),
+        session: "source-session".into(),
+    };
+    let actor = CommandActor::new(CommandActorKind::Agent).with_id("tars");
+    bridge.runtime().block_on(async {
+        let turn = || TaskTurn {
+            origin: Some(origin.clone()),
+            ..Default::default()
+        };
+        let first = service
+            .submit_hosted(&project, actor.clone(), "omitted-first", None, turn())
+            .await
+            .unwrap();
+        let rows = wait_terminal(service, &project, 1).await;
+        assert!(receive_jobs_round(
+            dir,
+            &project,
+            &mut timeline,
+            &mut rendered,
+            &rows
+        ));
+        assert_eq!(card_count(&rendered), 1);
+        let second = service
+            .submit_hosted(&project, actor.clone(), "omitted-second", None, turn())
+            .await
+            .unwrap();
+        let all = wait_terminal(service, &project, 2).await;
+        // This poll reports only the newly finished row; the earlier finished row
+        // is missing from the list read.
+        let second_only: Vec<TaskRecord> = all
+            .iter()
+            .filter(|row| row.id == second.id)
+            .cloned()
+            .collect();
+        assert_eq!(second_only.len(), 1, "{all:?}");
+        assert!(second_only.iter().all(|row| row.id != first.id));
+        assert!(receive_jobs_round(
+            dir,
+            &project,
+            &mut timeline,
+            &mut rendered,
+            &second_only
+        ));
+        assert_eq!(card_count(&rendered), 2);
+        // After a reload the missing row is back in the list: its card must not
+        // be rendered a second time.
+        let mut reloaded = store::load_timeline(dir, &project);
+        let mut reloaded_rendered = reloaded.active_items.clone();
+        assert!(!receive_jobs_round(
+            dir,
+            &project,
+            &mut reloaded,
+            &mut reloaded_rendered,
+            &all
+        ));
+        assert_eq!(card_count(&reloaded.active_items), 2);
+    });
+    bridge.shutdown();
+}
+
+#[test]
+fn task_labels_format_cleanly_without_debug_syntax() {
+    assert_eq!(task_kind_label(TaskKind::BoardSummary), "Board summary");
+    assert_eq!(task_kind_label(TaskKind::OfflineShell), "Offline shell");
+    assert_eq!(task_actor_label(CommandActorKind::Human), "Human");
+    assert_eq!(task_actor_label(CommandActorKind::Agent), "Agent");
+    assert_eq!(task_state_label(TaskState::Queued), "Queued");
+    assert_eq!(task_state_label(TaskState::Completed), "Completed");
+    assert_eq!(
+        task_failure_label(TaskFailure::ApprovalExpired),
+        "Approval expired"
+    );
+    assert_eq!(
+        task_failure_label(TaskFailure::CommandFailed),
+        "Command failed"
+    );
+    assert_eq!(task_failure_label(TaskFailure::TimedOut), "Timed out");
 }

@@ -1,11 +1,13 @@
 mod agent;
 pub use agent::{
-    AgentPanel, AgentSurfaceRequest, LocateBoardItems, OpenAgentSettings, PinReplyToCanvas,
+    AgentPanel, AgentSurfaceRequest, LocateBoardItems, OpenAgentSettings,
+    OpenProjectFolderSettings, PinReplyToCanvas,
 };
 mod agent_settings;
-pub use agent_settings::AgentSettings;
+pub use agent_settings::{AgentSettings, AgentView};
 mod assets;
 mod collections;
+mod history;
 mod inspector;
 mod library;
 mod mods;
@@ -16,6 +18,7 @@ mod sidebar;
 
 pub use assets::AssetsPanel;
 pub use collections::CollectionsPanel;
+pub use history::HistoryPanel;
 pub use inspector::{InspectorEvent, InspectorPanel};
 pub use library::LibraryPanel;
 pub use mods::ModsPanel;
@@ -297,6 +300,62 @@ pub(crate) fn render_filter_pill(
         )
 }
 
+/// Wrap a long storage-budget warning above a separate button row so narrow
+/// panels keep both actions visible and clickable.
+pub(crate) fn render_storage_confirm_banner(
+    cancel_id: &'static str,
+    continue_id: &'static str,
+    continue_label: &'static str,
+    warning: String,
+    palette: &MeraPalette,
+    on_cancel: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    on_continue: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> impl IntoElement {
+    div()
+        .w_full()
+        .min_w_0()
+        .p_3()
+        .rounded(px(RADIUS_SM))
+        .border_1()
+        .border_color(palette.warn.opacity(0.5))
+        .bg(palette.warn.opacity(0.08))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .text_xs()
+                .text_color(palette.fg)
+                .child(warning),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_end()
+                .gap_2()
+                .child(
+                    Button::new(cancel_id)
+                        .small()
+                        .ghost()
+                        .label("Cancel")
+                        .on_click(on_cancel),
+                )
+                .child(
+                    Button::new(continue_id)
+                        .small()
+                        .danger()
+                        .label(continue_label)
+                        .on_click(on_continue),
+                ),
+        )
+}
+
 pub(crate) fn render_status_banner(
     dismiss_id: &'static str,
     msg: String,
@@ -304,6 +363,8 @@ pub(crate) fn render_status_banner(
     on_dismiss: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .px_3()
         .py_2()
         .rounded(px(RADIUS_XS))
@@ -311,16 +372,25 @@ pub(crate) fn render_status_banner(
         .border_color(palette.hair)
         .bg(palette.tile)
         .flex()
-        .items_center()
+        .items_start()
         .justify_between()
         .gap_2()
-        .child(div().flex_1().text_xs().text_color(palette.fg2).child(msg))
         .child(
-            Button::new(dismiss_id)
-                .xsmall()
-                .ghost()
-                .icon(Icon::new(IconName::X))
-                .on_click(on_dismiss),
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_xs()
+                .text_color(palette.fg2)
+                .child(msg),
+        )
+        .child(
+            div().flex_shrink_0().child(
+                Button::new(dismiss_id)
+                    .xsmall()
+                    .ghost()
+                    .icon(Icon::new(IconName::X))
+                    .on_click(on_dismiss),
+            ),
         )
 }
 

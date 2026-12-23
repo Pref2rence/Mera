@@ -21,6 +21,7 @@ pub struct GpuiUserPreferences {
     pub theme_mode: PersistedThemeMode,
     pub agent_surface: PersistedAgentSurface,
     pub agent_dock_width: u16,
+    pub legacy_notice_dismissed: bool,
 }
 
 impl Default for GpuiUserPreferences {
@@ -29,6 +30,7 @@ impl Default for GpuiUserPreferences {
             theme_mode: PersistedThemeMode::Light,
             agent_surface: PersistedAgentSurface::Dock,
             agent_dock_width: DEFAULT_AGENT_DOCK_WIDTH,
+            legacy_notice_dismissed: false,
         }
     }
 }
@@ -125,6 +127,12 @@ pub fn save_agent_dock_width_preference(app_data_dir: &Path, width: f32) -> std:
     save_preferences(app_data_dir, &prefs)
 }
 
+pub fn save_legacy_notice_dismissed(app_data_dir: &Path, dismissed: bool) -> std::io::Result<()> {
+    let mut prefs = load_preferences(app_data_dir);
+    prefs.legacy_notice_dismissed = dismissed;
+    save_preferences(app_data_dir, &prefs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -181,5 +189,9 @@ mod tests {
             load_preferences(&dir).agent_dock_width,
             MIN_AGENT_DOCK_WIDTH
         );
+
+        assert!(!load_preferences(&dir).legacy_notice_dismissed);
+        save_legacy_notice_dismissed(&dir, true).expect("save dismissed");
+        assert!(load_preferences(&dir).legacy_notice_dismissed);
     }
 }
