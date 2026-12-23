@@ -15,27 +15,23 @@ GPL-3.0-or-later; a desktop application, not a published library.
 9 active Cargo workspace members: 7 crates under `crates/`, `mods/text`, and
 the GPUI desktop shell `src-gpui/` (`crates/aigc/` holds 10 sealed
 AIGC/worker/runtime crates as a read-only archive excluded from the
-workspace). `Cargo.toml` `[workspace]` is the authority; one line per crate is
-in [`README.md`](README.md#workspace-layout).
+workspace). `Cargo.toml` `[workspace]` is the authority; the top-level layout
+is in [`README.md`](README.md#workspace-layout).
 
 ```text
 src-gpui/       sole desktop shell (`mera-gpui`); GPUI + gpui-kit, drives app-host in-process
-crates/         7 active workspace crates (members: Cargo.toml; one line each: README)
+crates/         7 active workspace crates (members: Cargo.toml; layout: README)
   agent-adapter/  operator adapter above app-host: MCP tools and the ACP client for TARS
   sandbox/        mera-sandbox: cross-platform OS sandbox drivers, resource limits, and process-group runner
   aigc/         sealed read-only archive of 10 AIGC/worker/runtime crates (excluded from workspace)
 mods/           first-party mods (mods/text); normal deps only mod-sdk and general libraries
 assets/         brand assets, relocated icons (`assets/icons/`), tokenizers
-docs/           machine-local architecture notes, design and generated catalogs (untracked)
+docs/           machine-local notes and generated catalogs (untracked)
 .github/        ci.yml; scripts/ holds the tracked gates
 ```
 
-The sibling `../agent-stack-oss` is **Causa**, the open-source publish set
-(`causa` + `causa-{kernel,protocol,runtime,provider,extension}`). Nothing in
-this workspace depends on it. `crates/agent-adapter/` (`mera-agent-adapter`)
-is the operator adapter above `app-host`: it projects the operation table as an
-MCP tool server and hosts the ACP client. Only the desktop entry crate
-(`src-gpui`) depends on it.
+The sibling `../agent-stack-oss` is **Causa** (`causa*`), not depended on by
+this workspace.
 
 ## Commands
 
@@ -94,9 +90,7 @@ and excluded from the active workspace.
 - `docs/` is untracked working memory: never cite it from shipped code, and
   never hand-edit `docs/generated/`.
 - Dependency versions are centralized in root `Cargo.toml` `[workspace.dependencies]`.
-- Sealed AIGC, Burn, worker, and legacy static-workflow crates live as a
-  read-only source archive in `crates/aigc/` (`exclude = ["crates/aigc"]`). Active
-  crates must never depend on them.
+- Active crates must never depend on the sealed archive in `crates/aigc/`.
 - Prefer existing crate/module boundaries; keep `src-gpui` thin.
 - Humans and agents are operators of one pipeline in `app-host`, which records
   who acted as a `CommandActor`. Agents reach it through the operator adapter
@@ -112,10 +106,12 @@ and excluded from the active workspace.
 
 ## Where to read more
 
+Treat the codebase as the single source of truth; read code directly instead of
+relying on prose docs.
+
 | need | read |
 |---|---|
-| architecture and per-crate detail | `docs/architecture/overview.md` -> `docs/architecture/modules/` |
-| product framing, crate one-liners | `README.md` |
+| product framing, top-level layout | `README.md` |
 | workflow and proposal lifecycle | `AGENTS.local.md` -> `.agents/pipelines/WORKFLOW.md` |
 | design language and tokens | `docs/design/editor/DESIGN.md`, `src-gpui/src/palette.rs`, `src-gpui/src/theme.rs` |
 | CI jobs and gate implementations | `.github/workflows/`, `.github/scripts/` |
