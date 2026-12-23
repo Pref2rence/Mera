@@ -348,7 +348,18 @@ impl StorageBudgetService {
                 return;
             };
             let svc = StorageBudgetService { inner };
-            if let Err(err) = svc.startup_calibrate_and_recover().await {
+            let _guard = svc.inner.recovery_lock.lock().await;
+            let already_calibrated = svc
+                .inner
+                .accounting
+                .read()
+                .expect("storage accounting lock poisoned")
+                .last_calibrated_at
+                .is_some();
+            if already_calibrated {
+                return;
+            }
+            if let Err(err) = svc.startup_calibrate_and_recover_locked().await {
                 tracing::warn!(reason = %err, "background storage calibration failed");
             }
         });
@@ -385,6 +396,10 @@ impl StorageBudgetService {
     /// and execute automatic recovery if budget or disk floor is violated.
     pub async fn startup_calibrate_and_recover(&self) -> AppHostResult<StorageStatusDto> {
         let _guard = self.inner.recovery_lock.lock().await;
+        self.startup_calibrate_and_recover_locked().await
+    }
+
+    async fn startup_calibrate_and_recover_locked(&self) -> AppHostResult<StorageStatusDto> {
         self.resume_incomplete_journal_locked().await?;
         self.calibrate_locked().await?;
         let cfg = self.load_budget_config().await?;

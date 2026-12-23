@@ -56,11 +56,18 @@ async fn build_host_on_disk(
     data_root: &Path,
     disk: Arc<dyn DiskSpaceProvider>,
 ) -> WorkspaceHost {
-    WorkspaceHostBuilder::new(WorkspaceScope::new(scope), data_root)
+    let host = WorkspaceHostBuilder::new(WorkspaceScope::new(scope), data_root)
         .disk_space_provider(disk)
         .build()
         .await
-        .unwrap()
+        .unwrap();
+    // Settle the background startup recovery before creating turns so it cannot
+    // race with assertions on newly recorded TurnEnd snapshots under TightDiskSpace.
+    host.storage_budget()
+        .startup_calibrate_and_recover()
+        .await
+        .unwrap();
+    host
 }
 
 #[derive(Debug, Default)]
